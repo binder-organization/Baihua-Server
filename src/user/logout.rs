@@ -20,6 +20,10 @@ pub async fn logout(
         .execute(&state.pool)
         .await?;
 
+    state
+        .connection_manager
+        .revoke_user_connections(auth_user.user_id);
+
     info!("User {} logged out of all devices.", auth_user.user_id);
 
     Ok(StandardResponse::success(

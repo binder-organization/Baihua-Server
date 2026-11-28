@@ -56,6 +56,10 @@ pub async fn change_password(
         .execute(&state.pool)
         .await?;
 
+    state
+        .connection_manager
+        .revoke_user_connections(auth_user.user_id);
+
     info!("User {} changed its password.", auth_user.user_id);
 
     Ok(StandardResponse::success(

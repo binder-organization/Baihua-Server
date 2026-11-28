@@ -1,10 +1,14 @@
+import json
+import os
 import re
 import struct
 import uuid
 import zlib
 
+import psycopg2
 import pytest
 import requests
+import websocket
 
 
 def _unique(name: str) -> str:
@@ -681,6 +685,28 @@ class TestChangePassword:
         )
         assert new_login.status_code == 200, new_login.text
 
+    def test_change_password_closes_existing_socket(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, _ = self._register_and_login(session, base_url, prefix="chgpwsocket")
+        socket = websocket.create_connection(
+            f"{base_url.replace('http', 'ws')}/websocket",
+            header={"authorization": f"Bearer {token}"},
+            timeout=3,
+        )
+        try:
+            assert json.loads(socket.recv())["type"] == "connected"
+            response = session.patch(
+                f"{base_url}/api/v1/user/me/password",
+                json={"old_password": "P@ssw0rd!", "new_password": "N3w-pass!"},
+                headers=_auth(token),
+            )
+            assert response.status_code == 200, response.text
+            socket.settimeout(3)
+            assert socket.recv() == ""
+        finally:
+            socket.close()
+
 
 class TestLogout:
     """POST /api/v1/user/me/logout revokes the current token on all devices."""
@@ -746,6 +772,81 @@ class TestLogout:
             f"{base_url}/api/v1/user/{user['id']}", headers=_auth(new_token)
         )
         assert ok.status_code == 200, ok.text
+
+    def test_logout_closes_existing_sockets(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, _ = self._register_and_login(session, base_url, prefix="logoutsocket")
+        sockets = [
+            websocket.create_connection(
+                f"{base_url.replace('http', 'ws')}/websocket",
+                header={"authorization": f"Bearer {token}"},
+                timeout=3,
+            )
+            for _ in range(2)
+        ]
+        try:
+            for socket in sockets:
+                assert json.loads(socket.recv())["type"] == "connected"
+            response = session.post(
+                f"{base_url}/api/v1/user/me/logout", headers=_auth(token)
+            )
+            assert response.status_code == 200, response.text
+            for socket in sockets:
+                socket.settimeout(3)
+                assert socket.recv() == ""
+        finally:
+            for socket in sockets:
+                socket.close()
+
+    def test_revoked_socket_rejects_every_application_event(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, user = self._register_and_login(session, base_url, prefix="revokedevents")
+        room_id = str(uuid.uuid4())
+        messages = [
+            {"type": "typing", "room_id": room_id},
+            {"type": "pong"},
+            {"type": "send_message", "data": {"room_id": room_id, "content": "text"}},
+            {"type": "encrypt_request", "data": {"room_id": room_id}},
+            {"type": "encrypt_accept", "data": {"room_id": room_id}},
+            {"type": "encrypt_ready", "data": {"room_id": room_id}},
+            {"type": "encrypt_message", "data": {"room_id": room_id}},
+            {"type": "encrypt_leave", "data": {"room_id": room_id}},
+        ]
+        sockets = [
+            websocket.create_connection(
+                f"{base_url.replace('http', 'ws')}/websocket",
+                header={"authorization": f"Bearer {token}"},
+                timeout=3,
+            )
+            for _ in messages
+        ]
+        try:
+            for socket in sockets:
+                assert json.loads(socket.recv())["type"] == "connected"
+            with psycopg2.connect(
+                host=os.environ["POSTGRES_HOST"],
+                port=os.environ["POSTGRES_PORT"],
+                user=os.environ["POSTGRES_USER"],
+                password=os.environ["POSTGRES_PASSWORD"],
+                dbname=os.environ["POSTGRES_DB"],
+            ) as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE users SET token_version = token_version + 1 WHERE id = %s",
+                        (user["id"],),
+                    )
+            for socket, message in zip(sockets, messages):
+                socket.send(json.dumps(message))
+                socket.settimeout(3)
+                error_message = json.loads(socket.recv())
+                assert error_message["type"] == "error"
+                assert "Session expired" in error_message["data"]["message"]
+                assert socket.recv() == ""
+        finally:
+            for socket in sockets:
+                socket.close()
 
 
 class TestDeleteAccount:

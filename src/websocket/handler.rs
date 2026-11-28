@@ -234,9 +234,7 @@ async fn handle_socket(
                             let _ = msg_tx.send(err_msg);
                         } else {
                             msg_timestamps.push_back(now);
-                            match handle_incoming(
-                                &state, &user, &text, token_version,
-                            ).await {
+                            match handle_incoming(&state, &user, &token, &text).await {
                                 Ok(Some(response)) => {
                                     let _ = msg_tx.send(response);
                                 }
@@ -246,6 +244,11 @@ async fn handle_socket(
                                         "type": WS_ERROR,
                                         "data": { "message": error.to_string() }
                                     }).to_string();
+                                    if matches!(error, ErrorResponse::Authentication(_)) {
+                                        let _ = ws_sender.send(Message::Text(err_msg.into())).await;
+                                        let _ = ws_sender.send(Message::Close(None)).await;
+                                        break;
+                                    }
                                     let _ = msg_tx.send(err_msg);
                                 }
                             }
@@ -270,7 +273,8 @@ async fn handle_socket(
                             "type": WS_ERROR,
                             "data": { "message": "Token expired. Please reconnect." }
                         }).to_string();
-                        let _ = msg_tx.send(err_msg);
+                        let _ = ws_sender.send(Message::Text(err_msg.into())).await;
+                        let _ = ws_sender.send(Message::Close(None)).await;
                         break;
                     }
                 };
@@ -281,7 +285,8 @@ async fn handle_socket(
                             "type": WS_ERROR,
                             "data": { "message": "Session expired. Please reconnect." }
                         }).to_string();
-                        let _ = msg_tx.send(err_msg);
+                        let _ = ws_sender.send(Message::Text(err_msg.into())).await;
+                        let _ = ws_sender.send(Message::Close(None)).await;
                         break;
                     }
                     Err(error) => {
@@ -426,11 +431,13 @@ fn is_own_typing_indicator(message: &str, user_id: Uuid) -> bool {
 async fn handle_incoming(
     state: &Arc<ServerState>,
     user: &crate::user::User,
+    token: &str,
     text: &str,
-    token_version: i64,
 ) -> Result<Option<String>, ErrorResponse> {
+    validate_socket_session(state, user, token).await?;
+
     let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| ErrorResponse::Json(format!("Invalid WS message JSON: {}", e)))?;
+        .map_err(|error| ErrorResponse::Json(format!("Invalid WS message JSON: {}", error)))?;
 
     let msg_type = value.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
         ErrorResponse::Validation("Missing 'type' field in WS message.".to_string())
@@ -465,20 +472,6 @@ async fn handle_incoming(
         WS_PONG => Ok(None),
 
         WS_SEND_MESSAGE => {
-            let current_user = find_user_by_id(user.id, &state.pool)
-                .await?
-                .ok_or_else(|| ErrorResponse::Authentication("User not found.".to_string()))?;
-            if !current_user.is_enabled || current_user.email_verified_at.is_none() {
-                return Err(ErrorResponse::Authentication(
-                    "User account is disabled.".to_string(),
-                ));
-            }
-            if current_user.token_version != token_version {
-                return Err(ErrorResponse::Authentication(
-                    "Session expired. Please reconnect.".to_string(),
-                ));
-            }
-
             let data = value.get("data").ok_or_else(|| {
                 ErrorResponse::Validation("Missing 'data' field in send_message.".to_string())
             })?;
@@ -620,6 +613,34 @@ async fn handle_incoming(
             msg_type
         ))),
     }
+}
+
+// Check the live account state before any application message can change server state.
+async fn validate_socket_session(
+    state: &Arc<ServerState>,
+    user: &crate::user::User,
+    token: &str,
+) -> Result<(), ErrorResponse> {
+    let claims = validate_token(token, &state.jwt_secret)?;
+    if claims.sub != user.id.to_string() {
+        return Err(ErrorResponse::Authentication("Invalid token.".to_string()));
+    }
+
+    let current_user = find_user_by_id(user.id, &state.pool)
+        .await?
+        .ok_or_else(|| ErrorResponse::Authentication("User not found.".to_string()))?;
+    if !current_user.is_enabled || current_user.email_verified_at.is_none() {
+        return Err(ErrorResponse::Authentication(
+            "User account is disabled.".to_string(),
+        ));
+    }
+    if current_user.token_version != claims.token_version {
+        return Err(ErrorResponse::Authentication(
+            "Session expired. Please reconnect.".to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 // Query all room IDs the user is a member of.
