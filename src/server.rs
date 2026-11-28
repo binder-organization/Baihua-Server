@@ -92,9 +92,12 @@ pub async fn server(
     };
 
     // Start the server with graceful shutdown and proper error handling.
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_handler)
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_handler)
+    .await?;
 
     info!("Server shut down.");
     Ok(())

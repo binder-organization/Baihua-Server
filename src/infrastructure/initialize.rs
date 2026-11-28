@@ -12,6 +12,9 @@ use jsonwebtoken::crypto::{CryptoProvider, rust_crypto::DEFAULT_PROVIDER};
 use lettre::message::Mailbox;
 use lettre::transport::smtp::client::Certificate;
 use lettre::transport::smtp::client::TlsParameters;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::fs;
@@ -232,6 +235,52 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
     let jwt_secret = environment
         .require_variable("JWT_SECRET", "default-jwt-secret-key")
         .context("Failed to load JWT secret.")?;
+    if jwt_secret.is_empty() {
+        anyhow::bail!("JWT_SECRET cannot be empty.");
+    }
+
+    let trusted_proxy_hosts = std::env::var("BAIHUA_TRUSTED_PROXY_HOSTS").unwrap_or_default();
+    let trusted_proxy_secret_digest = match std::env::var("BAIHUA_TRUSTED_PROXY_SECRET") {
+        Ok(secret) if !secret.is_empty() => {
+            if secret.len() < 32 || secret.starts_with("replace-") {
+                anyhow::bail!(
+                    "The trusted proxy secret must be a random value of at least 32 bytes."
+                );
+            }
+            Some(Sha256::digest(secret.as_bytes()).into())
+        }
+        _ => None,
+    };
+    if trusted_proxy_hosts.is_empty() != trusted_proxy_secret_digest.is_none() {
+        anyhow::bail!("Trusted proxy hosts and the trusted proxy secret must both be configured.");
+    }
+    let mut trusted_proxy_addresses = HashSet::<IpAddr>::new();
+    for trusted_proxy_host in trusted_proxy_hosts
+        .split(',')
+        .filter(|host| !host.is_empty())
+    {
+        let trusted_proxy_host = trusted_proxy_host.trim();
+        if trusted_proxy_host.is_empty() {
+            anyhow::bail!("Trusted proxy hosts cannot contain an empty entry.");
+        }
+        let resolved_addresses = tokio::net::lookup_host((trusted_proxy_host, 0))
+            .await
+            .with_context(|| {
+                format!("Failed to resolve trusted proxy host {trusted_proxy_host}.")
+            })?;
+        let addresses: Vec<IpAddr> = resolved_addresses.map(|address| address.ip()).collect();
+        if addresses.is_empty() {
+            anyhow::bail!("Trusted proxy host {trusted_proxy_host} has no addresses.");
+        }
+        trusted_proxy_addresses.extend(addresses);
+    }
+
+    let invalid_account_password_hash = crate::user::hash_password(
+        "invalid-account-password".to_string(),
+        configuration.user.bcrypt_cost,
+    )
+    .await
+    .context("Failed to prepare login password verification.")?;
 
     let login_rate_limiter = Arc::new(SlidingWindowRateLimiter::new(
         configuration.rate_limit.login_max_requests,
@@ -246,6 +295,9 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         configuration,
         pool,
         jwt_secret,
+        invalid_account_password_hash,
+        trusted_proxy_secret_digest,
+        trusted_proxy_addresses,
         environment,
         connection_manager: Arc::new(ConnectionManager::new()),
         avatars_directory: app_directory.join("avatars"),

@@ -28,6 +28,17 @@ static PASSWORD_COMPUTATION_LIMIT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(parallelism))
 });
 
+const MAXIMUM_PASSWORD_BYTES: usize = 72;
+
+pub(crate) fn validate_password_length(password: &str) -> Result<(), ErrorResponse> {
+    if password.len() > MAXIMUM_PASSWORD_BYTES {
+        return Err(ErrorResponse::Validation(
+            "Password must be at most 72 bytes.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 async fn run_password_computation<ResultType, Operation>(
     operation: Operation,
 ) -> Result<ResultType, ErrorResponse>
@@ -52,6 +63,7 @@ where
 }
 
 pub(crate) async fn hash_password(password: String, cost: u32) -> Result<String, ErrorResponse> {
+    validate_password_length(&password)?;
     run_password_computation(move || bcrypt::hash(password, cost)).await
 }
 
@@ -59,6 +71,9 @@ pub(crate) async fn verify_password(
     password: String,
     stored_hash: String,
 ) -> Result<bool, ErrorResponse> {
+    if password.len() > MAXIMUM_PASSWORD_BYTES {
+        return Ok(false);
+    }
     run_password_computation(move || bcrypt::verify(password, &stored_hash)).await
 }
 
@@ -117,6 +132,7 @@ impl UserRegister {
                 "Username, email, and password cannot be empty.".to_string(),
             ));
         }
+        validate_password_length(&self.password)?;
 
         // Email regex.
         match EMAIL_REGEX.as_ref() {

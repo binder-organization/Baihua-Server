@@ -232,6 +232,7 @@ class TestRun:
         (app_directory / "config.toml").write_text(
             f'[web]\nhost = "127.0.0.1"\nport = {port}\nrequest_timeout_secs = 2\n'
             "[logs]\n[database]\n[user]\n"
+            "[rate_limit]\nlogin_max_requests = 10000\nregister_max_requests = 10000\n"
             "[file]\nmaximum_concurrent_uploads_per_user = 1\nupload_idle_timeout_secs = 4\n",
             encoding="utf-8",
         )

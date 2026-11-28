@@ -1,12 +1,14 @@
 use crate::ServerState;
 use crate::common::error::ErrorResponse;
+use axum::extract::ConnectInfo;
 use axum::{
     extract::{Request, State},
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::collections::HashMap;
-use std::net::IpAddr;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
@@ -108,25 +110,40 @@ impl SlidingWindowRateLimiter {
     }
 }
 
-fn extract_client_ip(request: &Request) -> Option<IpAddr> {
-    // Priority 1: X-Forwarded-For (standard reverse proxy header).
-    if let Some(value) = request.headers().get("x-forwarded-for")
-        && let Ok(value) = value.to_str()
-        && let Some(ip_str) = value.split(',').next().map(|s| s.trim())
-        && let Ok(ip) = ip_str.parse::<IpAddr>()
+fn extract_client_ip(
+    request: &Request,
+    trusted_proxy_addresses: &HashSet<IpAddr>,
+    trusted_proxy_secret_digest: Option<&[u8; 32]>,
+) -> Result<IpAddr, ErrorResponse> {
+    let peer_address = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connection| connection.0.ip())
+        .ok_or_else(|| ErrorResponse::InternalError("Client address unavailable.".to_string()))?;
+
+    if trusted_proxy_addresses.contains(&peer_address)
+        && let Some(expected_digest) = trusted_proxy_secret_digest
+        && let Some(secret) = request.headers().get("x-baihua-proxy-secret")
     {
-        return Some(ip);
+        let received_digest: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+        let difference = received_digest
+            .iter()
+            .zip(expected_digest.iter())
+            .fold(0_u8, |difference, (received, expected)| {
+                difference | (received ^ expected)
+            });
+        if difference == 0
+            && let Some(client_address) = request
+                .headers()
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+        {
+            return Ok(client_address);
+        }
     }
 
-    // Priority 2: X-Real-IP (common nginx header).
-    if let Some(value) = request.headers().get("x-real-ip")
-        && let Ok(value) = value.to_str()
-        && let Ok(ip) = value.parse::<IpAddr>()
-    {
-        return Some(ip);
-    }
-
-    None
+    Ok(peer_address)
 }
 
 pub async fn rate_limit_login(
@@ -134,9 +151,15 @@ pub async fn rate_limit_login(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(ip) = extract_client_ip(&request)
-        && !state.login_rate_limiter.allow(ip).await
-    {
+    let client_address = match extract_client_ip(
+        &request,
+        &state.trusted_proxy_addresses,
+        state.trusted_proxy_secret_digest.as_ref(),
+    ) {
+        Ok(client_address) => client_address,
+        Err(error) => return error.into_response(),
+    };
+    if !state.login_rate_limiter.allow(client_address).await {
         return ErrorResponse::TooManyRequests(
             "Too many login attempts. Please try again later.".to_string(),
         )
@@ -151,9 +174,15 @@ pub async fn rate_limit_register(
     request: Request,
     next: Next,
 ) -> Response {
-    if let Some(ip) = extract_client_ip(&request)
-        && !state.register_rate_limiter.allow(ip).await
-    {
+    let client_address = match extract_client_ip(
+        &request,
+        &state.trusted_proxy_addresses,
+        state.trusted_proxy_secret_digest.as_ref(),
+    ) {
+        Ok(client_address) => client_address,
+        Err(error) => return error.into_response(),
+    };
+    if !state.register_rate_limiter.allow(client_address).await {
         return ErrorResponse::TooManyRequests(
             "Too many registration attempts. Please try again later.".to_string(),
         )
@@ -165,8 +194,67 @@ pub async fn rate_limit_register(
 
 #[cfg(test)]
 mod tests {
-    use super::SlidingWindowRateLimiter;
-    use std::net::IpAddr;
+    use super::{SlidingWindowRateLimiter, extract_client_ip};
+    use axum::body::Body;
+    use axum::extract::{ConnectInfo, Request};
+    use axum::http::HeaderValue;
+    use sha2::{Digest, Sha256};
+    use std::collections::HashSet;
+    use std::net::{IpAddr, SocketAddr};
+
+    #[test]
+    fn direct_connections_ignore_forwarded_address_headers() {
+        let peer_address: SocketAddr = "192.0.2.10:2424".parse().expect("Valid peer address.");
+        let mut request = Request::new(Body::empty());
+        request.extensions_mut().insert(ConnectInfo(peer_address));
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", HeaderValue::from_static("198.51.100.11"));
+        request
+            .headers_mut()
+            .insert("x-real-ip", HeaderValue::from_static("198.51.100.12"));
+        request.headers_mut().insert(
+            "x-baihua-proxy-secret",
+            HeaderValue::from_static("known-test-proxy-secret"),
+        );
+        let secret_digest: [u8; 32] = Sha256::digest(b"known-test-proxy-secret").into();
+
+        assert_eq!(
+            extract_client_ip(&request, &HashSet::new(), Some(&secret_digest))
+                .expect("Peer address must be available."),
+            peer_address.ip()
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_requires_matching_secret_before_using_reported_address() {
+        let peer_address: SocketAddr = "192.0.2.10:2424".parse().expect("Valid peer address.");
+        let mut request = Request::new(Body::empty());
+        request.extensions_mut().insert(ConnectInfo(peer_address));
+        request
+            .headers_mut()
+            .insert("x-real-ip", HeaderValue::from_static("198.51.100.12"));
+        let trusted_addresses = HashSet::from([peer_address.ip()]);
+        let secret_digest: [u8; 32] = Sha256::digest(b"known-test-proxy-secret").into();
+
+        assert_eq!(
+            extract_client_ip(&request, &trusted_addresses, Some(&secret_digest))
+                .expect("Peer address must be available."),
+            peer_address.ip()
+        );
+
+        request.headers_mut().insert(
+            "x-baihua-proxy-secret",
+            HeaderValue::from_static("known-test-proxy-secret"),
+        );
+        assert_eq!(
+            extract_client_ip(&request, &trusted_addresses, Some(&secret_digest))
+                .expect("Trusted proxy address must be available."),
+            "198.51.100.12"
+                .parse::<IpAddr>()
+                .expect("Valid client address.")
+        );
+    }
 
     #[tokio::test]
     async fn snapshot_counts_the_requests_inside_the_window() {

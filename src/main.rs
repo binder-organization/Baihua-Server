@@ -17,7 +17,8 @@ use infrastructure::environment::Environment;
 use infrastructure::initialize;
 use middleware::rate_limit::SlidingWindowRateLimiter;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +36,9 @@ pub struct ServerState {
     pub configuration: ServerConfiguration,
     pub pool: PgPool,
     pub jwt_secret: String,
+    pub(crate) invalid_account_password_hash: String,
+    pub(crate) trusted_proxy_secret_digest: Option<[u8; 32]>,
+    pub(crate) trusted_proxy_addresses: HashSet<IpAddr>,
     pub environment: Environment,
     pub connection_manager: Arc<ConnectionManager>,
     pub avatars_directory: PathBuf,

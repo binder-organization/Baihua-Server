@@ -45,6 +45,8 @@ services:
       BAIHUA_EMAIL_TOKEN_LIFETIME_MINUTES: ${BAIHUA_EMAIL_TOKEN_LIFETIME_MINUTES:-}
       BIND_HOST: "0.0.0.0"
       JWT_SECRET: ${JWT_SECRET}
+      BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET:-}
+      BAIHUA_TRUSTED_PROXY_HOSTS: reverse-proxy
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_HOST: database
@@ -64,6 +66,7 @@ services:
       - "2424:2424"
     environment:
       BAIHUA_DOMAIN: ${BAIHUA_DOMAIN:-localhost}
+      BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET:-}
     volumes:
       - ./deploy/caddy:/etc/caddy:ro
       - caddy_data:/data

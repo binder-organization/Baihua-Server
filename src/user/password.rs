@@ -3,7 +3,7 @@ use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
 use crate::common::extractor::JsonBody;
 use crate::middleware::authenticate::AuthenticatedUser;
-use crate::user::{hash_password, verify_password};
+use crate::user::{hash_password, validate_password_length, verify_password};
 use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -31,6 +31,8 @@ pub async fn change_password(
             "Old password and new password cannot be empty.".to_string(),
         ));
     }
+    validate_password_length(&request.old_password)?;
+    validate_password_length(&request.new_password)?;
 
     let stored_hash = sqlx::query("SELECT password FROM users WHERE id = $1")
         .bind(auth_user.user_id)

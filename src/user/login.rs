@@ -3,7 +3,9 @@ use crate::authenticate::jsonwebtoken::generate_token;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
 use crate::common::extractor::JsonBody;
-use crate::user::{LoginIdentifier, UserLogin, find_user_with_password, verify_password};
+use crate::user::{
+    LoginIdentifier, UserLogin, find_user_with_password, validate_password_length, verify_password,
+};
 use axum::extract::State;
 use axum::http::StatusCode;
 use serde_json::json;
@@ -37,8 +39,14 @@ pub async fn login(
             ));
         }
     };
+    validate_password_length(&user_login.password)?;
     let Some((user, password_hash)) = find_user_with_password(identifier, &state.pool).await?
     else {
+        verify_password(
+            user_login.password,
+            state.invalid_account_password_hash.clone(),
+        )
+        .await?;
         return Err(ErrorResponse::Authentication(
             "Invalid login credentials.".to_string(),
         ));

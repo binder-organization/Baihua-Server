@@ -5,5 +5,8 @@
         }
     }
 
-    reverse_proxy server:2424
+    reverse_proxy server:2424 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Baihua-Proxy-Secret {$BAIHUA_TRUSTED_PROXY_SECRET}
+    }
 }

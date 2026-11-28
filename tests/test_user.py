@@ -131,6 +131,42 @@ class TestRegister:
         assert body["code"] == "VALIDATION_ERROR"
         assert "password is required" in body["message"].lower()
 
+    def test_password_limit_counts_bytes(self, session: requests.Session, base_url: str):
+        username = _unique("passwordbytes")
+        rejected = session.post(
+            f"{base_url}/api/v1/user/register",
+            json={
+                "username": username,
+                "email": f"{username}@example.com",
+                "password": "界" * 25,
+            },
+        )
+        assert rejected.status_code == 400, rejected.text
+        assert "Password must be at most 72 bytes." in rejected.json()["message"]
+
+        accepted = session.post(
+            f"{base_url}/api/v1/user/register",
+            json={
+                "username": username,
+                "email": f"{username}@example.com",
+                "password": "界" * 24,
+            },
+        )
+        assert accepted.status_code == 201, accepted.text
+
+        login = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"username": username, "password": "界" * 24},
+        )
+        assert login.status_code == 200, login.text
+
+        too_long = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"username": username, "password": "界" * 24 + "a"},
+        )
+        assert too_long.status_code == 400, too_long.text
+        assert "Password must be at most 72 bytes." in too_long.json()["message"]
+
 
 class TestLogin:
     def test_missing_username(self, session: requests.Session, base_url: str):
@@ -240,6 +276,29 @@ class TestLogin:
 
         body = resp.json()
         assert body["code"] == "AUTHENTICATION_ERROR"
+
+    def test_unknown_account_and_wrong_password_return_same_error(
+        self, session: requests.Session, base_url: str
+    ):
+        username = _unique("loginerror")
+        registered = session.post(
+            f"{base_url}/api/v1/user/register",
+            json={
+                "username": username,
+                "email": f"{username}@example.com",
+                "password": "P@ssw0rd!",
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        responses = [
+            session.post(
+                f"{base_url}/api/v1/user/login",
+                json={"username": account, "password": "Wrong-password!"},
+            )
+            for account in (username, _unique("unknownaccount"))
+        ]
+        assert all(response.status_code == 401 for response in responses)
+        assert responses[0].json()["message"] == responses[1].json()["message"]
 
 class TestValidationMiddleware:
     """Tests for shared middleware behavior (validate_json_body)."""
@@ -657,6 +716,24 @@ class TestChangePassword:
         )
         assert resp.status_code == 400, resp.text
         assert resp.json()["code"] == "VALIDATION_ERROR"
+
+    def test_long_password_change_is_rejected(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, user = self._register_and_login(session, base_url, prefix="longchange")
+        response = session.patch(
+            f"{base_url}/api/v1/user/me/password",
+            json={"old_password": "P@ssw0rd!", "new_password": "x" * 73},
+            headers=_auth(token),
+        )
+        assert response.status_code == 400, response.text
+        assert "Password must be at most 72 bytes." in response.json()["message"]
+
+        login = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"username": user["username"], "password": "P@ssw0rd!"},
+        )
+        assert login.status_code == 200, login.text
 
     def test_change_password_rotates_login(
         self, session: requests.Session, base_url: str
