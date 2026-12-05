@@ -197,6 +197,15 @@ mod tests {
             50 * 1024 * 1024 * 1024
         );
         assert_eq!(configuration.file.maximum_concurrent_uploads_per_user, 2);
+        assert_eq!(configuration.file.maximum_concurrent_uploads, 8);
+        assert_eq!(
+            configuration.file.maximum_temporary_upload_bytes,
+            10 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            configuration.file.maximum_stored_file_bytes,
+            100 * 1024 * 1024 * 1024
+        );
         assert_eq!(configuration.file.upload_idle_timeout_secs, 30);
         assert!(!configuration.file.transfer_rate_limit_enabled);
         assert_eq!(configuration.file.upload_mibps, 0);
@@ -330,6 +339,12 @@ pub struct FileConfiguration {
     pub per_user_quota_bytes: u64,
     #[serde(default = "default_maximum_concurrent_uploads_per_user")]
     pub maximum_concurrent_uploads_per_user: u32,
+    #[serde(default = "default_maximum_concurrent_uploads")]
+    pub maximum_concurrent_uploads: u32,
+    #[serde(default = "default_maximum_temporary_upload_bytes")]
+    pub maximum_temporary_upload_bytes: u64,
+    #[serde(default = "default_maximum_stored_file_bytes")]
+    pub maximum_stored_file_bytes: u64,
     #[serde(default = "default_upload_idle_timeout_secs")]
     pub upload_idle_timeout_secs: u64,
     #[serde(default)]
@@ -346,6 +361,9 @@ impl Default for FileConfiguration {
             max_bytes: default_file_max_bytes(),
             per_user_quota_bytes: default_file_per_user_quota_bytes(),
             maximum_concurrent_uploads_per_user: default_maximum_concurrent_uploads_per_user(),
+            maximum_concurrent_uploads: default_maximum_concurrent_uploads(),
+            maximum_temporary_upload_bytes: default_maximum_temporary_upload_bytes(),
+            maximum_stored_file_bytes: default_maximum_stored_file_bytes(),
             upload_idle_timeout_secs: default_upload_idle_timeout_secs(),
             transfer_rate_limit_enabled: false,
             upload_mibps: 0,
@@ -444,6 +462,15 @@ fn default_file_per_user_quota_bytes() -> u64 {
 }
 fn default_maximum_concurrent_uploads_per_user() -> u32 {
     2
+}
+fn default_maximum_concurrent_uploads() -> u32 {
+    8
+}
+fn default_maximum_temporary_upload_bytes() -> u64 {
+    10 * 1024 * 1024 * 1024
+}
+fn default_maximum_stored_file_bytes() -> u64 {
+    100 * 1024 * 1024 * 1024
 }
 fn default_upload_idle_timeout_secs() -> u64 {
     30
@@ -726,6 +753,19 @@ per_user_quota_bytes = 53687091200
 # When omitted, defaults to 2.
 maximum_concurrent_uploads_per_user = 2
 
+# The maximum number of file uploads in progress across all users.
+# When omitted, defaults to 8.
+maximum_concurrent_uploads = 8
+
+# Maximum combined size of temporary upload files in bytes.
+# When omitted, defaults to 10737418240 (10 gibibytes).
+maximum_temporary_upload_bytes = 10737418240
+
+# Maximum combined size of stored file bytes in bytes.
+# Identical file content is counted once.
+# When omitted, defaults to 107374182400 (100 gibibytes).
+maximum_stored_file_bytes = 107374182400
+
 # The maximum time to wait for the next multipart upload chunk in seconds.
 # Each received chunk starts a new wait; total upload duration is unrestricted.
 # When omitted, defaults to 30.
@@ -869,6 +909,20 @@ download_mibps = 0
         }
         if self.file.maximum_concurrent_uploads_per_user == 0 {
             bail!("The maximum concurrent uploads per user cannot be 0.");
+        }
+        if self.file.maximum_concurrent_uploads == 0 {
+            bail!("The maximum concurrent uploads cannot be 0.");
+        }
+        if self.file.maximum_concurrent_uploads < self.file.maximum_concurrent_uploads_per_user {
+            bail!("The maximum concurrent uploads cannot be less than the per-user limit.");
+        }
+        if self.file.maximum_temporary_upload_bytes == 0 {
+            bail!("The maximum temporary upload bytes cannot be 0.");
+        }
+        if self.file.maximum_stored_file_bytes == 0
+            || self.file.maximum_stored_file_bytes > i64::MAX as u64
+        {
+            bail!("The maximum stored file bytes must fit the database integer range.");
         }
         if self.file.upload_idle_timeout_secs == 0 {
             bail!("The file upload idle timeout cannot be 0.");

@@ -304,6 +304,9 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         files_directory: app_directory.join("files"),
         file_uploads_directory: app_directory.join("files").join("uploads"),
         active_file_uploads: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        upload_resource_budget: Arc::new(std::sync::Mutex::new(
+            crate::chat::file::UploadResourceBudget::default(),
+        )),
         login_rate_limiter,
         register_rate_limiter,
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),

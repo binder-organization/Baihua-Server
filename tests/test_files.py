@@ -62,6 +62,122 @@ def execute_statement(statement, parameters):
 
 
 class TestFileChat:
+    def test_server_wide_upload_limit_releases_slots_after_timeout(
+        self, session: requests.Session, base_url: str
+    ):
+        first_token, _ = _register_and_login(session, base_url, prefix="serverlimitfirst")
+        second_token, second_user = _register_and_login(session, base_url, prefix="serverlimitsecond")
+        third_token, third_user = _register_and_login(session, base_url, prefix="serverlimitthird")
+        room_response = session.post(
+            f"{base_url}/api/v1/chat/rooms",
+            json={"is_group": True, "name": "Server upload limit", "usernames": [second_user["username"], third_user["username"]]},
+            headers=authorization(first_token),
+        )
+        assert room_response.status_code == 201, room_response.text
+        room_id = room_response.json()["data"]["id"]
+        connections = []
+        try:
+            for token in (first_token, second_token):
+                boundary = f"baihua-{uuid.uuid4().hex}"
+                partial_body = (
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"held.txt\"\r\n"
+                    "Content-Type: text/plain\r\n\r\nheld"
+                ).encode()
+                connection = http.client.HTTPConnection(
+                    "127.0.0.1", int(base_url.rsplit(":", 1)[1]), timeout=10
+                )
+                connection.putrequest("POST", f"/api/v1/chat/rooms/{room_id}/files")
+                connection.putheader("Authorization", f"Bearer {token}")
+                connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+                connection.putheader("Content-Length", str(len(partial_body) + 100))
+                connection.endheaders()
+                connection.send(partial_body)
+                connections.append(connection)
+            deadline = time.monotonic() + 3
+            while len(upload_temporary_files()) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert len(upload_temporary_files()) == 2
+            third_file = b"third upload"
+            third_upload = session.post(
+                f"{base_url}/api/v1/chat/rooms/{room_id}/files",
+                data={"sha256": hashlib.sha256(third_file).hexdigest()},
+                files={"file": ("third.txt", third_file, "text/plain")},
+                headers=authorization(third_token),
+            )
+            assert third_upload.status_code == 429, third_upload.text
+            assert "across the server" in third_upload.json()["message"]
+            for connection in connections:
+                response = connection.getresponse()
+                assert response.status == 408
+                response.read()
+        finally:
+            for connection in connections:
+                connection.close()
+        assert upload_temporary_files() == []
+
+    def test_temporary_upload_budget_rejects_oversized_staging_file(
+        self, session: requests.Session, base_url: str
+    ):
+        token, _ = _register_and_login(session, base_url, prefix="temporarybudgetfirst")
+        _, second_user = _register_and_login(session, base_url, prefix="temporarybudgetsecond")
+        room_response = session.post(
+            f"{base_url}/api/v1/chat/rooms",
+            json={"is_group": True, "name": "Temporary budget", "usernames": [second_user["username"]]},
+            headers=authorization(token),
+        )
+        assert room_response.status_code == 201, room_response.text
+        file_bytes = os.urandom(13 * 1024 * 1024)
+        upload = session.post(
+            f"{base_url}/api/v1/chat/rooms/{room_response.json()['data']['id']}/files",
+            data={"sha256": hashlib.sha256(file_bytes).hexdigest()},
+            files={"file": ("large.bin", file_bytes, "application/octet-stream")},
+            headers=authorization(token),
+        )
+        assert upload.status_code == 413, upload.text
+        assert "Temporary file storage is at capacity" in upload.json()["message"]
+        assert upload_temporary_files() == []
+
+    def test_server_storage_budget_counts_distinct_content_once(
+        self, session: requests.Session, base_url: str
+    ):
+        token, _ = _register_and_login(session, base_url, prefix="storagebudgetfirst")
+        _, second_user = _register_and_login(session, base_url, prefix="storagebudgetsecond")
+        room_response = session.post(
+            f"{base_url}/api/v1/chat/rooms",
+            json={"is_group": True, "name": "Stored budget", "usernames": [second_user["username"]]},
+            headers=authorization(token),
+        )
+        assert room_response.status_code == 201, room_response.text
+        room_id = room_response.json()["data"]["id"]
+        file_bytes = os.urandom(32)
+        content_hash = hashlib.sha256(file_bytes).hexdigest()
+
+        def upload_file(file_content):
+            return session.post(
+                f"{base_url}/api/v1/chat/rooms/{room_id}/files",
+                data={"sha256": hashlib.sha256(file_content).hexdigest()},
+                files={"file": ("budget.bin", file_content, "application/octet-stream")},
+                headers=authorization(token),
+            )
+
+        assert upload_file(file_bytes).status_code == 201
+        placeholder_hash = "e" * 64
+        execute_statement(
+            "INSERT INTO stored_files (content_hash, byte_size) VALUES (%s, %s)",
+            (placeholder_hash, 100 * 1024 * 1024 * 1024),
+        )
+        try:
+            repeated_upload = upload_file(file_bytes)
+            assert repeated_upload.status_code == 201, repeated_upload.text
+            rejected_upload = upload_file(os.urandom(32))
+            assert rejected_upload.status_code == 413, rejected_upload.text
+            assert "Server file storage is at capacity" in rejected_upload.json()["message"]
+            assert upload_temporary_files() == []
+        finally:
+            execute_statement(
+                "DELETE FROM stored_files WHERE content_hash = %s", (placeholder_hash,)
+            )
+
     def test_failed_database_write_reclaims_newly_saved_file(
         self, session: requests.Session, base_url: str
     ):

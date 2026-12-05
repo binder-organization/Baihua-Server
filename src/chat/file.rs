@@ -29,15 +29,76 @@ struct PendingUploadedFile {
     path: PathBuf,
     content_hash: String,
     byte_size: u64,
+    _temporary_reservation: TemporaryUploadReservation,
+}
+
+#[derive(Default)]
+pub(crate) struct UploadResourceBudget {
+    active_uploads: u32,
+    temporary_bytes: u64,
+}
+
+struct TemporaryUploadReservation {
+    budget: Arc<std::sync::Mutex<UploadResourceBudget>>,
+    path: Option<PathBuf>,
+    bytes: u64,
+}
+
+impl TemporaryUploadReservation {
+    fn reserve(&mut self, bytes: u64, maximum_bytes: u64) -> Result<(), ErrorResponse> {
+        let mut budget = self.budget.lock().map_err(|error| {
+            ErrorResponse::InternalError(format!("Failed to track temporary uploads: {error}."))
+        })?;
+        if budget.temporary_bytes.saturating_add(bytes) > maximum_bytes {
+            return Err(ErrorResponse::PayloadTooLarge(
+                "Temporary file storage is at capacity.".to_string(),
+            ));
+        }
+        budget.temporary_bytes += bytes;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn mark_saved(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TemporaryUploadReservation {
+    fn drop(&mut self) {
+        let removed = if let Some(path) = &self.path {
+            match std::fs::remove_file(path) {
+                Ok(()) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => {
+                    warn!(
+                        "Failed to remove temporary upload {}: {}",
+                        path.display(),
+                        error
+                    );
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if removed && let Ok(mut budget) = self.budget.lock() {
+            budget.temporary_bytes = budget.temporary_bytes.saturating_sub(self.bytes);
+        }
+    }
 }
 
 struct ActiveFileUpload {
     active_uploads: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, u32>>>,
+    budget: Arc<std::sync::Mutex<UploadResourceBudget>>,
     user_id: Uuid,
 }
 
 impl Drop for ActiveFileUpload {
     fn drop(&mut self) {
+        if let Ok(mut budget) = self.budget.lock() {
+            budget.active_uploads = budget.active_uploads.saturating_sub(1);
+        }
         let Ok(mut active_uploads) = self.active_uploads.lock() else {
             return;
         };
@@ -183,7 +244,7 @@ pub async fn upload_file(
         }
     }
 
-    let uploaded_file = uploaded_file
+    let mut uploaded_file = uploaded_file
         .ok_or_else(|| ErrorResponse::Validation("Upload field 'file' is required.".to_string()))?;
     if uploaded_file.byte_size == 0 {
         remove_file_if_exists(&uploaded_file.path).await;
@@ -362,6 +423,27 @@ pub async fn upload_file(
         ));
     }
 
+    if let Err(error) =
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('stored-files-total', 0))")
+            .execute(&mut *transaction)
+            .await
+    {
+        remove_file_if_exists(&uploaded_file.path).await;
+        return Err(error.into());
+    }
+    let stored_file_bytes = match sqlx::query_scalar::<_, i64>(
+        "SELECT COALESCE(SUM(byte_size), 0)::BIGINT FROM stored_files",
+    )
+    .fetch_one(&mut *transaction)
+    .await
+    {
+        Ok(stored_file_bytes) => stored_file_bytes.max(0) as u64,
+        Err(error) => {
+            remove_file_if_exists(&uploaded_file.path).await;
+            return Err(error.into());
+        }
+    };
+
     let actual_hash = uploaded_file.content_hash.clone();
     if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("stored-file:{actual_hash}"))
@@ -385,6 +467,14 @@ pub async fn upload_file(
         remove_file_if_exists(&uploaded_file.path).await;
         false
     } else {
+        if stored_file_bytes.saturating_add(uploaded_file.byte_size)
+            > state.configuration.file.maximum_stored_file_bytes
+        {
+            remove_file_if_exists(&uploaded_file.path).await;
+            return Err(ErrorResponse::PayloadTooLarge(
+                "Server file storage is at capacity.".to_string(),
+            ));
+        }
         match tokio::fs::rename(&uploaded_file.path, &file_path).await {
             Ok(()) => {}
             Err(error) => {
@@ -394,6 +484,7 @@ pub async fn upload_file(
                 )));
             }
         }
+        uploaded_file._temporary_reservation.mark_saved();
         true
     };
 
@@ -589,10 +680,21 @@ fn begin_file_upload(
             "Too many file uploads are already in progress.".to_string(),
         ));
     }
+    let mut budget = state.upload_resource_budget.lock().map_err(|error| {
+        ErrorResponse::InternalError(format!("Failed to track file uploads: {error}."))
+    })?;
+    if budget.active_uploads >= state.configuration.file.maximum_concurrent_uploads {
+        return Err(ErrorResponse::TooManyRequests(
+            "Too many file uploads are in progress across the server.".to_string(),
+        ));
+    }
+    budget.active_uploads += 1;
     *active_count += 1;
+    drop(budget);
     drop(active_uploads);
     Ok(ActiveFileUpload {
         active_uploads: state.active_file_uploads.clone(),
+        budget: state.upload_resource_budget.clone(),
         user_id,
     })
 }
@@ -645,6 +747,11 @@ async fn receive_uploaded_file(
     let temporary_path = state
         .file_uploads_directory
         .join(format!("{}.part", Uuid::now_v7()));
+    let mut temporary_reservation = TemporaryUploadReservation {
+        budget: state.upload_resource_budget.clone(),
+        path: Some(temporary_path.clone()),
+        bytes: 0,
+    };
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -691,6 +798,10 @@ async fn receive_uploaded_file(
                 "File storage quota exceeded.".to_string(),
             ));
         }
+        temporary_reservation.reserve(
+            chunk.len() as u64,
+            state.configuration.file.maximum_temporary_upload_bytes,
+        )?;
         if let Err(error) = file.write_all(&chunk).await {
             remove_file_if_exists(&temporary_path).await;
             return Err(ErrorResponse::InternalError(format!(
@@ -722,6 +833,7 @@ async fn receive_uploaded_file(
         path: temporary_path,
         content_hash: format!("{:x}", hasher.finalize()),
         byte_size,
+        _temporary_reservation: temporary_reservation,
     })
 }
 
