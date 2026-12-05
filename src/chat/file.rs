@@ -117,6 +117,8 @@ pub async fn upload_file(
     Path(room_id): Path<Uuid>,
     mut multipart: Multipart,
 ) -> Result<StandardResponse, ErrorResponse> {
+    let upload_deadline = tokio::time::Instant::now()
+        + Duration::from_secs(state.configuration.file.upload_maximum_duration_secs);
     let _active_upload = begin_file_upload(&state, authenticated_user.user_id)?;
     find_room_by_id(&state.pool, room_id).await?;
     if !is_room_member(&state.pool, room_id, authenticated_user.user_id).await? {
@@ -149,100 +151,106 @@ pub async fn upload_file(
     let mut original_name = None;
     let mut media_type = None;
 
-    loop {
-        let next_field =
-            match tokio::time::timeout(upload_idle_timeout, multipart.next_field()).await {
-                Ok(Ok(next_field)) => next_field,
-                Ok(Err(error)) => {
-                    if let Some(uploaded_file) = &uploaded_file {
-                        remove_file_if_exists(&uploaded_file.path).await;
+    tokio::time::timeout_at(upload_deadline, async {
+        loop {
+            let next_field =
+                match tokio::time::timeout(upload_idle_timeout, multipart.next_field()).await {
+                    Ok(Ok(next_field)) => next_field,
+                    Ok(Err(error)) => {
+                        if let Some(uploaded_file) = &uploaded_file {
+                            remove_file_if_exists(&uploaded_file.path).await;
+                        }
+                        return Err(ErrorResponse::BadRequest(format!(
+                            "Failed to read multipart field: {error}."
+                        )));
                     }
-                    return Err(ErrorResponse::BadRequest(format!(
-                        "Failed to read multipart field: {error}."
-                    )));
-                }
-                Err(_) => {
-                    if let Some(uploaded_file) = &uploaded_file {
-                        remove_file_if_exists(&uploaded_file.path).await;
+                    Err(_) => {
+                        if let Some(uploaded_file) = &uploaded_file {
+                            remove_file_if_exists(&uploaded_file.path).await;
+                        }
+                        return Err(upload_stalled_error(
+                            state.configuration.file.upload_idle_timeout_secs,
+                        ));
                     }
-                    return Err(upload_stalled_error(
-                        state.configuration.file.upload_idle_timeout_secs,
-                    ));
-                }
+                };
+            let Some(mut field) = next_field else {
+                break;
             };
-        let Some(mut field) = next_field else {
-            break;
-        };
-        match field.name() {
-            Some("sha256") => {
-                supplied_hash = Some(
-                    match read_bounded_text(&mut field, 64, "File hash", upload_idle_timeout).await
-                    {
-                        Ok(hash) => hash,
-                        Err(error @ ErrorResponse::RequestTimeout(_)) => {
-                            if let Some(uploaded_file) = &uploaded_file {
-                                remove_file_if_exists(&uploaded_file.path).await;
+            match field.name() {
+                Some("sha256") => {
+                    supplied_hash = Some(
+                        match read_bounded_text(&mut field, 64, "File hash", upload_idle_timeout)
+                            .await
+                        {
+                            Ok(hash) => hash,
+                            Err(error @ ErrorResponse::RequestTimeout(_)) => {
+                                if let Some(uploaded_file) = &uploaded_file {
+                                    remove_file_if_exists(&uploaded_file.path).await;
+                                }
+                                return Err(error);
                             }
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            if let Some(uploaded_file) = &uploaded_file {
-                                remove_file_if_exists(&uploaded_file.path).await;
+                            Err(error) => {
+                                if let Some(uploaded_file) = &uploaded_file {
+                                    remove_file_if_exists(&uploaded_file.path).await;
+                                }
+                                return Err(ErrorResponse::BadRequest(format!(
+                                    "Failed to read file hash: {error}."
+                                )));
                             }
-                            return Err(ErrorResponse::BadRequest(format!(
-                                "Failed to read file hash: {error}."
-                            )));
-                        }
-                    },
-                );
-            }
-            Some("encrypted_metadata") => {
-                encrypted_metadata = Some(
-                    match read_bounded_text(
-                        &mut field,
-                        8192,
-                        "Encrypted metadata",
-                        upload_idle_timeout,
-                    )
-                    .await
-                    {
-                        Ok(metadata) => metadata,
-                        Err(error @ ErrorResponse::RequestTimeout(_)) => {
-                            if let Some(uploaded_file) = &uploaded_file {
-                                remove_file_if_exists(&uploaded_file.path).await;
-                            }
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            if let Some(uploaded_file) = &uploaded_file {
-                                remove_file_if_exists(&uploaded_file.path).await;
-                            }
-                            return Err(ErrorResponse::BadRequest(format!(
-                                "Failed to read encrypted metadata: {error}."
-                            )));
-                        }
-                    },
-                );
-            }
-            Some("file") => {
-                if uploaded_file.is_some() {
-                    if let Some(uploaded_file) = &uploaded_file {
-                        remove_file_if_exists(&uploaded_file.path).await;
-                    }
-                    return Err(ErrorResponse::Validation(
-                        "Only one file is allowed.".to_string(),
-                    ));
+                        },
+                    );
                 }
-                original_name = field.file_name().map(str::to_string);
-                media_type = field.content_type().map(str::to_string);
-                uploaded_file = Some(
-                    receive_uploaded_file(&state, &mut field, available_quota_before_upload)
-                        .await?,
-                );
+                Some("encrypted_metadata") => {
+                    encrypted_metadata = Some(
+                        match read_bounded_text(
+                            &mut field,
+                            8192,
+                            "Encrypted metadata",
+                            upload_idle_timeout,
+                        )
+                        .await
+                        {
+                            Ok(metadata) => metadata,
+                            Err(error @ ErrorResponse::RequestTimeout(_)) => {
+                                if let Some(uploaded_file) = &uploaded_file {
+                                    remove_file_if_exists(&uploaded_file.path).await;
+                                }
+                                return Err(error);
+                            }
+                            Err(error) => {
+                                if let Some(uploaded_file) = &uploaded_file {
+                                    remove_file_if_exists(&uploaded_file.path).await;
+                                }
+                                return Err(ErrorResponse::BadRequest(format!(
+                                    "Failed to read encrypted metadata: {error}."
+                                )));
+                            }
+                        },
+                    );
+                }
+                Some("file") => {
+                    if uploaded_file.is_some() {
+                        if let Some(uploaded_file) = &uploaded_file {
+                            remove_file_if_exists(&uploaded_file.path).await;
+                        }
+                        return Err(ErrorResponse::Validation(
+                            "Only one file is allowed.".to_string(),
+                        ));
+                    }
+                    original_name = field.file_name().map(str::to_string);
+                    media_type = field.content_type().map(str::to_string);
+                    uploaded_file = Some(
+                        receive_uploaded_file(&state, &mut field, available_quota_before_upload)
+                            .await?,
+                    );
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
+        Ok::<(), ErrorResponse>(())
+    })
+    .await
+    .map_err(|_| upload_deadline_error(state.configuration.file.upload_maximum_duration_secs))??;
 
     let mut uploaded_file = uploaded_file
         .ok_or_else(|| ErrorResponse::Validation("Upload field 'file' is required.".to_string()))?;
@@ -664,9 +672,6 @@ pub(crate) async fn delete_room_with_files(
     delete_unreferenced_files(state, hashes).await
 }
 
-// TODO: A client can keep one of these slots open indefinitely by sending a chunk within every
-// idle window, so the remaining controls are this per-user slot count and the bandwidth limit,
-// which is disabled by default.
 fn begin_file_upload(
     state: &ServerState,
     user_id: Uuid,
@@ -840,6 +845,12 @@ async fn receive_uploaded_file(
 fn upload_stalled_error(timeout_seconds: u64) -> ErrorResponse {
     ErrorResponse::RequestTimeout(format!(
         "The file upload received no data for {timeout_seconds} seconds."
+    ))
+}
+
+fn upload_deadline_error(maximum_duration_seconds: u64) -> ErrorResponse {
+    ErrorResponse::RequestTimeout(format!(
+        "The file upload exceeded the {maximum_duration_seconds} second maximum duration."
     ))
 }
 

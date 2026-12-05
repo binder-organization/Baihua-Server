@@ -347,6 +347,8 @@ pub struct FileConfiguration {
     pub maximum_stored_file_bytes: u64,
     #[serde(default = "default_upload_idle_timeout_secs")]
     pub upload_idle_timeout_secs: u64,
+    #[serde(default = "default_upload_maximum_duration_secs")]
+    pub upload_maximum_duration_secs: u64,
     #[serde(default)]
     pub transfer_rate_limit_enabled: bool,
     #[serde(default)]
@@ -365,6 +367,7 @@ impl Default for FileConfiguration {
             maximum_temporary_upload_bytes: default_maximum_temporary_upload_bytes(),
             maximum_stored_file_bytes: default_maximum_stored_file_bytes(),
             upload_idle_timeout_secs: default_upload_idle_timeout_secs(),
+            upload_maximum_duration_secs: default_upload_maximum_duration_secs(),
             transfer_rate_limit_enabled: false,
             upload_mibps: 0,
             download_mibps: 0,
@@ -474,6 +477,9 @@ fn default_maximum_stored_file_bytes() -> u64 {
 }
 fn default_upload_idle_timeout_secs() -> u64 {
     30
+}
+fn default_upload_maximum_duration_secs() -> u64 {
+    2 * 60 * 60
 }
 
 impl Default for ServerConfiguration {
@@ -771,6 +777,10 @@ maximum_stored_file_bytes = 107374182400
 # When omitted, defaults to 30.
 upload_idle_timeout_secs = 30
 
+# The maximum duration of a file upload in seconds, even when data keeps arriving.
+# When omitted, defaults to 7200 (2 hours).
+upload_maximum_duration_secs = 7200
+
 # Whether file upload and download speed limits are enabled.
 # When omitted, defaults to false.
 transfer_rate_limit_enabled = false
@@ -926,6 +936,9 @@ download_mibps = 0
         }
         if self.file.upload_idle_timeout_secs == 0 {
             bail!("The file upload idle timeout cannot be 0.");
+        }
+        if self.file.upload_maximum_duration_secs == 0 {
+            bail!("The file upload maximum duration cannot be 0.");
         }
         if self.file.transfer_rate_limit_enabled
             && (self.file.upload_mibps == 0 || self.file.download_mibps == 0)

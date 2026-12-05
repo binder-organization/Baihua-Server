@@ -134,6 +134,11 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
             .parse()
             .context("Invalid file upload idle timeout.")?;
     }
+    if let Ok(upload_maximum_duration) = std::env::var("BAIHUA_FILE_UPLOAD_MAXIMUM_DURATION_SECS") {
+        configuration.file.upload_maximum_duration_secs = upload_maximum_duration
+            .parse()
+            .context("Invalid file upload maximum duration.")?;
+    }
     configuration.validate()?;
     if configuration.email_verification.sender_address.is_empty()
         || configuration.email_verification.server_address.is_empty()

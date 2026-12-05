@@ -62,6 +62,51 @@ def execute_statement(statement, parameters):
 
 
 class TestFileChat:
+    def test_upload_deadline_stops_continuous_small_chunks(
+        self, session: requests.Session, base_url: str
+    ):
+        token, _ = _register_and_login(session, base_url, prefix="uploaddeadlinefirst")
+        _, second_user = _register_and_login(session, base_url, prefix="uploaddeadlinesecond")
+        room_response = session.post(
+            f"{base_url}/api/v1/chat/rooms",
+            json={"is_group": True, "name": "Upload deadline", "usernames": [second_user["username"]]},
+            headers=authorization(token),
+        )
+        assert room_response.status_code == 201, room_response.text
+        room_id = room_response.json()["data"]["id"]
+        boundary = f"baihua-{uuid.uuid4().hex}"
+        partial_body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"slow.txt\"\r\n"
+            "Content-Type: text/plain\r\n\r\nfirst"
+        ).encode()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", int(base_url.rsplit(":", 1)[1]), timeout=12
+        )
+        try:
+            connection.putrequest("POST", f"/api/v1/chat/rooms/{room_id}/files")
+            connection.putheader("Authorization", f"Bearer {token}")
+            connection.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            connection.putheader("Content-Length", str(len(partial_body) + 100))
+            connection.endheaders()
+            connection.send(partial_body)
+            for _ in range(5):
+                time.sleep(1)
+                connection.send(b"x")
+            response = connection.getresponse()
+            assert response.status == 408
+            assert "maximum duration" in json.loads(response.read())["message"]
+        finally:
+            connection.close()
+        assert upload_temporary_files() == []
+        file_bytes = b"after deadline"
+        next_upload = session.post(
+            f"{base_url}/api/v1/chat/rooms/{room_id}/files",
+            data={"sha256": hashlib.sha256(file_bytes).hexdigest()},
+            files={"file": ("next.txt", file_bytes, "text/plain")},
+            headers=authorization(token),
+        )
+        assert next_upload.status_code == 201, next_upload.text
+
     def test_server_wide_upload_limit_releases_slots_after_timeout(
         self, session: requests.Session, base_url: str
     ):
