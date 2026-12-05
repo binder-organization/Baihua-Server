@@ -106,6 +106,7 @@ class ChatTest:
             "test_s17_websocket_rooms_listed_on_connect",
             "test_s18_websocket_new_message_broadcast",
             "test_s19_websocket_typing_indicator",
+            "test_typing_rejects_nonmember",
             "test_s20_websocket_user_online_offline",
             "test_s21_websocket_leave_stops_messages",
         }
@@ -700,6 +701,34 @@ class ChatTest:
                 ws_a.close()
         finally:
             ws_b.close()
+
+    def test_typing_rejects_nonmember(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        outsider_token, _ = _register_and_login(
+            session, base_url, prefix="typingoutsider"
+        )
+        websocket_address = base_url.replace("http", "ws")
+        room_member_socket = _ws_connect(websocket_address, self.token_b)
+        try:
+            _recv(room_member_socket)
+            outsider_socket = _ws_connect(websocket_address, outsider_token)
+            try:
+                _recv(outsider_socket)
+                outsider_socket.send(
+                    json.dumps({"type": "typing", "room_id": self.room_id})
+                )
+                error_message = _recv_until(outsider_socket, "error")
+                assert error_message["data"]["message"] == (
+                    "Insufficient permissions: You are not a member of this room."
+                )
+                room_member_socket.settimeout(1)
+                with pytest.raises(websocket.WebSocketTimeoutException):
+                    room_member_socket.recv()
+            finally:
+                outsider_socket.close()
+        finally:
+            room_member_socket.close()
 
     # ── S20 ────────────────────────────────────────────────────────────
 

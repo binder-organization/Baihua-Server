@@ -210,8 +210,8 @@ mod tests {
         assert!(!configuration.file.transfer_rate_limit_enabled);
         assert_eq!(configuration.file.upload_mibps, 0);
         assert_eq!(configuration.file.download_mibps, 0);
-        assert_eq!(configuration.file.maximum_concurrent_downloads, 16);
-        assert_eq!(configuration.file.maximum_total_download_mibps, 100);
+        assert_eq!(configuration.file.maximum_concurrent_downloads, 128);
+        assert_eq!(configuration.file.maximum_total_download_mibps, 512);
     }
 
     #[test]
@@ -490,10 +490,10 @@ fn default_upload_maximum_duration_secs() -> u64 {
     2 * 60 * 60
 }
 fn default_maximum_concurrent_downloads() -> u32 {
-    16
+    128
 }
 fn default_maximum_total_download_mibps() -> u32 {
-    100
+    512
 }
 
 impl Default for ServerConfiguration {
@@ -808,11 +808,11 @@ upload_mibps = 0
 download_mibps = 0
 
 # Maximum number of file downloads in progress in this server process.
-maximum_concurrent_downloads = 16
+maximum_concurrent_downloads = 128
 
 # Combined download bandwidth in mebibits per second in this server process.
 # This limit applies even when per-transfer rate limiting is disabled.
-maximum_total_download_mibps = 100
+maximum_total_download_mibps = 512
 "#
         .to_string()
     }

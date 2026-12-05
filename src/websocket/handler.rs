@@ -454,6 +454,12 @@ async fn handle_incoming(
             let room_id = Uuid::parse_str(room_id_str)
                 .map_err(|_| ErrorResponse::Validation("Invalid room_id UUID.".to_string()))?;
 
+            if !is_room_member(&state.pool, room_id, user.id).await? {
+                return Err(ErrorResponse::Forbidden(
+                    "You are not a member of this room.".to_string(),
+                ));
+            }
+
             let typing_msg = json!({
                 "type": WS_TYPING_INDICATOR,
                 "data": {
