@@ -210,6 +210,8 @@ mod tests {
         assert!(!configuration.file.transfer_rate_limit_enabled);
         assert_eq!(configuration.file.upload_mibps, 0);
         assert_eq!(configuration.file.download_mibps, 0);
+        assert_eq!(configuration.file.maximum_concurrent_downloads, 16);
+        assert_eq!(configuration.file.maximum_total_download_mibps, 100);
     }
 
     #[test]
@@ -355,6 +357,10 @@ pub struct FileConfiguration {
     pub upload_mibps: u32,
     #[serde(default)]
     pub download_mibps: u32,
+    #[serde(default = "default_maximum_concurrent_downloads")]
+    pub maximum_concurrent_downloads: u32,
+    #[serde(default = "default_maximum_total_download_mibps")]
+    pub maximum_total_download_mibps: u32,
 }
 
 impl Default for FileConfiguration {
@@ -371,6 +377,8 @@ impl Default for FileConfiguration {
             transfer_rate_limit_enabled: false,
             upload_mibps: 0,
             download_mibps: 0,
+            maximum_concurrent_downloads: default_maximum_concurrent_downloads(),
+            maximum_total_download_mibps: default_maximum_total_download_mibps(),
         }
     }
 }
@@ -480,6 +488,12 @@ fn default_upload_idle_timeout_secs() -> u64 {
 }
 fn default_upload_maximum_duration_secs() -> u64 {
     2 * 60 * 60
+}
+fn default_maximum_concurrent_downloads() -> u32 {
+    16
+}
+fn default_maximum_total_download_mibps() -> u32 {
+    100
 }
 
 impl Default for ServerConfiguration {
@@ -792,6 +806,13 @@ upload_mibps = 0
 # Download speed limit in mebibits per second.
 # Ignored when transfer_rate_limit_enabled is false.
 download_mibps = 0
+
+# Maximum number of file downloads in progress in this server process.
+maximum_concurrent_downloads = 16
+
+# Combined download bandwidth in mebibits per second in this server process.
+# This limit applies even when per-transfer rate limiting is disabled.
+maximum_total_download_mibps = 100
 "#
         .to_string()
     }
@@ -939,6 +960,11 @@ download_mibps = 0
         }
         if self.file.upload_maximum_duration_secs == 0 {
             bail!("The file upload maximum duration cannot be 0.");
+        }
+        if self.file.maximum_concurrent_downloads == 0
+            || self.file.maximum_total_download_mibps == 0
+        {
+            bail!("The file download limits cannot be 0.");
         }
         if self.file.transfer_rate_limit_enabled
             && (self.file.upload_mibps == 0 || self.file.download_mibps == 0)

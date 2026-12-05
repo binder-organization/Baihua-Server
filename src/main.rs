@@ -46,6 +46,8 @@ pub struct ServerState {
     pub file_uploads_directory: PathBuf,
     pub active_file_uploads: Arc<std::sync::Mutex<HashMap<uuid::Uuid, u32>>>,
     pub(crate) upload_resource_budget: Arc<std::sync::Mutex<chat::file::UploadResourceBudget>>,
+    pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) download_bandwidth_schedule: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
     pub(crate) login_rate_limiter: Arc<SlidingWindowRateLimiter>,
     pub(crate) register_rate_limiter: Arc<SlidingWindowRateLimiter>,
     pub(crate) shutting_down: Arc<AtomicBool>,

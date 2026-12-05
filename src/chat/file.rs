@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -570,6 +571,13 @@ pub async fn download_file(
     let media_type = row.get::<String, _>("media_type");
     let byte_size = row.get::<i64, _>("byte_size");
     let encrypted = row.get::<bool, _>("encrypted");
+    let download_slot = state
+        .download_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ErrorResponse::TooManyRequests("Too many file downloads are in progress.".to_string())
+        })?;
     let file = tokio::fs::File::open(state.files_directory.join(content_hash.trim()))
         .await
         .map_err(|error| match error.kind() {
@@ -589,6 +597,9 @@ pub async fn download_file(
         file,
         state.configuration.file.transfer_rate_limit_enabled,
         state.configuration.file.download_mibps,
+        state.configuration.file.maximum_total_download_mibps,
+        state.download_bandwidth_schedule.clone(),
+        download_slot,
     );
     let body = Body::from_stream(stream);
     Response::builder()
@@ -919,22 +930,64 @@ fn stream_file(
     file: tokio::fs::File,
     limit_enabled: bool,
     mibps: u32,
+    maximum_total_download_mibps: u32,
+    download_bandwidth_schedule: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
+    download_slot: OwnedSemaphorePermit,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     stream::unfold(
-        (file, vec![0_u8; 64 * 1024], 0_u64, Instant::now()),
-        move |(mut file, mut buffer, mut sent_bytes, started_at)| async move {
-            match file.read(&mut buffer).await {
-                Ok(0) => None,
-                Ok(read_bytes) => {
-                    sent_bytes = sent_bytes.saturating_add(read_bytes as u64);
-                    throttle_transfer(limit_enabled, mibps, sent_bytes, started_at).await;
-                    let chunk = Bytes::copy_from_slice(&buffer[..read_bytes]);
-                    Some((Ok(chunk), (file, buffer, sent_bytes, started_at)))
+        (
+            file,
+            vec![0_u8; 64 * 1024],
+            0_u64,
+            Instant::now(),
+            download_slot,
+        ),
+        move |(mut file, mut buffer, mut sent_bytes, started_at, download_slot)| {
+            let download_bandwidth_schedule = download_bandwidth_schedule.clone();
+            async move {
+                match file.read(&mut buffer).await {
+                    Ok(0) => None,
+                    Ok(read_bytes) => {
+                        sent_bytes = sent_bytes.saturating_add(read_bytes as u64);
+                        throttle_transfer(limit_enabled, mibps, sent_bytes, started_at).await;
+                        throttle_total_download(
+                            &download_bandwidth_schedule,
+                            maximum_total_download_mibps,
+                            read_bytes,
+                        )
+                        .await;
+                        let chunk = Bytes::copy_from_slice(&buffer[..read_bytes]);
+                        Some((
+                            Ok(chunk),
+                            (file, buffer, sent_bytes, started_at, download_slot),
+                        ))
+                    }
+                    Err(error) => Some((
+                        Err(error),
+                        (file, buffer, sent_bytes, started_at, download_slot),
+                    )),
                 }
-                Err(error) => Some((Err(error), (file, buffer, sent_bytes, started_at))),
             }
         },
     )
+}
+
+async fn throttle_total_download(
+    schedule: &tokio::sync::Mutex<tokio::time::Instant>,
+    mebibits_per_second: u32,
+    bytes: usize,
+) {
+    let duration_nanos =
+        bytes as u128 * 8 * 1_000_000_000 / (mebibits_per_second as u128 * 1024 * 1024);
+    let ready_at = {
+        let mut next_available = schedule.lock().await;
+        let now = tokio::time::Instant::now();
+        let ready_at = (*next_available).max(now)
+            + Duration::from_nanos(duration_nanos.min(u64::MAX as u128) as u64);
+        *next_available = ready_at;
+        ready_at
+    };
+    tokio::time::sleep_until(ready_at).await;
 }
 
 async fn throttle_transfer(

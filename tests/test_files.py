@@ -62,6 +62,46 @@ def execute_statement(statement, parameters):
 
 
 class TestFileChat:
+    def test_downloads_share_bandwidth_and_release_slots(
+        self, session: requests.Session, base_url: str
+    ):
+        token, _ = _register_and_login(session, base_url, prefix="downloadbudgetfirst")
+        _, second_user = _register_and_login(session, base_url, prefix="downloadbudgetsecond")
+        room_response = session.post(
+            f"{base_url}/api/v1/chat/rooms",
+            json={"is_group": True, "name": "Download budget", "usernames": [second_user["username"]]},
+            headers=authorization(token),
+        )
+        assert room_response.status_code == 201, room_response.text
+        room_id = room_response.json()["data"]["id"]
+        file_bytes = os.urandom(1024 * 1024)
+        upload = session.post(
+            f"{base_url}/api/v1/chat/rooms/{room_id}/files",
+            data={"sha256": hashlib.sha256(file_bytes).hexdigest()},
+            files={"file": ("budget.bin", file_bytes, "application/octet-stream")},
+            headers=authorization(token),
+        )
+        assert upload.status_code == 201, upload.text
+        download_url = f"{base_url}{upload.json()['data']['file']['download_url']}"
+
+        started_at = time.monotonic()
+        first_download = session.get(download_url, headers=authorization(token), stream=True)
+        second_download = session.get(download_url, headers=authorization(token), stream=True)
+        try:
+            assert first_download.status_code == 200
+            assert second_download.status_code == 200
+            third_download = session.get(download_url, headers=authorization(token))
+            assert third_download.status_code == 429, third_download.text
+            assert b"".join(first_download.iter_content(64 * 1024)) == file_bytes
+            assert b"".join(second_download.iter_content(64 * 1024)) == file_bytes
+            assert time.monotonic() - started_at >= 1.7
+        finally:
+            first_download.close()
+            second_download.close()
+        next_download = session.get(download_url, headers=authorization(token))
+        assert next_download.status_code == 200, next_download.text
+        assert next_download.content == file_bytes
+
     def test_upload_deadline_stops_continuous_small_chunks(
         self, session: requests.Session, base_url: str
     ):

@@ -237,7 +237,9 @@ class TestRun:
             "maximum_concurrent_uploads = 2\n"
             "maximum_temporary_upload_bytes = 12582912\n"
             "upload_idle_timeout_secs = 4\n"
-            "upload_maximum_duration_secs = 6\n",
+            "upload_maximum_duration_secs = 6\n"
+            "maximum_concurrent_downloads = 2\n"
+            "maximum_total_download_mibps = 8\n",
             encoding="utf-8",
         )
         self.environment["BAIHUA_DIR"] = str(app_directory)

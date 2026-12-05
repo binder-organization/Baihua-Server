@@ -296,6 +296,9 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         configuration.rate_limit.register_window_secs,
     ));
 
+    let download_slots = Arc::new(tokio::sync::Semaphore::new(
+        configuration.file.maximum_concurrent_downloads as usize,
+    ));
     let state = ServerState {
         configuration,
         pool,
@@ -312,6 +315,8 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         upload_resource_budget: Arc::new(std::sync::Mutex::new(
             crate::chat::file::UploadResourceBudget::default(),
         )),
+        download_slots,
+        download_bandwidth_schedule: Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())),
         login_rate_limiter,
         register_rate_limiter,
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
