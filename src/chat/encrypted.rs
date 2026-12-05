@@ -96,7 +96,11 @@ pub(crate) async fn handle_encrypt_request(
         .await?;
 
     // Mark room as pending (awaiting encrypt_accept).
-    state.connection_manager.mark_pending(room_id);
+    if !state.connection_manager.mark_pending(room_id) {
+        return Err(ErrorResponse::Conflict(
+            "Room already has a pending encrypted invitation.".to_string(),
+        ));
+    }
 
     // Forward invitation to the room.
     let invitation = json!({

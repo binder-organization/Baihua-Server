@@ -21,6 +21,7 @@ Scenarios:
   E16 – Encrypted + non-encrypted rooms coexist between same users
 """
 
+import base64
 import json
 import os
 import time
@@ -31,6 +32,11 @@ from datetime import datetime
 import pytest
 import requests
 import websocket
+
+
+SAMPLE_PUBLIC_KEY = base64.b64encode(bytes([1] * 32)).decode("ascii")
+SAMPLE_IDENTITY_KEY = base64.b64encode(bytes([2] * 32)).decode("ascii")
+SAMPLE_SIGNATURE = base64.b64encode(bytes([3] * 64)).decode("ascii")
 
 
 # ── helpers (mirroring test_chat.py style) ──────────────────────────
@@ -167,9 +173,9 @@ def _active_encrypted_session(session: requests.Session, base_url: str, prefix: 
                 "type": "encrypt_request",
                 "data": {
                     "room_id": room_id,
-                    "public_key": "TestRequestKey",
-                    "identity_key": "TestRequestIdentity",
-                    "signature": "TestRequestSignature",
+                    "public_key": SAMPLE_PUBLIC_KEY,
+                    "identity_key": SAMPLE_IDENTITY_KEY,
+                    "signature": SAMPLE_SIGNATURE,
                 },
             })
             _drain_until(second_socket, "encrypt_invitation")
@@ -177,9 +183,9 @@ def _active_encrypted_session(session: requests.Session, base_url: str, prefix: 
                 "type": "encrypt_accept",
                 "data": {
                     "room_id": room_id,
-                    "public_key": "TestAcceptKey",
-                    "identity_key": "TestAcceptIdentity",
-                    "signature": "TestAcceptSignature",
+                    "public_key": SAMPLE_PUBLIC_KEY,
+                    "identity_key": SAMPLE_IDENTITY_KEY,
+                    "signature": SAMPLE_SIGNATURE,
                 },
             })
             _drain_until(first_socket, "encrypt_accept_response")
@@ -209,6 +215,7 @@ class EncryptedChatTest:
             "test_e4_encrypt_request_sends_invitation",
             "test_e5_encrypt_accept_sends_response",
             "test_e6_both_ready_activates_session",
+            "test_handshake_rejects_invalid_fields",
         }:
             return
 
@@ -237,9 +244,9 @@ class EncryptedChatTest:
                         "type": "encrypt_request",
                         "data": {
                             "room_id": self.room_id,
-                            "public_key": "FixtureRequestKey",
-                            "identity_key": "FixtureRequestIdentity",
-                            "signature": "FixtureRequestSignature",
+                            "public_key": SAMPLE_PUBLIC_KEY,
+                            "identity_key": SAMPLE_IDENTITY_KEY,
+                            "signature": SAMPLE_SIGNATURE,
                         },
                     })
                     _drain_until(second_socket, "encrypt_invitation")
@@ -248,9 +255,9 @@ class EncryptedChatTest:
                             "type": "encrypt_accept",
                             "data": {
                                 "room_id": self.room_id,
-                                "public_key": "FixtureAcceptKey",
-                                "identity_key": "FixtureAcceptIdentity",
-                                "signature": "FixtureAcceptSignature",
+                                "public_key": SAMPLE_PUBLIC_KEY,
+                                "identity_key": SAMPLE_IDENTITY_KEY,
+                                "signature": SAMPLE_SIGNATURE,
                             },
                         })
                         _drain_until(first_socket, "encrypt_accept_response")
@@ -376,9 +383,9 @@ class EncryptedChatTest:
             try:
                 _recv(ws_a)  # connected
 
-                fake_pubkey = "AwEAAc7R3Y2JpY2lwaGVy"
-                fake_idkey = "BCowYQ8uJ1qL9zXy5vN4rT2w"
-                fake_sig = "MEQCIDT39gVn8Rzj7ZqF9W6kL3x1pS0n2dA4fG5hJ8kLmN0="
+                fake_pubkey = SAMPLE_PUBLIC_KEY
+                fake_idkey = SAMPLE_IDENTITY_KEY
+                fake_sig = SAMPLE_SIGNATURE
 
                 _send_ws(ws_a, {
                     "type": "encrypt_request",
@@ -418,9 +425,9 @@ class EncryptedChatTest:
             try:
                 _recv(ws_b)  # connected
 
-                fake_pubkey_b = "BPDkF7x2Cp8vN4tR4wL9mZ6qY3cX1vBn"
-                fake_idkey_b = "BL0pR8sT5uV2wY4zA6cE8gH0iJ2kM4oP"
-                fake_sig_b = "MEUCIQC7fG9n2a4D5s8J0kL3pO6rT9wE1yH2vN4mX8cB7fA="
+                fake_pubkey_b = SAMPLE_PUBLIC_KEY
+                fake_idkey_b = SAMPLE_IDENTITY_KEY
+                fake_sig_b = SAMPLE_SIGNATURE
 
                 _send_ws(ws_b, {
                     "type": "encrypt_accept",
@@ -443,6 +450,54 @@ class EncryptedChatTest:
                 ws_b.close()
         finally:
             ws_a.close()
+
+    def test_handshake_rejects_invalid_fields(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        websocket_address = base_url.replace("http", "ws")
+        inviter_socket = _ws_connect(websocket_address, self._token_a)
+        try:
+            _recv(inviter_socket)
+            acceptor_socket = _ws_connect(websocket_address, self._token_b)
+            try:
+                _recv(acceptor_socket)
+                valid_fields = {
+                    "room_id": self._room_id,
+                    "public_key": SAMPLE_PUBLIC_KEY,
+                    "identity_key": SAMPLE_IDENTITY_KEY,
+                    "signature": SAMPLE_SIGNATURE,
+                }
+                invalid_fields = (
+                    ("public_key", "A" * 1000, 32),
+                    ("identity_key", "!" * 44, 32),
+                    ("signature", SAMPLE_PUBLIC_KEY, 64),
+                )
+                for message_type, sender_socket, receiver_socket, response_type in (
+                    ("encrypt_request", inviter_socket, acceptor_socket, "encrypt_invitation"),
+                    ("encrypt_accept", acceptor_socket, inviter_socket, "encrypt_accept_response"),
+                ):
+                    for field, invalid_value, expected_bytes in invalid_fields:
+                        invalid_data = {**valid_fields, field: invalid_value}
+                        _send_ws(sender_socket, {"type": message_type, "data": invalid_data})
+                        error_message = _drain_until(sender_socket, "error")
+                        assert error_message["data"]["message"] == (
+                            f"Verification failed: Field '{field}' must be standard Base64 "
+                            f"encoding of exactly {expected_bytes} bytes."
+                        )
+                    _send_ws(sender_socket, {"type": message_type, "data": valid_fields})
+                    response = _drain_until(receiver_socket, response_type)
+                    for field in ("public_key", "identity_key", "signature"):
+                        assert response["data"][field] == valid_fields[field]
+                    if message_type == "encrypt_request":
+                        _send_ws(sender_socket, {"type": message_type, "data": valid_fields})
+                        error_message = _drain_until(sender_socket, "error")
+                        assert error_message["data"]["message"] == (
+                            "Conflict: Room already has a pending encrypted invitation."
+                        )
+            finally:
+                acceptor_socket.close()
+        finally:
+            inviter_socket.close()
 
     # ── E6 ─────────────────────────────────────────────────────────────
 
@@ -510,9 +565,9 @@ class EncryptedChatTest:
                     "type": "encrypt_request",
                     "data": {
                         "room_id": room_id,
-                        "public_key": "DummyPubKeyE7A",
-                        "identity_key": "DummyIdKeyE7A",
-                        "signature": "DummySigE7A",
+                        "public_key": SAMPLE_PUBLIC_KEY,
+                        "identity_key": SAMPLE_IDENTITY_KEY,
+                        "signature": SAMPLE_SIGNATURE,
                     },
                 })
                 _drain_until(ws_b, "encrypt_invitation")
@@ -521,9 +576,9 @@ class EncryptedChatTest:
                     "type": "encrypt_accept",
                     "data": {
                         "room_id": room_id,
-                        "public_key": "DummyPubKeyE7B",
-                        "identity_key": "DummyIdKeyE7B",
-                        "signature": "DummySigE7B",
+                        "public_key": SAMPLE_PUBLIC_KEY,
+                        "identity_key": SAMPLE_IDENTITY_KEY,
+                        "signature": SAMPLE_SIGNATURE,
                     },
                 })
                 _drain_until(ws_a, "encrypt_accept_response")
@@ -629,9 +684,9 @@ class EncryptedChatTest:
                     "type": "encrypt_request",
                     "data": {
                         "room_id": room_id,
-                        "public_key": "KeyE9A",
-                        "identity_key": "IdKeyE9A",
-                        "signature": "SigE9A",
+                        "public_key": SAMPLE_PUBLIC_KEY,
+                        "identity_key": SAMPLE_IDENTITY_KEY,
+                        "signature": SAMPLE_SIGNATURE,
                     },
                 })
                 _drain_until(ws_b, "encrypt_invitation")
@@ -639,9 +694,9 @@ class EncryptedChatTest:
                     "type": "encrypt_accept",
                     "data": {
                         "room_id": room_id,
-                        "public_key": "KeyE9B",
-                        "identity_key": "IdKeyE9B",
-                        "signature": "SigE9B",
+                        "public_key": SAMPLE_PUBLIC_KEY,
+                        "identity_key": SAMPLE_IDENTITY_KEY,
+                        "signature": SAMPLE_SIGNATURE,
                     },
                 })
                 _drain_until(ws_a, "encrypt_accept_response")
@@ -729,9 +784,9 @@ class EncryptedChatTest:
                     "type": "encrypt_request",
                     "data": {
                         "room_id": room_id,
-                        "public_key": "KeyE11A",
-                        "identity_key": "IdKeyE11A",
-                        "signature": "SigE11A",
+                        "public_key": SAMPLE_PUBLIC_KEY,
+                        "identity_key": SAMPLE_IDENTITY_KEY,
+                        "signature": SAMPLE_SIGNATURE,
                     },
                 })
                 _drain_until(ws_b, "encrypt_invitation")
@@ -739,9 +794,9 @@ class EncryptedChatTest:
                     "type": "encrypt_accept",
                     "data": {
                         "room_id": room_id,
-                        "public_key": "KeyE11B",
-                        "identity_key": "IdKeyE11B",
-                        "signature": "SigE11B",
+                        "public_key": SAMPLE_PUBLIC_KEY,
+                        "identity_key": SAMPLE_IDENTITY_KEY,
+                        "signature": SAMPLE_SIGNATURE,
                     },
                 })
                 _drain_until(ws_a, "encrypt_accept_response")
@@ -827,9 +882,9 @@ class EncryptedChatTest:
                 "type": "encrypt_request",
                 "data": {
                     "room_id": room_id,
-                    "public_key": "FakeKeyE13",
-                    "identity_key": "FakeIdE13",
-                    "signature": "FakeSigE13",
+                    "public_key": SAMPLE_PUBLIC_KEY,
+                    "identity_key": SAMPLE_IDENTITY_KEY,
+                    "signature": SAMPLE_SIGNATURE,
                 },
             })
 

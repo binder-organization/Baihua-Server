@@ -8,6 +8,8 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -556,9 +558,9 @@ async fn handle_incoming(
                 ErrorResponse::Validation("Missing 'data' in encrypt_request.".to_string())
             })?;
             let room_id = parse_uuid_field(data, "room_id")?;
-            let public_key = parse_string_field(data, "public_key")?;
-            let identity_key = parse_string_field(data, "identity_key")?;
-            let signature = parse_string_field(data, "signature")?;
+            let public_key = parse_handshake_field(data, "public_key", 32)?;
+            let identity_key = parse_handshake_field(data, "identity_key", 32)?;
+            let signature = parse_handshake_field(data, "signature", 64)?;
             encrypted::handle_encrypt_request(
                 state,
                 user,
@@ -575,9 +577,9 @@ async fn handle_incoming(
                 ErrorResponse::Validation("Missing 'data' in encrypt_accept.".to_string())
             })?;
             let room_id = parse_uuid_field(data, "room_id")?;
-            let public_key = parse_string_field(data, "public_key")?;
-            let identity_key = parse_string_field(data, "identity_key")?;
-            let signature = parse_string_field(data, "signature")?;
+            let public_key = parse_handshake_field(data, "public_key", 32)?;
+            let identity_key = parse_handshake_field(data, "identity_key", 32)?;
+            let signature = parse_handshake_field(data, "signature", 64)?;
             encrypted::handle_encrypt_accept(
                 state,
                 user,
@@ -673,4 +675,28 @@ fn parse_string_field(data: &serde_json::Value, field: &str) -> Result<String, E
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| ErrorResponse::Validation(format!("Missing '{}' field.", field)))
+}
+
+fn parse_handshake_field(
+    data: &serde_json::Value,
+    field: &str,
+    expected_bytes: usize,
+) -> Result<String, ErrorResponse> {
+    let encoded = data
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ErrorResponse::Validation(format!("Missing '{field}' field.")))?;
+    let invalid_field = || {
+        ErrorResponse::Validation(format!(
+            "Field '{field}' must be standard Base64 encoding of exactly {expected_bytes} bytes."
+        ))
+    };
+    if encoded.len() != expected_bytes.div_ceil(3) * 4 {
+        return Err(invalid_field());
+    }
+    let decoded = BASE64.decode(encoded).map_err(|_| invalid_field())?;
+    if decoded.len() != expected_bytes {
+        return Err(invalid_field());
+    }
+    Ok(encoded.to_string())
 }

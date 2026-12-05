@@ -225,12 +225,12 @@ impl ConnectionManager {
     }
 
     // Mark a room as pending (encrypt_request sent, awaiting accept).
-    pub fn mark_pending(&self, room_id: Uuid) {
+    pub fn mark_pending(&self, room_id: Uuid) -> bool {
         let mut map = self
             .pending_states
             .write()
             .expect("ConnectionManager pending_states lock poisoned");
-        map.insert(room_id);
+        map.insert(room_id)
     }
 
     // Check whether a room has a pending encrypt_request.
