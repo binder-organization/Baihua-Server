@@ -109,6 +109,7 @@ class TestRun:
             "BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT": "false",
             "BAIHUA_GREET_MESSAGE": "Welcome to the test server.",
             "BAIHUA_TEST_FILES_DIRECTORY": str(self.test_files_directory),
+            "BAIHUA_TEST_CONFIGURATION_PATH": str(self.temporary_directory / "app" / "config.toml"),
             "BAIHUA_TEST_MAIL_DIRECTORY": str(self.mail_directory),
             "BAIHUA_TEST_MAIL_MESSAGES_DIRECTORY": str(self.mail_messages_directory),
             "BAIHUA_MAIL_SENDER_ADDRESS": "verification@example.test",
@@ -226,11 +227,11 @@ class TestRun:
         self.environment.update({name: os.environ[name] for name in required})
         log(f"Using explicitly selected test database: {self.environment['POSTGRES_DB']}")
 
-    def write_server_configuration(self, port):
+    def write_server_configuration(self, port, host="127.0.0.1"):
         app_directory = self.temporary_directory / "app"
         app_directory.mkdir()
         (app_directory / "config.toml").write_text(
-            f'[web]\nhost = "127.0.0.1"\nport = {port}\nrequest_timeout_secs = 2\n'
+            f'[web]\nhost = "{host}"\nport = {port}\nrequest_timeout_secs = 2\n'
             "[logs]\n[database]\n[user]\n"
             "[rate_limit]\nlogin_max_requests = 10000\nregister_max_requests = 10000\n"
             "[file]\nmaximum_concurrent_uploads_per_user = 1\n"
@@ -243,7 +244,6 @@ class TestRun:
             encoding="utf-8",
         )
         self.environment["BAIHUA_DIR"] = str(app_directory)
-        self.environment["BAIHUA_TEST_FILES_DIRECTORY"] = str(app_directory / "files")
 
     def start_local_server(self):
         build = subprocess.run(
@@ -262,6 +262,9 @@ class TestRun:
         )
         port = choose_port()
         self.write_server_configuration(port)
+        self.environment["BAIHUA_TEST_FILES_DIRECTORY"] = str(
+            self.temporary_directory / "app" / "files"
+        )
         self.environment["BAIHUA_ENV"] = "production"
         self.environment["BAIHUA_VERIFICATION_BASE_URL"] = f"https://localhost:{port}"
         self.server_log_file = self.server_log_path.open("w", encoding="utf-8")
@@ -277,6 +280,7 @@ class TestRun:
         self.wait_until_healthy()
 
     def start_container_server(self):
+        self.write_server_configuration(2424, host="0.0.0.0")
         self.environment["BAIHUA_VERIFICATION_BASE_URL"] = "https://localhost:2424"
         build_options = (
             ("--no-build", "--pull", "never")

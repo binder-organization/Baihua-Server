@@ -53,9 +53,6 @@ services:
       BAIHUA_DIR: /app/.baihua
       BIND_HOST: 0.0.0.0
       BAIHUA_ENCRYPTED_GRACE_PERIOD_SECS: ${BAIHUA_ENCRYPTED_GRACE_PERIOD_SECS}
-      BAIHUA_REQUEST_TIMEOUT_SECS: "2"
-      BAIHUA_MAXIMUM_CONCURRENT_UPLOADS_PER_USER: "1"
-      BAIHUA_FILE_UPLOAD_IDLE_TIMEOUT_SECS: "4"
       BAIHUA_MAIL_SENDER_ADDRESS: ${BAIHUA_MAIL_SENDER_ADDRESS}
       BAIHUA_MAIL_SERVER_ADDRESS: ${BAIHUA_MAIL_SERVER_ADDRESS}
       BAIHUA_MAIL_SERVER_PORT: ${BAIHUA_MAIL_SERVER_PORT}
@@ -72,6 +69,10 @@ services:
       - target: 2424
         host_ip: 127.0.0.1
     volumes:
+      - type: bind
+        source: ${BAIHUA_TEST_CONFIGURATION_PATH}
+        target: /app/.baihua/config.toml
+        read_only: true
       - type: bind
         source: ${BAIHUA_TEST_FILES_DIRECTORY}
         target: /app/.baihua/files
