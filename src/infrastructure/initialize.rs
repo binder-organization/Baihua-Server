@@ -10,8 +10,6 @@ use anyhow::{Context, Result, anyhow};
 use dirs::home_dir;
 use jsonwebtoken::crypto::{CryptoProvider, rust_crypto::DEFAULT_PROVIDER};
 use lettre::message::Mailbox;
-use lettre::transport::smtp::client::Certificate;
-use lettre::transport::smtp::client::TlsParameters;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -19,6 +17,20 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::fs;
 use tracing::info;
+
+fn read_switch(name: &str) -> Result<bool> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .with_context(|| format!("Invalid {name} value.")),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Invalid {name} value.")),
+    }
+}
+
+fn is_hexadecimal_secret(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 
 pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSystem)> {
     println!("Initialize: Start initializing the server.");
@@ -140,6 +152,18 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
             .context("Invalid file upload maximum duration.")?;
     }
     configuration.validate()?;
+    let require_post_quantum_transport = read_switch("BAIHUA_REQUIRE_POST_QUANTUM_TRANSPORT")?;
+    let allow_traditional_mail = read_switch("BAIHUA_MAIL_ALLOW_TRADITIONAL_TRANSPORT")?;
+    let require_post_quantum_mail = require_post_quantum_transport && !allow_traditional_mail;
+    if require_post_quantum_transport
+        && (!environment.is_production() || !configuration.web.require_encrypted_transport)
+    {
+        anyhow::bail!("Post-quantum deployment requires production encrypted transport.");
+    }
+    if require_post_quantum_mail {
+        crate::user::email_verification::install_post_quantum_mail_provider()?;
+    }
+
     if configuration.email_verification.sender_address.is_empty()
         || configuration.email_verification.server_address.is_empty()
         || configuration.email_verification.verification_url.is_empty()
@@ -171,31 +195,25 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
             anyhow::bail!("The email template must contain {{verification_url}}.");
         }
     }
-    if !configuration
-        .email_verification
-        .trusted_root_certificate_path
-        .is_empty()
+    crate::user::email_verification::mail_transport_parameters(
+        &configuration.email_verification,
+        require_post_quantum_mail,
+    )?;
+    let mail_access_token_path = std::env::var("BAIHUA_MAIL_ACCESS_TOKEN_PATH").unwrap_or_default();
+    let mail_authentication_password = std::env::var("BAIHUA_MAIL_PASSWORD").unwrap_or_default();
+    if !mail_access_token_path.is_empty()
+        && (configuration.email_verification.username.is_empty()
+            || !mail_authentication_password.is_empty())
     {
-        let certificate = fs::read(
-            &configuration
-                .email_verification
-                .trusted_root_certificate_path,
-        )
-        .await
-        .context("Failed to read the trusted mail certificate.")?;
-        let certificate =
-            Certificate::from_pem(&certificate).context("Invalid trusted mail certificate.")?;
-        TlsParameters::builder(configuration.email_verification.server_address.clone())
-            .add_root_certificate(certificate)
-            .build()
-            .context("Failed to configure trusted mail certificate.")?;
+        anyhow::bail!("Mail access token authentication requires a username and no mail password.");
     }
     if !configuration.email_verification.username.is_empty()
-        && std::env::var("BAIHUA_MAIL_PASSWORD")
-            .unwrap_or_default()
-            .is_empty()
+        && mail_authentication_password.is_empty()
+        && mail_access_token_path.is_empty()
     {
-        anyhow::bail!("BAIHUA_MAIL_PASSWORD is required when mail authentication is configured.");
+        anyhow::bail!(
+            "Mail authentication requires BAIHUA_MAIL_PASSWORD or BAIHUA_MAIL_ACCESS_TOKEN_PATH."
+        );
     }
 
     let directory = Directory {
@@ -206,37 +224,6 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
     let log_system = log::init_log(&directory, &configuration, environment)
         .map_err(|error| anyhow!("Failed to initialize logging system: {}.", error))?;
 
-    let pool = get_pool(environment, &configuration.database).await?;
-
-    let migrations_path = if environment.is_production() {
-        let exe = std::env::current_exe()
-            .context("Failed to determine binary location for migrations.")?;
-        let exe_dir = exe
-            .parent()
-            .context("Binary path has no parent directory.")?
-            .to_path_buf();
-        exe_dir.join("migrations")
-    } else if environment.is_development() {
-        // In the development environment, it directly calls existing SQL.
-        std::path::PathBuf::from("migrations")
-    } else {
-        unreachable!()
-    };
-
-    let migrator = sqlx::migrate::Migrator::new(migrations_path)
-        .await
-        .context("Failed to load migrations.")?;
-
-    migrator
-        .run(&pool)
-        .await
-        .context("Failed to run migrations.")?;
-
-    info!("Database initialized.");
-
-    CryptoProvider::install_default(&DEFAULT_PROVIDER)
-        .expect("Failed to install the default crypto provider.");
-
     let jwt_secret = environment
         .require_variable("JWT_SECRET", "default-jwt-secret-key")
         .context("Failed to load JWT secret.")?;
@@ -245,8 +232,18 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
     }
 
     let trusted_proxy_hosts = std::env::var("BAIHUA_TRUSTED_PROXY_HOSTS").unwrap_or_default();
-    let trusted_proxy_secret_digest = match std::env::var("BAIHUA_TRUSTED_PROXY_SECRET") {
-        Ok(secret) if !secret.is_empty() => {
+    let trusted_proxy_secret = std::env::var("BAIHUA_TRUSTED_PROXY_SECRET").unwrap_or_default();
+    if require_post_quantum_transport
+        && (!is_hexadecimal_secret(&jwt_secret)
+            || !is_hexadecimal_secret(&trusted_proxy_secret)
+            || jwt_secret.eq_ignore_ascii_case(&trusted_proxy_secret))
+    {
+        anyhow::bail!(
+            "Post-quantum deployment requires independently generated 32-byte hexadecimal token and proxy secrets."
+        );
+    }
+    let trusted_proxy_secret_digest = match trusted_proxy_secret.as_str() {
+        secret if !secret.is_empty() => {
             if secret.len() < 32 || secret.starts_with("replace-") {
                 anyhow::bail!(
                     "The trusted proxy secret must be a random value of at least 32 bytes."
@@ -280,6 +277,45 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         trusted_proxy_addresses.extend(addresses);
     }
 
+    let pool = get_pool(
+        environment,
+        &configuration.database,
+        require_post_quantum_transport,
+    )
+    .await?;
+
+    let migrations_path = if environment.is_production() {
+        let exe = std::env::current_exe()
+            .context("Failed to determine binary location for migrations.")?;
+        let exe_dir = exe
+            .parent()
+            .context("Binary path has no parent directory.")?
+            .to_path_buf();
+        exe_dir.join("migrations")
+    } else if environment.is_development() {
+        // In the development environment, it directly calls existing SQL.
+        std::path::PathBuf::from("migrations")
+    } else {
+        unreachable!()
+    };
+
+    let migrator = sqlx::migrate::Migrator::new(migrations_path)
+        .await
+        .context("Failed to load migrations.")?;
+
+    migrator
+        .run(&pool)
+        .await
+        .context("Failed to run migrations.")?;
+
+    info!("Database initialized.");
+    if require_post_quantum_transport && allow_traditional_mail {
+        tracing::warn!("The operator enabled the traditional encrypted mail transport exception.");
+    }
+
+    CryptoProvider::install_default(&DEFAULT_PROVIDER)
+        .expect("Failed to install the default crypto provider.");
+
     let invalid_account_password_hash = crate::user::hash_password(
         "invalid-account-password".to_string(),
         configuration.user.bcrypt_cost,
@@ -307,6 +343,9 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         trusted_proxy_secret_digest,
         trusted_proxy_addresses,
         environment,
+        require_post_quantum_transport,
+        require_post_quantum_mail,
+        mail_access_token_path,
         connection_manager: Arc::new(ConnectionManager::new()),
         avatars_directory: app_directory.join("avatars"),
         files_directory: app_directory.join("files"),

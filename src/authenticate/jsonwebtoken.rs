@@ -1,6 +1,6 @@
 use crate::common::error::ErrorResponse;
 use chrono::{Duration, Utc};
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -34,7 +34,7 @@ pub async fn generate_token(
     };
 
     encode(
-        &Header::default(),
+        &Header::new(Algorithm::HS256),
         &claims,
         &EncodingKey::from_secret(secret.as_ref()),
     )
@@ -48,7 +48,7 @@ pub fn validate_token(token: &str, secret: &str) -> Result<Claims, ErrorResponse
     decode::<Claims>(
         token,
         &DecodingKey::from_secret(secret.as_ref()),
-        &Validation::default(),
+        &Validation::new(Algorithm::HS256),
     )
     .map(|token_data| token_data.claims)
     .map_err(|error| {

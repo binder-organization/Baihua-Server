@@ -16,9 +16,10 @@ ARG TARGETPLATFORM
 WORKDIR /app
 
 # Install build-time system dependencies
-#   libssl-dev, pkg-config — required by sqlx (TLS) and jsonwebtoken
+#   CMake and a C++ compiler build the AWS-LC provider.
+#   OpenSSL development headers and pkg-config support the DB client.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libssl-dev pkg-config \
+    && apt-get install -y --no-install-recommends cmake g++ libssl-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 COPY Cargo.toml Cargo.lock ./

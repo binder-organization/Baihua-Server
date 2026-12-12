@@ -34,3 +34,5 @@ AGENTS.md
 
 # Tests
 tests/
+
+.env.post-quantum

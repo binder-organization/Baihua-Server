@@ -1,6 +1,8 @@
 use crate::ServerState;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
+use crate::infrastructure::config::EmailVerificationConfiguration;
+use anyhow::Context;
 use axum::Json;
 use axum::extract::{
     Query, State,
@@ -10,9 +12,12 @@ use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
 use lettre::message::{Mailbox, Message};
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::transport::smtp::client::{Certificate, Tls, TlsParameters};
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::{
+    Certificate, CertificateStore, Tls, TlsParameters, TlsVersion,
+};
 use lettre::{SmtpTransport, Transport};
+use rand::{TryRngCore, rngs::OsRng};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -140,6 +145,51 @@ pub async fn resend_verification(
     ))
 }
 
+pub(crate) fn install_post_quantum_mail_provider() -> anyhow::Result<()> {
+    use rustls::SignatureScheme;
+    use rustls::crypto::WebPkiSupportedAlgorithms;
+    use rustls::crypto::aws_lc_rs::{cipher_suite, default_provider, kx_group};
+    use webpki::aws_lc_rs::ML_DSA_44;
+
+    static SIGNATURE_VERIFICATION: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms {
+        all: &[ML_DSA_44],
+        mapping: &[(SignatureScheme::ML_DSA_44, &[ML_DSA_44])],
+    };
+    let mut provider = default_provider();
+    provider.kx_groups = vec![kx_group::MLKEM768];
+    provider.cipher_suites = vec![cipher_suite::TLS13_AES_256_GCM_SHA384];
+    provider.signature_verification_algorithms = SIGNATURE_VERIFICATION;
+    provider
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("Failed to install the post-quantum mail transport policy."))
+}
+
+pub(crate) fn mail_transport_parameters(
+    configuration: &EmailVerificationConfiguration,
+    require_post_quantum: bool,
+) -> anyhow::Result<TlsParameters> {
+    let mut parameters = TlsParameters::builder(configuration.server_address.clone());
+    if require_post_quantum {
+        anyhow::ensure!(
+            !configuration.trusted_root_certificate_path.is_empty(),
+            "Post-quantum mail requires a dedicated trusted root certificate."
+        );
+        parameters = parameters
+            .certificate_store(CertificateStore::None)
+            .set_min_tls_version(TlsVersion::Tlsv13);
+    }
+    if !configuration.trusted_root_certificate_path.is_empty() {
+        let certificate = std::fs::read(&configuration.trusted_root_certificate_path)
+            .context("Failed to read the trusted mail certificate.")?;
+        parameters = parameters.add_root_certificate(
+            Certificate::from_pem(&certificate).context("Invalid trusted mail certificate.")?,
+        );
+    }
+    parameters
+        .build()
+        .context("Failed to configure mail transport.")
+}
+
 pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(), ErrorResponse> {
     let configuration = &state.configuration.email_verification;
     let mut transaction = state.pool.begin().await?;
@@ -180,7 +230,10 @@ pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(),
         ));
     }
 
-    let token: [u8; 32] = rand::random();
+    let mut token = [0_u8; 32];
+    OsRng.try_fill_bytes(&mut token).map_err(|_| {
+        ErrorResponse::InternalError("Failed to generate a verification token.".to_string())
+    })?;
     let token_hash = Sha256::digest(token);
     let encoded_token = URL_SAFE_NO_PAD.encode(token);
     let verification_url = format!(
@@ -222,52 +275,48 @@ pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(),
         .map_err(|error| {
             ErrorResponse::InternalError(format!("Cannot build verification message: {error}"))
         })?;
-    let server_address = configuration.server_address.clone();
-    let server_port = configuration.server_port;
-    let security = configuration.security.clone();
-    let mail_username = configuration.username.clone();
-    let mail_password = std::env::var("BAIHUA_MAIL_PASSWORD").unwrap_or_default();
-    let trusted_root_certificate_path = configuration.trusted_root_certificate_path.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut builder = if security == "implicit" {
-            SmtpTransport::relay(&server_address)
+    let transport_configuration = configuration.clone();
+    let require_post_quantum_mail = state.require_post_quantum_mail;
+    let mail_access_token_path = state.mail_access_token_path.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let parameters =
+            mail_transport_parameters(&transport_configuration, require_post_quantum_mail)?;
+        let transport = if transport_configuration.security == "implicit" {
+            Tls::Wrapper(parameters)
         } else {
-            SmtpTransport::starttls_relay(&server_address)
+            Tls::Required(parameters)
+        };
+        let mut builder = SmtpTransport::builder_dangerous(&transport_configuration.server_address)
+            .tls(transport)
+            .port(transport_configuration.server_port)
+            .timeout(Some(StandardDuration::from_secs(10)));
+        if !mail_access_token_path.is_empty() {
+            let token = std::fs::read_to_string(mail_access_token_path)
+                .context("Failed to read the mail access token.")?;
+            let token = token.trim();
+            anyhow::ensure!(!token.is_empty(), "The mail access token is empty.");
+            builder = builder
+                .authentication(vec![Mechanism::Xoauth2])
+                .credentials(Credentials::new(
+                    transport_configuration.username,
+                    token.to_owned(),
+                ));
+        } else if !transport_configuration.username.is_empty() {
+            let password = std::env::var("BAIHUA_MAIL_PASSWORD")?;
+            builder =
+                builder.credentials(Credentials::new(transport_configuration.username, password));
         }
-        .map_err(|error| error.to_string())?
-        .port(server_port)
-        .timeout(Some(StandardDuration::from_secs(10)));
-        if !trusted_root_certificate_path.is_empty() {
-            let certificate =
-                std::fs::read(&trusted_root_certificate_path).map_err(|error| error.to_string())?;
-            let certificate =
-                Certificate::from_pem(&certificate).map_err(|error| error.to_string())?;
-            let parameters = TlsParameters::builder(server_address)
-                .add_root_certificate(certificate)
-                .build()
-                .map_err(|error| error.to_string())?;
-            builder = builder.tls(if security == "implicit" {
-                Tls::Wrapper(parameters)
-            } else {
-                Tls::Required(parameters)
-            });
-        }
-        if !mail_username.is_empty() {
-            builder = builder.credentials(Credentials::new(mail_username, mail_password));
-        }
-        builder
-            .build()
-            .send(&message)
-            .map_err(|error| error.to_string())?;
-        Ok::<(), String>(())
+        builder.build().send(&message)?;
+        Ok(())
     })
     .await
-    .map_err(|error| {
-        warn!("Mail task failed: {error}");
+    .map_err(|_| {
+        warn!("Mail delivery task failed.");
         ErrorResponse::ServiceUnavailable("Email delivery is temporarily unavailable.".to_string())
     })?
-    .map_err(|error| {
-        warn!("Mail delivery failed: {error}");
+    .map_err(|_| {
+        // A remote reply can include addresses or verification link contents.
+        warn!("Encrypted verification mail could not be delivered.");
         ErrorResponse::ServiceUnavailable("Email delivery is temporarily unavailable.".to_string())
     })?;
 

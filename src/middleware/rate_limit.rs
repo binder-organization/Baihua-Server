@@ -6,7 +6,6 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -121,26 +120,18 @@ fn extract_client_ip(
         .map(|connection| connection.0.ip())
         .ok_or_else(|| ErrorResponse::InternalError("Client address unavailable.".to_string()))?;
 
-    if trusted_proxy_addresses.contains(&peer_address)
-        && let Some(expected_digest) = trusted_proxy_secret_digest
-        && let Some(secret) = request.headers().get("x-baihua-proxy-secret")
+    if super::encrypted_transport::is_trusted_proxy(
+        request,
+        peer_address,
+        trusted_proxy_addresses,
+        trusted_proxy_secret_digest,
+    ) && let Some(client_address) = request
+        .headers()
+        .get("x-real-ip")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse().ok())
     {
-        let received_digest: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
-        let difference = received_digest
-            .iter()
-            .zip(expected_digest.iter())
-            .fold(0_u8, |difference, (received, expected)| {
-                difference | (received ^ expected)
-            });
-        if difference == 0
-            && let Some(client_address) = request
-                .headers()
-                .get("x-real-ip")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok())
-        {
-            return Ok(client_address);
-        }
+        return Ok(client_address);
     }
 
     Ok(peer_address)

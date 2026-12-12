@@ -1,0 +1,108 @@
+services:
+  database:
+    image: postgres:18
+    network_mode: none
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_BOOTSTRAP_PASSWORD:?Set a separate DB bootstrap password}
+      BAIHUA_DB_ROLE: ${POSTGRES_USER:?Set the application DB role}
+      BAIHUA_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set the application DB password}
+      POSTGRES_DB: ${POSTGRES_DB:-baihua}
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+    command: ["postgres", "-c", "listen_addresses="]
+    volumes:
+      - database-data:/var/lib/postgresql
+      - database-socket:/var/run/postgresql
+      - ./deploy/post-quantum/database-role.sql:/docker-entrypoint-initdb.d/10-baihua-role.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h /var/run/postgresql -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  server:
+    build: .
+    networks:
+      - origin
+      - mail
+    environment:
+      BAIHUA_ENV: production
+      BAIHUA_DIR: /app/.baihua
+      BIND_HOST: 0.0.0.0
+      BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT: "true"
+      BAIHUA_REQUIRE_POST_QUANTUM_TRANSPORT: "true"
+      BAIHUA_TRUSTED_PROXY_HOSTS: entry
+      BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET:?Set an independent proxy secret}
+      JWT_SECRET: ${JWT_SECRET:?Set an independent token secret}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-baihua}
+      POSTGRES_PORT: "5432"
+      POSTGRES_SOCKET_DIRECTORY: /var/run/postgresql
+      BAIHUA_DOMAIN: ${BAIHUA_DOMAIN:?Set the public DNS name}
+      BAIHUA_GREET_MESSAGE: ${BAIHUA_GREET_MESSAGE:-}
+      BAIHUA_VERIFICATION_BASE_URL: https://${BAIHUA_DOMAIN}:${BAIHUA_PUBLIC_PORT:-2424}
+      BAIHUA_MAIL_ALLOW_TRADITIONAL_TRANSPORT: ${BAIHUA_MAIL_ALLOW_TRADITIONAL_TRANSPORT:-false}
+      BAIHUA_MAIL_SENDER_ADDRESS: ${BAIHUA_MAIL_SENDER_ADDRESS:?Set the authorized sender address}
+      BAIHUA_MAIL_SENDER_NAME: ${BAIHUA_MAIL_SENDER_NAME:-}
+      BAIHUA_MAIL_SERVER_ADDRESS: ${BAIHUA_MAIL_SERVER_ADDRESS:?Set the authorized mail provider}
+      BAIHUA_MAIL_SERVER_PORT: ${BAIHUA_MAIL_SERVER_PORT:-587}
+      BAIHUA_MAIL_SECURITY: ${BAIHUA_MAIL_SECURITY:-starttls}
+      BAIHUA_MAIL_USERNAME: ${BAIHUA_MAIL_USERNAME:-}
+      BAIHUA_MAIL_PASSWORD: ${BAIHUA_MAIL_PASSWORD:-}
+      BAIHUA_MAIL_ACCESS_TOKEN_PATH: ${BAIHUA_MAIL_ACCESS_TOKEN_PATH:-}
+      BAIHUA_MAIL_TRUSTED_ROOT_CERTIFICATE_PATH: ${BAIHUA_MAIL_TRUSTED_ROOT_CERTIFICATE_PATH:-}
+      BAIHUA_MAIL_SUBJECT: ${BAIHUA_MAIL_SUBJECT:-}
+      BAIHUA_MAIL_TEMPLATE_PATH: ${BAIHUA_MAIL_TEMPLATE_PATH:-}
+      BAIHUA_MAIL_SENDS_PER_EMAIL_PER_MINUTE: ${BAIHUA_MAIL_SENDS_PER_EMAIL_PER_MINUTE:-}
+      BAIHUA_EMAIL_TOKEN_LIFETIME_MINUTES: ${BAIHUA_EMAIL_TOKEN_LIFETIME_MINUTES:-}
+    volumes:
+      - avatar-data:/app/.baihua/avatars
+      - file-data:/app/.baihua/files
+      - database-socket:/var/run/postgresql:ro
+      - type: bind
+        source: ${BAIHUA_MAIL_SETTINGS_DIRECTORY:?Set a protected directory for mail files}
+        target: /run/baihua-mail
+        read_only: true
+        bind:
+          create_host_path: false
+    depends_on:
+      database:
+        condition: service_healthy
+      entry:
+        condition: service_started
+        restart: true
+    restart: unless-stopped
+
+  entry:
+    build: deploy/post-quantum
+    networks:
+      - public
+      - origin
+    ports:
+      - "${BAIHUA_PUBLIC_BIND_ADDRESS:-127.0.0.1}:${BAIHUA_PUBLIC_PORT:-2424}:2424"
+    environment:
+      BAIHUA_DOMAIN: ${BAIHUA_DOMAIN}
+      BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS: ${BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS:-120}
+      BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET}
+    volumes:
+      - type: bind
+        source: ${BAIHUA_CERTIFICATE_DIRECTORY:?Set the entry certificate directory}
+        target: /certificates
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+
+networks:
+  public:
+  mail:
+  origin:
+    internal: true
+
+volumes:
+  database-data:
+  database-socket:
+  avatar-data:
+  file-data:

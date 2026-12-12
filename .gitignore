@@ -29,3 +29,5 @@ QWEN.md
 # Tests
 tests/logs
 tests/__pycache__
+
+.env.post-quantum

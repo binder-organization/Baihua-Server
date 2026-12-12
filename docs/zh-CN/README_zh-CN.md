@@ -99,7 +99,9 @@ docker compose --env-file .env.production --profile production up -d --build
 
 在 `.env.production` 中设置 `BAIHUA_GREET_MESSAGE` 可自定义公开的 `/greet` 问候语。默认值为 `Hello Baihua.`。响应始终包含 `server_identity: "baihua"`，客户端不必依赖问候语识别服务器。
 
-生产环境中，服务端默认拒绝没有经过加密连接的请求。Caddy 会自动添加加密标记，并忽略客户端自行提供的同名标记。不要把服务端端口直接暴露到公网。如果使用其他反向代理，请确保它只在加密连接时将 `X-Forwarded-Proto` 设为 `https`。容器内部运行的健康检查不受此限制。默认开启这项检查；只有明确将 `.env.production` 中的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 设为 `false` 才会关闭。开发环境不执行这项检查。
+生产环境要求加密传输时，应用同时校验代理来源地址和共享秘密，再接收代理提供的加密连接标记。只有本机回环健康检查可以直接调用 `/greet`。使用其他反向代理时，需在终止加密连接后覆盖 `X-Forwarded-Proto`，将其设为 `https`。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
+
+严格后量子部署使用[独立的 Compose 文件](../../compose.post-quantum.yml)和[环境变量模板](../../.env.post-quantum.example)，需要自建后量子根证书和兼容客户端。[部署指南](https://binder-organize.github.io/Baihua-Server-Docs/zh-CN/docs/v0.1.5/deployment)说明如何分发证书、授权发信和验收入站连接。
 
 如需公开访问，在 `.env.production` 中将 `BAIHUA_DOMAIN` 设为指向此主机的域名，并允许外部连接端口 80 和 2424。Caddy 会随生产配置自动启动、申请并续期证书，并将未加密请求跳转到 2424 端口。服务端默认强制加密；只有确实需要接受未加密请求时，才将 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 设为 `false`：
 

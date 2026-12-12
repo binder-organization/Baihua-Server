@@ -1,6 +1,6 @@
 pub(crate) mod avatar;
 mod delete;
-mod email_verification;
+pub(crate) mod email_verification;
 mod login;
 mod logout;
 mod password;
