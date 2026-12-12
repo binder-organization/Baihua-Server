@@ -10,9 +10,8 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::Row;
+use sqlx::{Postgres, Row, Transaction};
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -20,18 +19,14 @@ use crate::chat::{ROLE_ADMIN, ROLE_MEMBER};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRoomRequest {
-    // Target username for private chat (used when is_group=false).
+    // Legacy clients use a username to look up a room created by an accepted request.
     #[serde(default)]
     pub username: Option<String>,
-    // Group room name (required when is_group=true).
     #[serde(default)]
     pub name: Option<String>,
-    // Usernames of initial group members (required when is_group=true).
     #[serde(default)]
     pub usernames: Option<Vec<String>>,
-    // Whether this is a group room. Defaults to false (private chat).
-    #[serde(default)]
-    pub is_group: bool,
+    pub(crate) history_visibility: Option<HistoryVisibility>,
     // Whether this room uses end-to-end encryption (private chat only).
     #[serde(default)]
     pub is_encrypted: bool,
@@ -42,334 +37,276 @@ pub async fn create_or_get_room(
     Extension(auth_user): Extension<AuthenticatedUser>,
     JsonBody(request): JsonBody<CreateRoomRequest>,
 ) -> Result<StandardResponse, ErrorResponse> {
-    if request.is_group {
-        create_group_room(&state, &auth_user, &request).await
+    if request.name.is_some() && request.username.is_none() && !request.is_encrypted {
+        create_room(&state, &auth_user, request).await
     } else {
-        // Private chat gating: a new private room may only be created when an
-        // accepted room request exists between the two users. Existing rooms
-        // (including rooms created before this feature) remain reachable.
-        let username = request.username.as_ref().ok_or(ErrorResponse::BadRequest(
-            "Target username is required for private chat.".to_string(),
-        ))?;
-
-        let target_user =
-            find_user_by_username(username, &state.pool)
-                .await?
-                .ok_or(ErrorResponse::NotFound(
-                    "Target user not found.".to_string(),
-                ))?;
-
-        if target_user.id == auth_user.user_id {
+        if request.username.is_none()
+            || request.usernames.is_some()
+            || request.name.is_some()
+            || request.history_visibility.is_some()
+        {
+            return Err(ErrorResponse::Validation(
+                "A room name is required for room creation.".to_string(),
+            ));
+        }
+        let target_username = request.username.as_deref().unwrap_or_default();
+        let target = find_user_by_username(target_username, &state.pool)
+            .await?
+            .ok_or_else(|| ErrorResponse::NotFound("Target user not found.".to_string()))?;
+        if target.id == auth_user.user_id {
             return Err(ErrorResponse::BadRequest(
-                "Cannot create a room with yourself.".to_string(),
+                "Supply a room name to create a room for yourself.".to_string(),
             ));
         }
-        if target_user.email_verified_at.is_none() {
-            return Err(ErrorResponse::Forbidden(
-                "Target user's email address is not verified.".to_string(),
-            ));
-        }
-
-        let existing_room = find_private_room(
-            &state.pool,
+        let mut transaction = state.pool.begin().await?;
+        let room_id = find_legacy_room(
+            &mut transaction,
             auth_user.user_id,
-            target_user.id,
+            target.id,
             request.is_encrypted,
         )
-        .await?;
-
-        if existing_room.is_none() {
-            let accepted_count: i64 = sqlx::query_scalar::<_, i64>(
-                "SELECT count(*)::bigint FROM room_requests \
-                 WHERE status = 'accepted' AND is_encrypted = $3 \
-                   AND ((sender_id = $1 AND receiver_id = $2) \
-                     OR (sender_id = $2 AND receiver_id = $1))",
-            )
-            .bind(auth_user.user_id)
-            .bind(target_user.id)
-            .bind(request.is_encrypted)
-            .fetch_one(&state.pool)
-            .await?;
-
-            if accepted_count == 0 {
-                return Err(ErrorResponse::Forbidden(
-                    "A private room requires an accepted room request.".to_string(),
-                ));
-            }
-        }
-
-        create_private_room(&state, &auth_user, &request).await
-    }
-}
-
-// Create a group room with multiple members. Creator becomes admin.
-async fn create_group_room(
-    state: &Arc<ServerState>,
-    auth_user: &AuthenticatedUser,
-    request: &CreateRoomRequest,
-) -> Result<StandardResponse, ErrorResponse> {
-    let name = request.name.as_ref().ok_or(ErrorResponse::BadRequest(
-        "Group room name is required.".to_string(),
-    ))?;
-
-    if name.trim().is_empty() {
-        return Err(ErrorResponse::BadRequest(
-            "Group room name cannot be empty.".to_string(),
-        ));
-    }
-
-    let usernames = request.usernames.as_ref().ok_or(ErrorResponse::BadRequest(
-        "Group room members (usernames) are required.".to_string(),
-    ))?;
-
-    if usernames.is_empty() {
-        return Err(ErrorResponse::BadRequest(
-            "Group room must have at least one other member.".to_string(),
-        ));
-    }
-
-    // Deduplicate and validate usernames.
-    let mut unique_usernames: HashSet<String> = HashSet::new();
-    for username in usernames {
-        if !unique_usernames.insert(crate::user::normalize_username(username)?) {
-            return Err(ErrorResponse::BadRequest(format!(
-                "Duplicate username: {}",
-                username
-            )));
-        }
-    }
-
-    // Resolve all usernames to user IDs.
-    let mut member_ids = Vec::with_capacity(usernames.len() + 1);
-    member_ids.push(auth_user.user_id);
-
-    for username in unique_usernames {
-        let user =
-            find_user_by_username(&username, &state.pool)
-                .await?
-                .ok_or(ErrorResponse::NotFound(format!(
-                    "User not found: {}",
-                    username
-                )))?;
-
-        if user.id == auth_user.user_id {
-            return Err(ErrorResponse::BadRequest(
-                "Cannot add yourself to the usernames list. You are automatically included as the creator.".to_string(),
-            ));
-        }
-        if user.email_verified_at.is_none() {
-            return Err(ErrorResponse::Forbidden(
-                "A group member's email address is not verified.".to_string(),
-            ));
-        }
-
-        member_ids.push(user.id);
-    }
-
-    // Use a transaction for atomic room + members creation.
-    let mut tx = state.pool.begin().await?;
-
-    let room_id = Uuid::now_v7();
-    let now = Utc::now();
-
-    sqlx::query(
-        "INSERT INTO rooms (id, name, created_by, created_at, is_group) VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(room_id)
-    .bind(name)
-    .bind(auth_user.user_id)
-    .bind(now)
-    .bind(true)
-    .execute(&mut *tx)
-    .await?;
-
-    // Insert all members. Creator is admin, others are member.
-    for (i, &user_id) in member_ids.iter().enumerate() {
-        let role = if i == 0 { ROLE_ADMIN } else { ROLE_MEMBER };
-        sqlx::query(
-            "INSERT INTO room_members (room_id, user_id, joined_at, role) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(room_id)
-        .bind(user_id)
-        .bind(now)
-        .bind(role)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    tx.commit().await?;
-
-    Ok(StandardResponse::success(
-        StatusCode::CREATED,
-        "Group room created successfully.".to_string(),
-        json!({
-            "id": room_id,
-            "name": name,
-            "created_by": crate::user::username_for_identifier(&state.pool, auth_user.user_id).await?,
-            "created_at": now.to_rfc3339(),
-            "is_group": true,
-            "members": member_identifiers_to_usernames(&state.pool, &member_ids).await?
-        }),
-    ))
-}
-
-// Look up an existing private (non-group) room shared by two users under
-// the given encryption flag. Returns None when such a room does not exist.
-// The executor is generic so callers can run the check inside a transaction.
-async fn find_private_room<'c, E>(
-    executor: E,
-    user_a: Uuid,
-    user_b: Uuid,
-    is_encrypted: bool,
-) -> Result<Option<Uuid>, ErrorResponse>
-where
-    E: sqlx::PgExecutor<'c>,
-{
-    let row = sqlx::query(
-        "SELECT r.id FROM rooms r \
-         INNER JOIN room_members m1 ON r.id = m1.room_id AND m1.user_id = $1 \
-         INNER JOIN room_members m2 ON r.id = m2.room_id AND m2.user_id = $2 \
-         WHERE r.is_group = false AND r.is_encrypted = $3",
-    )
-    .bind(user_a)
-    .bind(user_b)
-    .bind(is_encrypted)
-    .fetch_optional(executor)
-    .await?;
-
-    Ok(row.map(|row| row.get::<Uuid, _>("id")))
-}
-
-// Create or find an existing private (2-person) room.
-// The whole check-then-insert runs in one transaction guarded by an
-// advisory lock keyed on the unordered user pair, so concurrent creations
-// from either direction (two accepts, or direct POSTs) cannot double-create.
-pub(crate) async fn create_private_room(
-    state: &Arc<ServerState>,
-    auth_user: &AuthenticatedUser,
-    request: &CreateRoomRequest,
-) -> Result<StandardResponse, ErrorResponse> {
-    let username = request.username.as_ref().ok_or(ErrorResponse::BadRequest(
-        "Target username is required for private chat.".to_string(),
-    ))?;
-
-    // Find target user by username.
-    let target_user =
-        find_user_by_username(username, &state.pool)
-            .await?
-            .ok_or(ErrorResponse::BadRequest(
-                "Target user not found.".to_string(),
-            ))?;
-
-    // Don't allow creating a room with yourself.
-    if target_user.id == auth_user.user_id {
-        return Err(ErrorResponse::BadRequest(
-            "Cannot create a room with yourself.".to_string(),
-        ));
-    }
-    if target_user.email_verified_at.is_none() {
-        return Err(ErrorResponse::Forbidden(
-            "Target user's email address is not verified.".to_string(),
-        ));
-    }
-
-    // The lock key must be direction-independent: (A,B) and (B,A) acquire
-    // the same key so both orders of a cross-direction accept serialize.
-    let (lock_user_a, lock_user_b) = if auth_user.user_id < target_user.id {
-        (auth_user.user_id, target_user.id)
-    } else {
-        (target_user.id, auth_user.user_id)
-    };
-
-    let mut tx = state.pool.begin().await?;
-
-    // Block other creators of the same pair until this transaction ends.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
-        .bind(lock_user_a.to_string())
-        .bind(lock_user_b.to_string())
-        .execute(&mut *tx)
-        .await?;
-
-    // Check if a private room already exists between these two users.
-    // Encrypted and non-encrypted rooms are distinct; we match based on request.is_encrypted.
-    let existing_room = find_private_room(
-        &mut *tx,
-        auth_user.user_id,
-        target_user.id,
-        request.is_encrypted,
-    )
-    .await?;
-
-    if let Some(room_id) = existing_room {
-        let row = sqlx::query(
-            "SELECT id, name, created_by, created_at, is_group, is_encrypted FROM rooms WHERE id = $1",
-        )
-        .bind(room_id)
-        .fetch_optional(&mut *tx)
         .await?
-        .ok_or(ErrorResponse::NotFound("Room not found.".to_string()))?;
-
-        let members = vec![auth_user.user_id, target_user.id];
-        tx.rollback().await?;
-        return Ok(StandardResponse::success(
+        .ok_or_else(|| {
+            ErrorResponse::Forbidden(
+                "A private room requires an accepted room request.".to_string(),
+            )
+        })?;
+        let data =
+            legacy_room_data(&mut transaction, room_id, auth_user.user_id, target.id).await?;
+        transaction.commit().await?;
+        Ok(StandardResponse::success(
             StatusCode::OK,
             "Room already exists.".to_string(),
-            json!({
-                "id": room_id,
-                "name": Option::<String>::None,
-                "created_by": crate::user::optional_username_for_identifier(&state.pool, row.get("created_by")).await?,
-                "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-                "is_group": row.get::<bool, _>("is_group"),
-                "is_encrypted": row.get::<bool, _>("is_encrypted"),
-                "members": member_identifiers_to_usernames(&state.pool, &members).await?
-            }),
+            data,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HistoryVisibility {
+    All,
+    SinceJoin,
+}
+
+impl HistoryVisibility {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::SinceJoin => "since_join",
+        }
+    }
+}
+
+fn validate_name(name: &str) -> Result<&str, ErrorResponse> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err(ErrorResponse::Validation(
+            "Room name must contain 1 to 120 characters without control characters.".to_string(),
         ));
     }
+    Ok(name)
+}
 
+async fn create_room(
+    state: &ServerState,
+    authenticated_user: &AuthenticatedUser,
+    request: CreateRoomRequest,
+) -> Result<StandardResponse, ErrorResponse> {
+    let name = validate_name(request.name.as_deref().unwrap_or_default())?;
+    let history_visibility = request
+        .history_visibility
+        .unwrap_or(HistoryVisibility::All)
+        .as_str();
     let room_id = Uuid::now_v7();
-    let now = Utc::now();
+    let created_at = Utc::now();
+    let mut transaction = state.pool.begin().await?;
+    let username =
+        crate::chat::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
 
+    sqlx::query("INSERT INTO rooms (id, name, created_by, created_at, history_visibility) VALUES ($1, $2, $3, $4, $5)")
+        .bind(room_id).bind(name).bind(authenticated_user.user_id).bind(created_at)
+        .bind(history_visibility).execute(&mut *transaction).await?;
     sqlx::query(
-        "INSERT INTO rooms (id, name, created_by, created_at, is_group, is_encrypted) VALUES ($1, $2, $3, $4, $5, $6)",
+        "INSERT INTO room_members (room_id, user_id, joined_at, role) VALUES ($1, $2, $3, $4)",
     )
     .bind(room_id)
-    .bind(Option::<String>::None)
-    .bind(auth_user.user_id)
-    .bind(now)
-    .bind(false)
-    .bind(request.is_encrypted)
-    .execute(&mut *tx)
+    .bind(authenticated_user.user_id)
+    .bind(created_at)
+    .bind(ROLE_ADMIN)
+    .execute(&mut *transaction)
     .await?;
 
-    // Add both users as members.
-    let member_ids = vec![auth_user.user_id, target_user.id];
-    for &user_id in &member_ids {
-        sqlx::query("INSERT INTO room_members (room_id, user_id, joined_at) VALUES ($1, $2, $3)")
-            .bind(room_id)
-            .bind(user_id)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-    }
-
-    tx.commit().await?;
+    let invitations = super::invitation::create_invitations(
+        state,
+        &mut transaction,
+        room_id,
+        authenticated_user.user_id,
+        request.usernames.unwrap_or_default(),
+        None,
+    )
+    .await?;
+    transaction.commit().await?;
+    state
+        .connection_manager
+        .room_membership_changed(authenticated_user.user_id, room_id);
 
     Ok(StandardResponse::success(
         StatusCode::CREATED,
         "Room created successfully.".to_string(),
         json!({
             "id": room_id,
-            "name": Option::<String>::None,
-            "created_by": crate::user::username_for_identifier(&state.pool, auth_user.user_id).await?,
-            "created_at": now.to_rfc3339(),
-            "is_group": false,
-            "is_encrypted": request.is_encrypted,
-            "members": member_identifiers_to_usernames(&state.pool, &member_ids).await?
+            "name": name,
+            "created_by": username,
+            "created_at": created_at.to_rfc3339(),
+            "history_visibility": history_visibility,
+            "is_encrypted": false,
+            "members": [username],
+            "invitations": invitations,
         }),
     ))
 }
 
-// Get detailed information about a single room.
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateRoomRequest {
+    name: Option<String>,
+    history_visibility: Option<HistoryVisibility>,
+}
+
+pub(crate) async fn update_room(
+    State(state): State<Arc<ServerState>>,
+    Extension(authenticated_user): Extension<AuthenticatedUser>,
+    Path(room_id): Path<Uuid>,
+    JsonBody(request): JsonBody<UpdateRoomRequest>,
+) -> Result<StandardResponse, ErrorResponse> {
+    let name = request.name.as_deref().map(validate_name).transpose()?;
+    let history_visibility = request.history_visibility.map(HistoryVisibility::as_str);
+    if name.is_none() && history_visibility.is_none() {
+        return Err(ErrorResponse::Validation(
+            "Supply a room name or history visibility.".to_string(),
+        ));
+    }
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    super::lock_room(&mut transaction, room_id).await?;
+    super::require_room_administrator(&mut transaction, room_id, authenticated_user.user_id)
+        .await?;
+    let room = sqlx::query(
+        "UPDATE rooms SET name = COALESCE($2, name), history_visibility = COALESCE($3, history_visibility) \
+         WHERE id = $1 RETURNING name, history_visibility"
+    ).bind(room_id).bind(name).bind(history_visibility).fetch_one(&mut *transaction).await?;
+    let data = json!({
+        "id": room_id,
+        "name": room.get::<String, _>("name"),
+        "history_visibility": room.get::<String, _>("history_visibility"),
+    });
+    let event = super::record_room_event(
+        &mut transaction,
+        room_id,
+        authenticated_user.user_id,
+        "Room settings changed.",
+        json!({"type": "room_settings_changed", "settings": data}),
+    )
+    .await?;
+    transaction.commit().await?;
+    state.connection_manager.broadcast(room_id, &event);
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Room updated.".to_string(),
+        data,
+    ))
+}
+
+pub(crate) async fn find_legacy_room(
+    transaction: &mut Transaction<'_, Postgres>,
+    first_member_id: Uuid,
+    second_member_id: Uuid,
+    encrypted: bool,
+) -> Result<Option<Uuid>, ErrorResponse> {
+    Ok(sqlx::query_scalar(
+        "SELECT rooms.id FROM rooms
+         JOIN room_members AS first_member ON first_member.room_id = rooms.id AND first_member.user_id = $1
+         JOIN room_members AS second_member ON second_member.room_id = rooms.id AND second_member.user_id = $2
+         WHERE rooms.legacy_direct AND rooms.is_encrypted = $3
+           AND (SELECT count(*) FROM room_members WHERE room_id = rooms.id) = 2
+         ORDER BY rooms.created_at, rooms.id LIMIT 1 FOR UPDATE OF rooms",
+    ).bind(first_member_id).bind(second_member_id).bind(encrypted)
+        .fetch_optional(&mut **transaction).await?)
+}
+
+pub(crate) async fn create_legacy_room(
+    transaction: &mut Transaction<'_, Postgres>,
+    creator_id: Uuid,
+    other_member_id: Uuid,
+    other_username: &str,
+    encrypted: bool,
+) -> Result<(Uuid, bool), ErrorResponse> {
+    let mut members = [creator_id, other_member_id];
+    members.sort_unstable();
+    // Both directions of an old-style private request must reuse the same room.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
+        .bind(members[0].to_string())
+        .bind(members[1].to_string())
+        .execute(&mut **transaction)
+        .await?;
+    if let Some(room_id) =
+        find_legacy_room(transaction, creator_id, other_member_id, encrypted).await?
+    {
+        return Ok((room_id, false));
+    }
+    let room_id = Uuid::now_v7();
+    let created_at = Utc::now();
+    let name = format!("Chat with {other_username}");
+    sqlx::query(
+        "INSERT INTO rooms (id, name, created_by, created_at, legacy_direct, is_encrypted)
+         VALUES ($1, $2, $3, $4, true, $5)",
+    )
+    .bind(room_id)
+    .bind(name)
+    .bind(creator_id)
+    .bind(created_at)
+    .bind(encrypted)
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query(
+        "INSERT INTO room_members (room_id, user_id, joined_at, role) VALUES ($1, $2, $4, $5), ($1, $3, $4, $6)",
+    ).bind(room_id).bind(creator_id).bind(other_member_id).bind(created_at).bind(ROLE_ADMIN).bind(ROLE_MEMBER)
+        .execute(&mut **transaction).await?;
+    Ok((room_id, true))
+}
+
+pub(crate) async fn legacy_room_data(
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    first_member_id: Uuid,
+    second_member_id: Uuid,
+) -> Result<serde_json::Value, ErrorResponse> {
+    let room = sqlx::query(
+        "SELECT rooms.name, rooms.created_at, rooms.is_encrypted, rooms.history_visibility,
+                creator.username AS creator_username, first_user.username AS first_username,
+                second_user.username AS second_username
+         FROM rooms
+         LEFT JOIN users AS creator ON creator.id = rooms.created_by
+         JOIN room_members AS first_member ON first_member.room_id = rooms.id AND first_member.user_id = $2
+         JOIN room_members AS second_member ON second_member.room_id = rooms.id AND second_member.user_id = $3
+         JOIN users AS first_user ON first_user.id = first_member.user_id
+         JOIN users AS second_user ON second_user.id = second_member.user_id
+         WHERE rooms.id = $1",
+    ).bind(room_id).bind(first_member_id).bind(second_member_id)
+        .fetch_optional(&mut **transaction).await?
+        .ok_or_else(|| ErrorResponse::Conflict("The room no longer has both original members.".to_string()))?;
+    Ok(json!({
+        "id": room_id,
+        "name": room.get::<String, _>("name"),
+        "created_by": room.get::<Option<String>, _>("creator_username"),
+        "created_at": room.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
+        "history_visibility": room.get::<String, _>("history_visibility"),
+        "is_group": false,
+        "is_encrypted": room.get::<bool, _>("is_encrypted"),
+        "members": [room.get::<String, _>("first_username"), room.get::<String, _>("second_username")],
+    }))
+}
+
 pub async fn get_room_detail(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
@@ -384,7 +321,7 @@ pub async fn get_room_detail(
     }
 
     let room_row = sqlx::query(
-        "SELECT id, name, created_by, created_at, is_group, is_encrypted FROM rooms WHERE id = $1",
+        "SELECT id, name, created_by, created_at, is_encrypted, history_visibility FROM rooms WHERE id = $1",
     )
     .bind(room_id)
     .fetch_optional(&state.pool)
@@ -422,10 +359,10 @@ pub async fn get_room_detail(
         "Room detail retrieved successfully.".to_string(),
         json!({
             "id": room_row.get::<Uuid, _>("id"),
-            "name": room_row.get::<Option<String>, _>("name"),
+            "name": room_row.get::<String, _>("name"),
             "created_by": crate::user::optional_username_for_identifier(&state.pool, room_row.get("created_by")).await?,
             "created_at": room_row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-            "is_group": room_row.get::<bool, _>("is_group"),
+            "history_visibility": room_row.get::<String, _>("history_visibility"),
             "is_encrypted": room_row.get::<bool, _>("is_encrypted"),
             "member_count": member_count,
             "members": members,
@@ -459,13 +396,13 @@ pub async fn list_rooms(
     }
 
     let mut room_rows = sqlx::query(
-        "SELECT r.id, r.name, creator.username AS creator_username, r.created_at, r.is_group, r.is_encrypted, r.role, \
+        "SELECT r.id, r.name, creator.username AS creator_username, r.created_at, r.history_visibility, r.is_encrypted, r.role, \
                 mc.cnt AS member_count, \
                 lm.msg_id AS last_msg_id, lm.content AS last_msg_content, \
                 lm.created_at AS last_msg_created_at, lm.sender_username AS last_msg_sender_username \
          FROM ( \
              SELECT rooms.id, rooms.name, rooms.created_by, rooms.created_at, \
-                    rooms.is_group, rooms.is_encrypted, room_members.role \
+                    rooms.history_visibility, rooms.is_encrypted, room_members.role, room_members.joined_at \
              FROM rooms \
              INNER JOIN room_members ON rooms.id = room_members.room_id \
              WHERE room_members.user_id = $1 \
@@ -481,7 +418,7 @@ pub async fn list_rooms(
              FROM messages m \
              LEFT JOIN users u ON m.sender_id = u.id \
              LEFT JOIN file_attachments f ON f.message_id = m.id \
-             WHERE m.room_id = r.id \
+             WHERE m.room_id = r.id AND (r.history_visibility = 'all' OR m.created_at >= r.joined_at) \
              ORDER BY m.created_at DESC, m.id DESC \
              LIMIT 1 \
          ) lm ON true \
@@ -538,10 +475,10 @@ pub async fn list_rooms(
 
         rooms.push(json!({
             "id": room_id,
-            "name": row.get::<Option<String>, _>("name"),
+            "name": row.get::<String, _>("name"),
             "created_by": row.get::<Option<String>, _>("creator_username"),
             "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-            "is_group": row.get::<bool, _>("is_group"),
+            "history_visibility": row.get::<String, _>("history_visibility"),
             "is_encrypted": is_encrypted,
             "member_count": row.get::<i64, _>("member_count"),
             "role": row.get::<String, _>("role"),
@@ -560,12 +497,4 @@ pub async fn list_rooms(
             "offset": offset,
         }),
     ))
-}
-
-async fn member_identifiers_to_usernames(
-    pool: &sqlx::PgPool,
-    member_identifiers: &[Uuid],
-) -> Result<Vec<String>, ErrorResponse> {
-    sqlx::query_scalar("SELECT username FROM unnest($1::uuid[]) WITH ORDINALITY AS members(user_id, position) JOIN users ON users.id = members.user_id ORDER BY members.position")
-        .bind(member_identifiers).fetch_all(pool).await.map_err(Into::into)
 }

@@ -297,7 +297,7 @@ class EncryptedChatTest:
 
         Register A and B, then go through the room-request accept flow
         with is_encrypted=true. The accepted room must be encrypted,
-        non-group, with both users as members."""
+        with both users as members."""
         token_a, user_a = _register_and_login(session, base_url, prefix="ence1a")
         token_b, user_b = _register_and_login(session, base_url, prefix="ence1b")
 
@@ -313,7 +313,7 @@ class EncryptedChatTest:
         data = resp.json()["data"]
 
         assert data["is_encrypted"] is True
-        assert data["is_group"] is False
+        assert "is_group" not in data
 
         members = data["members"]
         assert len(members) == 2

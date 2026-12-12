@@ -1,6 +1,7 @@
 pub(crate) mod encrypted;
 pub(crate) mod file;
-mod member;
+mod invitation;
+pub(crate) mod member;
 mod message;
 mod request;
 mod room;
@@ -9,9 +10,10 @@ use crate::ServerState;
 use crate::common::error::ErrorResponse;
 use axum::Router;
 use axum::routing::{get, post};
-use sqlx::PgPool;
+use chrono::Utc;
+use serde_json::{Value, json};
+use sqlx::{PgPool, Postgres, Transaction};
 use std::sync::Arc;
-use tracing::warn;
 use uuid::Uuid;
 
 pub const ROLE_ADMIN: &str = "admin";
@@ -73,130 +75,73 @@ pub async fn find_room_by_id(pool: &PgPool, room_id: Uuid) -> Result<Uuid, Error
         .ok_or_else(|| ErrorResponse::NotFound("Room not found.".to_string()))
 }
 
-// Check if a user is an admin of a group room.
-pub async fn is_room_admin(
-    pool: &PgPool,
+pub(crate) async fn lock_active_user(
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<String, ErrorResponse> {
+    sqlx::query_scalar(
+        "SELECT username FROM users WHERE id = $1 AND is_enabled AND email_verified_at IS NOT NULL FOR KEY SHARE",
+    ).bind(user_id).fetch_optional(&mut **transaction).await?
+        .ok_or_else(|| ErrorResponse::Authentication("Account is unavailable.".to_string()))
+}
+
+pub(crate) async fn lock_room(
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+) -> Result<bool, ErrorResponse> {
+    sqlx::query_scalar("SELECT is_encrypted FROM rooms WHERE id = $1 FOR UPDATE")
+        .bind(room_id)
+        .fetch_optional(&mut **transaction)
+        .await?
+        .ok_or_else(|| ErrorResponse::NotFound("Room not found.".to_string()))
+}
+
+pub(crate) async fn require_room_administrator(
+    transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
     user_id: Uuid,
-) -> Result<bool, ErrorResponse> {
-    let row =
-        sqlx::query("SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2 AND role = $3")
-            .bind(room_id)
-            .bind(user_id)
-            .bind(ROLE_ADMIN)
-            .fetch_optional(pool)
-            .await?;
-
-    Ok(row.is_some())
-}
-
-// Count members in a room.
-pub async fn get_member_count(pool: &PgPool, room_id: Uuid) -> Result<i64, ErrorResponse> {
-    let row = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM room_members WHERE room_id = $1")
-        .bind(room_id)
-        .fetch_one(pool)
-        .await?;
-
-    Ok(row)
-}
-
-// When the last admin leaves or is removed, promote a successor.
-//
-// Priority order:
-// 1. The room creator (created_by), if still a member and not the excluded user.
-// 2. The oldest remaining member by joined_at (excluding the leaving user).
-// 3. The oldest remaining member by joined_at (no exclusion — last-resort fallback).
-// If the room has no members left, it is deleted.
-pub async fn auto_promote_admin(
-    state: &ServerState,
-    room_id: Uuid,
-    excluding_user_id: Uuid,
 ) -> Result<(), ErrorResponse> {
-    let pool = &state.pool;
-    // Look up the room's creator (NULL once the creator deleted the account).
-    let creator_id =
-        sqlx::query_scalar::<_, Option<Uuid>>("SELECT created_by FROM rooms WHERE id = $1")
-            .bind(room_id)
-            .fetch_optional(pool)
-            .await?;
-
-    // Room does not exist.
-    let Some(creator_option) = creator_id else {
-        warn!("Room {} does not exist, skipping admin promotion.", room_id);
-        return Ok(());
-    };
-
-    // Room exists, but the creator has deleted their account (created_by is NULL).
-    // Fall through to Priority 2.
-    if let Some(creator) = creator_option
-        && creator != excluding_user_id
-    {
-        // Priority 1: promote the room creator if eligible.
-        let is_member =
-            sqlx::query("SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2")
-                .bind(room_id)
-                .bind(creator)
-                .fetch_optional(pool)
-                .await?;
-
-        if is_member.is_some() {
-            sqlx::query("UPDATE room_members SET role = $1 WHERE room_id = $2 AND user_id = $3")
-                .bind(ROLE_ADMIN)
-                .bind(room_id)
-                .bind(creator)
-                .execute(pool)
-                .await?;
-
-            return Ok(());
-        }
+    let administrator: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2 AND role = 'admin')",
+    ).bind(room_id).bind(user_id).fetch_one(&mut **transaction).await?;
+    if !administrator {
+        return Err(ErrorResponse::Forbidden(
+            "Only room administrators can perform this action.".to_string(),
+        ));
     }
-
-    // Priority 2: fall back to the oldest remaining member (excluding the leaving user).
-    let successor = sqlx::query_scalar::<_, Uuid>(
-        "SELECT user_id FROM room_members \
-         WHERE room_id = $1 AND user_id != $2 \
-         ORDER BY joined_at ASC LIMIT 1",
-    )
-    .bind(room_id)
-    .bind(excluding_user_id)
-    .fetch_optional(pool)
-    .await?;
-
-    if let Some(user_id) = successor {
-        sqlx::query("UPDATE room_members SET role = $1 WHERE room_id = $2 AND user_id = $3")
-            .bind(ROLE_ADMIN)
-            .bind(room_id)
-            .bind(user_id)
-            .execute(pool)
-            .await?;
-
-        return Ok(());
-    }
-
-    // Priority 3: last-resort fallback — promote the oldest member without exclusion.
-    let fallback = sqlx::query_scalar::<_, Uuid>(
-        "SELECT user_id FROM room_members \
-         WHERE room_id = $1 \
-         ORDER BY joined_at ASC LIMIT 1",
-    )
-    .bind(room_id)
-    .fetch_optional(pool)
-    .await?;
-
-    if let Some(user_id) = fallback {
-        sqlx::query("UPDATE room_members SET role = $1 WHERE room_id = $2 AND user_id = $3")
-            .bind(ROLE_ADMIN)
-            .bind(room_id)
-            .bind(user_id)
-            .execute(pool)
-            .await?;
-    } else {
-        // No members left — delete the room.
-        warn!("Room {} has no members left, deleting.", room_id);
-        file::delete_room_with_files(state, room_id).await?;
-    }
-
     Ok(())
+}
+
+pub(crate) async fn record_room_event(
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    actor_id: Uuid,
+    content: &str,
+    event: Value,
+) -> Result<String, ErrorResponse> {
+    let message_id = Uuid::now_v7();
+    let created_at = Utc::now();
+    let username: Option<String> = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(actor_id)
+        .fetch_optional(&mut **transaction)
+        .await?;
+    sqlx::query(
+        "INSERT INTO messages (id, room_id, sender_id, content, created_at, system_event)
+         VALUES ($1, $2, $3, $4, $5, $6::JSONB)",
+    )
+    .bind(message_id)
+    .bind(room_id)
+    .bind(actor_id)
+    .bind(content)
+    .bind(created_at)
+    .bind(event.to_string())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(json!({"type": "new_message", "data": {
+        "id": message_id, "room_id": room_id, "sender_username": username,
+        "content": content, "created_at": created_at.to_rfc3339(), "system_event": event,
+    }})
+    .to_string())
 }
 
 pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
@@ -223,14 +168,26 @@ pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
             "/rooms/requests/{request_id}/cancel",
             post(request::cancel_room_request),
         )
-        .route("/rooms/{room_id}", get(room::get_room_detail))
+        .route("/rooms/invitations", get(invitation::list_invitations))
+        .route(
+            "/rooms/invitations/{invitation_id}/{action}",
+            post(invitation::handle_invitation),
+        )
+        .route(
+            "/rooms/{room_id}",
+            get(room::get_room_detail).patch(room::update_room),
+        )
+        .route(
+            "/rooms/{room_id}/invitations",
+            post(invitation::invite_members),
+        )
         .route(
             "/rooms/{room_id}/members",
-            get(member::list_members).post(member::add_members),
+            get(member::list_members).post(invitation::invite_members),
         )
         .route(
             "/rooms/{room_id}/members/{username}",
-            axum::routing::delete(member::remove_member),
+            axum::routing::delete(member::remove_member).patch(member::appoint_administrator),
         )
         .route("/rooms/{room_id}/messages", get(message::get_messages))
         .route(

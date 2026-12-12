@@ -291,22 +291,29 @@ pub async fn upload_file(
             return Err(error.into());
         }
     };
-    let room =
-        match sqlx::query("SELECT is_group, is_encrypted FROM rooms WHERE id = $1 FOR UPDATE")
-            .bind(room_id)
-            .fetch_optional(&mut *transaction)
-            .await
-        {
-            Ok(Some(room)) => room,
-            Ok(None) => {
-                remove_file_if_exists(&uploaded_file.path).await;
-                return Err(ErrorResponse::NotFound("Room not found.".to_string()));
-            }
+    let sender_username =
+        match super::lock_active_user(&mut transaction, authenticated_user.user_id).await {
+            Ok(username) => username,
             Err(error) => {
                 remove_file_if_exists(&uploaded_file.path).await;
-                return Err(error.into());
+                return Err(error);
             }
         };
+    let room = match sqlx::query("SELECT is_encrypted FROM rooms WHERE id = $1 FOR UPDATE")
+        .bind(room_id)
+        .fetch_optional(&mut *transaction)
+        .await
+    {
+        Ok(Some(room)) => room,
+        Ok(None) => {
+            remove_file_if_exists(&uploaded_file.path).await;
+            return Err(ErrorResponse::NotFound("Room not found.".to_string()));
+        }
+        Err(error) => {
+            remove_file_if_exists(&uploaded_file.path).await;
+            return Err(error.into());
+        }
+    };
     let still_member = match sqlx::query(
         "SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2 FOR UPDATE",
     )
@@ -328,9 +335,7 @@ pub async fn upload_file(
         ));
     }
     let encrypted: bool = room.get("is_encrypted");
-    if encrypted
-        && (room.get::<bool, _>("is_group") || !state.connection_manager.is_session_active(room_id))
-    {
+    if encrypted && !state.connection_manager.is_session_active(room_id) {
         remove_file_if_exists(&uploaded_file.path).await;
         return Err(ErrorResponse::Conflict(
             "No active encrypted session in this room.".to_string(),
@@ -526,7 +531,7 @@ pub async fn upload_file(
     let attachment = json!({
         "id": message_id,
         "room_id": room_id,
-        "sender_username": crate::user::username_for_identifier(&state.pool, authenticated_user.user_id).await?,
+        "sender_username": sender_username,
         "content": null,
         "file": {
             "sha256": actual_hash,
@@ -562,9 +567,12 @@ pub async fn download_file(
         ));
     }
     let row = sqlx::query(
-        "SELECT file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id WHERE messages.id = $1 AND messages.room_id = $2",
+        "SELECT file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id JOIN rooms ON rooms.id = messages.room_id
+         JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
+         WHERE messages.id = $1 AND messages.room_id = $2
+           AND (rooms.history_visibility = 'all' OR messages.created_at >= room_members.joined_at)",
     )
-    .bind(message_id).bind(room_id).fetch_optional(&state.pool).await?
+    .bind(message_id).bind(room_id).bind(authenticated_user.user_id).fetch_optional(&state.pool).await?
     .ok_or_else(|| ErrorResponse::NotFound("File not found.".to_string()))?;
     let content_hash = row.get::<String, _>("content_hash");
     let original_name = row.get::<String, _>("original_name");
@@ -663,24 +671,18 @@ pub(crate) async fn cleanup_pending_files(state: &ServerState) -> Result<(), Err
     Ok(())
 }
 
-pub(crate) async fn delete_room_with_files(
-    state: &ServerState,
+pub(crate) async fn delete_locked_room(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     room_id: Uuid,
-) -> Result<(), ErrorResponse> {
-    let mut transaction = state.pool.begin().await?;
-    sqlx::query("SELECT 1 FROM rooms WHERE id = $1 FOR UPDATE")
-        .bind(room_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
+) -> Result<Vec<String>, ErrorResponse> {
     let hashes = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT file_attachments.content_hash FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id WHERE messages.room_id = $1",
-    ).bind(room_id).fetch_all(&mut *transaction).await?;
+    ).bind(room_id).fetch_all(&mut **transaction).await?;
     sqlx::query("DELETE FROM rooms WHERE id = $1")
         .bind(room_id)
-        .execute(&mut *transaction)
+        .execute(&mut **transaction)
         .await?;
-    transaction.commit().await?;
-    delete_unreferenced_files(state, hashes).await
+    Ok(hashes)
 }
 
 fn begin_file_upload(

@@ -1,7 +1,7 @@
 use crate::ServerState;
 use crate::authenticate::jsonwebtoken::{extract_token_from_header, validate_token};
 use crate::chat::encrypted;
-use crate::chat::{find_room_by_id, is_room_member};
+use crate::chat::is_room_member;
 use crate::common::error::ErrorResponse;
 use crate::user::find_user_by_id;
 use axum::extract::State;
@@ -17,10 +17,23 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
-use tokio::time::{Duration, interval};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::{Duration, interval, timeout};
 use tracing::{error, warn};
 use uuid::Uuid;
+
+const OUTGOING_QUEUE_CAPACITY: usize = 128;
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum OutgoingMessage {
+    Direct(String),
+    Room(String, watch::Receiver<bool>),
+}
+
+struct OutgoingMessages {
+    sender: mpsc::Sender<OutgoingMessage>,
+    overflow: Arc<Notify>,
+}
 
 // Client -> Server
 const WS_TYPING: &str = "typing";
@@ -119,7 +132,12 @@ async fn handle_socket(
     let manager = &state.connection_manager;
 
     // Per-connection channels (created first so we can send error messages).
-    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<String>();
+    let (message_sender, mut message_receiver) = mpsc::channel(OUTGOING_QUEUE_CAPACITY);
+    let outgoing = OutgoingMessages {
+        sender: message_sender,
+        overflow: Arc::new(Notify::new()),
+    };
+    let mut membership_changes = manager.room_membership_notification();
 
     let mut shutdown_rx = manager.shutdown_notification();
     let mut user_revocation_rx = manager.user_revocation_notification();
@@ -143,7 +161,11 @@ async fn handle_socket(
                 "data": { "message": error.to_string() }
             })
             .to_string();
-            let _ = ws_sender.send(Message::Text(err_msg.into())).await;
+            let _ = timeout(
+                SOCKET_WRITE_TIMEOUT,
+                ws_sender.send(Message::Text(err_msg.into())),
+            )
+            .await;
             return;
         }
     };
@@ -179,7 +201,7 @@ async fn handle_socket(
             &user.username,
             room_id,
             &state,
-            &msg_tx,
+            &outgoing,
             &mut subscribed_rooms,
         );
     }
@@ -193,7 +215,9 @@ async fn handle_socket(
         }
     })
     .to_string();
-    let _ = msg_tx.send(connected_msg);
+    let _ = outgoing
+        .sender
+        .try_send(OutgoingMessage::Direct(connected_msg));
 
     let ws_config = &state.configuration.websocket;
 
@@ -213,15 +237,54 @@ async fn handle_socket(
     // Main event loop
     loop {
         tokio::select! {
-            // Outgoing: forward internal channel messages to WebSocket.
-            msg = msg_rx.recv() => {
-                match msg {
-                    Some(text) => {
-                        if ws_sender.send(Message::Text(text.into())).await.is_err() {
+            _ = outgoing.overflow.notified() => break,
+
+            queued = message_receiver.recv() => {
+                let Some(queued) = queued else { break; };
+                match queued {
+                    OutgoingMessage::Direct(text) => {
+                        if !matches!(timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
                             break;
                         }
                     }
-                    None => break,
+                    OutgoingMessage::Room(text, mut membership) => {
+                        if *membership.borrow() {
+                            continue;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = membership.changed() => break,
+                            result = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(text.into()))) => {
+                                if !matches!(result, Ok(Ok(()))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            change = membership_changes.recv() => {
+                let Ok((changed_user_id, room_id)) = change else { break; };
+                if changed_user_id != user.id {
+                    continue;
+                }
+                let joined = match is_room_member(&state.pool, room_id, user.id).await {
+                    Ok(joined) => joined,
+                    Err(_) => break,
+                };
+                if let Some(subscription_id) = subscribed_rooms.remove(&room_id) {
+                    manager.cancel_stale_subscription(user.id, room_id, subscription_id);
+                }
+                if joined {
+                    subscribe_to_room(user.id, &user.username, room_id, &state, &outgoing, &mut subscribed_rooms);
+                }
+                let notification = json!({
+                    "type": "room_membership_changed",
+                    "data": {"room_id": room_id, "joined": joined},
+                }).to_string();
+                if outgoing.sender.try_send(OutgoingMessage::Direct(notification)).is_err() {
+                    break;
                 }
             }
 
@@ -239,12 +302,12 @@ async fn handle_socket(
                                 "type": WS_ERROR,
                                 "data": { "message": "Rate limit exceeded. Please slow down." }
                             }).to_string();
-                            let _ = msg_tx.send(err_msg);
+                            if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
                         } else {
                             msg_timestamps.push_back(now);
                             match handle_incoming(&state, &user, &token, &text).await {
                                 Ok(Some(response)) => {
-                                    let _ = msg_tx.send(response);
+                                    if outgoing.sender.try_send(OutgoingMessage::Direct(response)).is_err() { break; }
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
@@ -253,11 +316,11 @@ async fn handle_socket(
                                         "data": { "message": error.to_string() }
                                     }).to_string();
                                     if matches!(error, ErrorResponse::Authentication(_)) {
-                                        let _ = ws_sender.send(Message::Text(err_msg.into())).await;
-                                        let _ = ws_sender.send(Message::Close(None)).await;
+                                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(err_msg.into()))).await;
+                                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
                                         break;
                                     }
-                                    let _ = msg_tx.send(err_msg);
+                                    if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
                                 }
                             }
                         }
@@ -268,7 +331,7 @@ async fn handle_socket(
             }
 
             _ = heartbeat.tick() => {
-                if ws_sender.send(Message::Ping(vec![].into())).await.is_err() {
+                if !matches!(timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Ping(vec![].into()))).await, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -281,8 +344,8 @@ async fn handle_socket(
                             "type": WS_ERROR,
                             "data": { "message": "Token expired. Please reconnect." }
                         }).to_string();
-                        let _ = ws_sender.send(Message::Text(err_msg.into())).await;
-                        let _ = ws_sender.send(Message::Close(None)).await;
+                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(err_msg.into()))).await;
+                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
                         break;
                     }
                 };
@@ -293,8 +356,8 @@ async fn handle_socket(
                             "type": WS_ERROR,
                             "data": { "message": "Session expired. Please reconnect." }
                         }).to_string();
-                        let _ = ws_sender.send(Message::Text(err_msg.into())).await;
-                        let _ = ws_sender.send(Message::Close(None)).await;
+                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(err_msg.into()))).await;
+                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
                         break;
                     }
                     Err(error) => {
@@ -303,18 +366,18 @@ async fn handle_socket(
                             "type": WS_ERROR,
                             "data": { "message": "Internal server error. Will retry." }
                         }).to_string();
-                        let _ = msg_tx.send(err_msg);
+                        if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
                     }
                 }
             }
 
             _ = shutdown_rx.recv() => {
-                let _ = ws_sender.send(Message::Close(None)).await;
+                let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
                 break;
             }
-            Ok(revoked_user_id) = user_revocation_rx.recv() => {
-                if revoked_user_id == user.id {
-                    let _ = ws_sender.send(Message::Close(None)).await;
+            revoked = user_revocation_rx.recv() => {
+                if !matches!(revoked, Ok(revoked_user_id) if revoked_user_id != user.id) {
+                    let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
                     break;
                 }
             }
@@ -339,7 +402,10 @@ async fn handle_socket(
             }
         })
         .to_string();
-        for &room_id in &user_room_ids {
+        for room_id in get_user_room_ids(&state.pool, user.id)
+            .await
+            .unwrap_or_default()
+        {
             manager.broadcast(room_id, &offline_msg);
         }
     }
@@ -355,7 +421,7 @@ fn subscribe_to_room(
     username: &str,
     room_id: Uuid,
     state: &Arc<ServerState>,
-    msg_tx: &mpsc::UnboundedSender<String>,
+    outgoing: &OutgoingMessages,
     subscribed_rooms: &mut HashMap<Uuid, Uuid>,
 ) {
     if subscribed_rooms.contains_key(&room_id) {
@@ -366,12 +432,14 @@ fn subscribe_to_room(
     let (mut cancel_rx, subscription_id) = state
         .connection_manager
         .register_subscription(user_id, room_id);
-    let forward_tx = msg_tx.clone();
+    let forwarding = outgoing.sender.clone();
+    let overflow = outgoing.overflow.clone();
     let username = username.to_string();
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 _ = cancel_rx.changed() => {
                     // User left this room; stop forwarding.
                     break;
@@ -382,16 +450,17 @@ fn subscribe_to_room(
                             if is_own_typing_indicator(&text, &username) {
                                 continue;
                             }
-                            if forward_tx.send(text).is_err() {
+                            if forwarding.try_send(OutgoingMessage::Room(text, cancel_rx.clone())).is_err() {
+                                overflow.notify_one();
                                 break;
                             }
                         }
                         Err(RecvError::Lagged(n)) => {
                             warn!(
-                                "forward task lagged by {n} messages for user {user_id} in room {room_id}; continuing"
+                                "Room forwarding fell behind by {n} messages for user {user_id} in room {room_id}."
                             );
-                            // Receiver is still valid — skipped messages are gone,
-                            // but future messages will still arrive.
+                            overflow.notify_one();
+                            break;
                         }
                         Err(RecvError::Closed) => break,
                     }
@@ -492,9 +561,18 @@ async fn handle_incoming(
 
             let content = crate::chat::validate_message_content(content.to_string(), 5000)?;
 
-            find_room_by_id(&state.pool, room_id).await?;
-
-            if !is_room_member(&state.pool, room_id, user.id).await? {
+            // Order message writes with room membership changes and account deletion.
+            let mut transaction = state.pool.begin().await?;
+            crate::chat::lock_active_user(&mut transaction, user.id).await?;
+            crate::chat::lock_room(&mut transaction, room_id).await?;
+            let is_member: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2)",
+            )
+            .bind(room_id)
+            .bind(user.id)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if !is_member {
                 return Err(ErrorResponse::Forbidden(
                     "You are not a member of this room.".to_string(),
                 ));
@@ -502,18 +580,11 @@ async fn handle_incoming(
 
             let message_id = Uuid::now_v7();
             let now = Utc::now();
-
             sqlx::query(
-                "INSERT INTO messages (id, room_id, sender_id, content, created_at) \
-                 VALUES ($1, $2, $3, $4, $5)",
-            )
-            .bind(message_id)
-            .bind(room_id)
-            .bind(user.id)
-            .bind(&content)
-            .bind(now)
-            .execute(&state.pool)
-            .await?;
+                "INSERT INTO messages (id, room_id, sender_id, content, created_at) VALUES ($1, $2, $3, $4, $5)",
+            ).bind(message_id).bind(room_id).bind(user.id).bind(&content).bind(now)
+                .execute(&mut *transaction).await?;
+            transaction.commit().await?;
 
             let ws_message = json!({
                 "type": WS_NEW_MESSAGE,

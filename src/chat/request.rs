@@ -1,5 +1,5 @@
 use crate::ServerState;
-use crate::chat::room::create_private_room;
+use crate::chat::room::{create_legacy_room, find_legacy_room, legacy_room_data};
 use crate::chat::validate_message_content;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
@@ -188,6 +188,7 @@ pub async fn list_pending_requests(
     Extension(auth_user): Extension<AuthenticatedUser>,
     Query(params): Query<ListRequestsQuery>,
 ) -> Result<StandardResponse, ErrorResponse> {
+    expire_stale_requests(&state.pool, state.configuration.room_request.expiry_hours).await?;
     let limit = params.limit.unwrap_or(50).min(100);
     let offset = params.offset.unwrap_or(0);
 
@@ -246,6 +247,7 @@ pub async fn list_sent_requests(
     Extension(auth_user): Extension<AuthenticatedUser>,
     Query(params): Query<ListRequestsQuery>,
 ) -> Result<StandardResponse, ErrorResponse> {
+    expire_stale_requests(&state.pool, state.configuration.room_request.expiry_hours).await?;
     let limit = params.limit.unwrap_or(50).min(100);
     let offset = params.offset.unwrap_or(0);
 
@@ -304,84 +306,89 @@ pub async fn accept_room_request(
     Extension(auth_user): Extension<AuthenticatedUser>,
     Path(request_id): Path<Uuid>,
 ) -> Result<StandardResponse, ErrorResponse> {
-    // Lock the request row so concurrent accepts serialize: the loser re-reads
-    // status='accepted' and reuses the room created by the winner.
-    let mut tx = state.pool.begin().await?;
-
-    let row = sqlx::query(
-        "SELECT id, sender_id, receiver_id, message, status, is_encrypted, created_at, responded_at \
-         FROM room_requests WHERE id = $1 FOR UPDATE",
-    )
-    .bind(request_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(ErrorResponse::NotFound(
-        "Room request not found.".to_string(),
-    ))?;
-
-    let receiver_id: Uuid = row.get("receiver_id");
+    let mut transaction = state.pool.begin().await?;
+    let participants =
+        sqlx::query("SELECT sender_id, receiver_id FROM room_requests WHERE id = $1")
+            .bind(request_id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or_else(|| ErrorResponse::NotFound("Room request not found.".to_string()))?;
+    let receiver_id: Uuid = participants.get("receiver_id");
+    let sender_id: Uuid = participants.get("sender_id");
     if receiver_id != auth_user.user_id {
         return Err(ErrorResponse::Forbidden(
             "Only the receiver can accept this room request.".to_string(),
         ));
     }
-
-    let status = RoomRequestStatus::from_str_checked(&row.get::<String, _>("status"))?;
-
-    match status {
-        // Idempotent path: the room already exists, so re-accepting only
-        // needs the status update to be a no-op.
-        RoomRequestStatus::Pending | RoomRequestStatus::Accepted => {}
-        RoomRequestStatus::Declined | RoomRequestStatus::Expired | RoomRequestStatus::Cancelled => {
-            return Err(ErrorResponse::BadRequest(
-                "Room request has already been handled.".to_string(),
-            ));
-        }
+    let mut participant_ids = [receiver_id, sender_id];
+    participant_ids.sort_unstable();
+    for participant_id in participant_ids {
+        super::lock_active_user(&mut transaction, participant_id).await?;
     }
-
-    let sender_id: Uuid = row.get("sender_id");
-    let sender_username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
-        .bind(sender_id)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or(ErrorResponse::InternalError(
-            "Sender user no longer exists.".to_string(),
-        ))?;
-
-    let room_request = crate::chat::room::CreateRoomRequest {
-        username: Some(sender_username),
-        name: None,
-        usernames: None,
-        is_group: false,
-        is_encrypted: row.get::<bool, _>("is_encrypted"),
-    };
-
-    // Build the room directly through the private room creator (bypassing
-    // the gating a plain POST /rooms would enforce).
-    let room_response = create_private_room(&state, &auth_user, &room_request).await?;
-
-    sqlx::query(
-        "UPDATE room_requests SET status = 'accepted', responded_at = now() \
-         WHERE id = $1 AND status = 'pending'",
+    let request = sqlx::query(
+        "SELECT status, is_encrypted, accepted_room_id,
+                created_at <= clock_timestamp() - make_interval(hours => $2) AS expired
+         FROM room_requests WHERE id = $1 FOR UPDATE",
     )
     .bind(request_id)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-
-    let room_payload = room_response.body.data.ok_or(ErrorResponse::InternalError(
-        "Failed to retrieve the created room.".to_string(),
-    ))?;
-
+    .bind(state.configuration.room_request.expiry_hours as i32)
+    .fetch_optional(&mut *transaction)
+    .await?
+    .ok_or_else(|| ErrorResponse::NotFound("Room request not found.".to_string()))?;
+    let encrypted = request.get::<bool, _>("is_encrypted");
+    let status = RoomRequestStatus::from_str_checked(&request.get::<String, _>("status"))?;
+    let (room_id, created) = match status {
+        RoomRequestStatus::Pending if !request.get::<bool, _>("expired") => {
+            let sender_username =
+                sqlx::query_scalar::<_, String>("SELECT username FROM users WHERE id = $1")
+                    .bind(sender_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            let room = create_legacy_room(
+                &mut transaction,
+                receiver_id,
+                sender_id,
+                &sender_username,
+                encrypted,
+            )
+            .await?;
+            sqlx::query("UPDATE room_requests SET status = 'accepted', responded_at = now(), accepted_room_id = $2 WHERE id = $1")
+                .bind(request_id).bind(room.0).execute(&mut *transaction).await?;
+            room
+        }
+        RoomRequestStatus::Accepted => {
+            let room_id = match request.get::<Option<Uuid>, _>("accepted_room_id") {
+                Some(room_id) => room_id,
+                None => find_legacy_room(&mut transaction, receiver_id, sender_id, encrypted)
+                    .await?
+                    .ok_or_else(|| {
+                        ErrorResponse::Conflict(
+                            "The accepted room is no longer available.".to_string(),
+                        )
+                    })?,
+            };
+            (room_id, false)
+        }
+        _ => {
+            return Err(ErrorResponse::BadRequest(
+                "Room request has already been handled or has expired.".to_string(),
+            ));
+        }
+    };
+    let room = legacy_room_data(&mut transaction, room_id, receiver_id, sender_id).await?;
+    transaction.commit().await?;
+    if created {
+        state
+            .connection_manager
+            .room_membership_changed(receiver_id, room_id);
+        state
+            .connection_manager
+            .room_membership_changed(sender_id, room_id);
+    }
     Ok(StandardResponse::success(
         StatusCode::OK,
         "Room request accepted.".to_string(),
-        json!({
-            "request_id": request_id,
-            "status": RoomRequestStatus::Accepted.as_str(),
-            "room": room_payload,
-        }),
+        json!({"request_id": request_id, "status": "accepted", "room": room}),
     ))
 }
 
@@ -390,6 +397,7 @@ pub async fn decline_room_request(
     Extension(auth_user): Extension<AuthenticatedUser>,
     Path(request_id): Path<Uuid>,
 ) -> Result<StandardResponse, ErrorResponse> {
+    expire_stale_requests(&state.pool, state.configuration.room_request.expiry_hours).await?;
     // Lock the request row so a concurrent accept cannot race the decline:
     // whoever wins sets the terminal status and the other sees it.
     let mut tx = state.pool.begin().await?;
@@ -446,6 +454,7 @@ pub async fn cancel_room_request(
     Extension(auth_user): Extension<AuthenticatedUser>,
     Path(request_id): Path<Uuid>,
 ) -> Result<StandardResponse, ErrorResponse> {
+    expire_stale_requests(&state.pool, state.configuration.room_request.expiry_hours).await?;
     // Lock the request row so a concurrent accept/decline cannot win after
     // the cancel reads the row.
     let mut tx = state.pool.begin().await?;

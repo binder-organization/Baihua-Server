@@ -10,6 +10,8 @@ import websocket
 
 # ── helpers (module-level, mirroring test_user.py style) ──────────────
 
+from conftest import accept_room_invitations
+
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
     suffix = uuid.uuid4().hex[:8]
@@ -407,7 +409,6 @@ class ChatTest:
         create_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "pagination-group",
                 "usernames": [self.user_b["username"]],
             },
@@ -938,7 +939,6 @@ class TestDeletedAccountPreservesChat:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "del-test-group",
                 "usernames": [user_b["username"]],
             },
@@ -946,6 +946,7 @@ class TestDeletedAccountPreservesChat:
         )
         assert resp.status_code == 201, resp.text
         room_id = resp.json()["data"]["id"]
+        accept_room_invitations(session, base_url, resp.json()["data"]["invitations"])
 
         # A sends a message over WebSocket.
         ws_base = base_url.replace("http", "ws")
@@ -978,9 +979,10 @@ class TestDeletedAccountPreservesChat:
         )
         assert msgs.status_code == 200, msgs.text
         messages = msgs.json()["data"]["messages"]
-        assert len(messages) == 1, messages
-        assert messages[0]["content"] == "bye from A"
-        assert messages[0]["sender_username"] is None
+        assert len(messages) == 2, messages
+        assert messages[0]["system_event"]["type"] == "room_administrator_appointed"
+        assert messages[1]["content"] == "bye from A"
+        assert messages[1]["sender_username"] is None
 
         # B still sees the room detail; A's creator reference is null.
         detail = session.get(
@@ -1000,6 +1002,6 @@ class TestDeletedAccountPreservesChat:
         assert rooms.status_code == 200, rooms.text
         listed = [r for r in rooms.json()["data"]["rooms"] if r["id"] == room_id]
         assert len(listed) == 1, rooms.text
-        assert listed[0]["last_message"]["content"] == "bye from A"
+        assert listed[0]["last_message"]["content"] == "Room administrator appointed."
         assert listed[0]["last_message"]["sender_username"] is None
         assert listed[0]["created_by"] is None

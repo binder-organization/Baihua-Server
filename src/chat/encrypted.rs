@@ -6,7 +6,6 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use serde_json::json;
 use sqlx::PgPool;
-use sqlx::Row;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info};
@@ -42,13 +41,9 @@ pub(crate) async fn handle_encrypt_request(
     identity_key: String,
     signature: String,
 ) -> Result<Option<String>, ErrorResponse> {
-    // Validate room exists and is a private room (not group).
-    let room = sqlx::query("SELECT is_group, is_encrypted, created_by FROM rooms WHERE id = $1")
-        .bind(room_id)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or(ErrorResponse::NotFound("Room not found.".to_string()))?;
-
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user.id).await?;
+    super::lock_room(&mut transaction, room_id).await?;
     // Check room is not already in an active encrypted session.
     if state.connection_manager.is_session_active(room_id) {
         return Err(ErrorResponse::Conflict(
@@ -56,17 +51,31 @@ pub(crate) async fn handle_encrypt_request(
         ));
     }
 
-    // todo Add this feature to the group.
-    if room.get("is_group") {
-        return Err(ErrorResponse::BadRequest(
-            "Encrypted chat is only supported in private rooms.".to_string(),
+    // Validate user is a member.
+    let is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2)",
+    )
+    .bind(room_id)
+    .bind(user.id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    if !is_member {
+        return Err(ErrorResponse::Forbidden(
+            "You are not a member of this room.".to_string(),
         ));
     }
 
-    // Validate user is a member.
-    if !crate::chat::is_room_member(&state.pool, room_id, user.id).await? {
-        return Err(ErrorResponse::Forbidden(
-            "You are not a member of this room.".to_string(),
+    // The old encryption lifecycle assumes a legacy direct room with a single partner.
+    let supports_encrypted_session: bool = sqlx::query_scalar(
+        "SELECT legacy_direct AND (SELECT count(*) = 2 FROM room_members WHERE room_id = $1)
+         FROM rooms WHERE id = $1",
+    )
+    .bind(room_id)
+    .fetch_one(&mut *transaction)
+    .await?;
+    if !supports_encrypted_session {
+        return Err(ErrorResponse::BadRequest(
+            "Encrypted chat requires a legacy direct room with two members.".to_string(),
         ));
     }
 
@@ -76,7 +85,7 @@ pub(crate) async fn handle_encrypt_request(
     )
     .bind(room_id)
     .bind(user.id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *transaction)
     .await?
     .ok_or(ErrorResponse::InternalError(
         "Room has no other member.".to_string(),
@@ -92,7 +101,7 @@ pub(crate) async fn handle_encrypt_request(
     // Mark the room as encrypted.
     sqlx::query("UPDATE rooms SET is_encrypted = true WHERE id = $1")
         .bind(room_id)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await?;
 
     // Mark room as pending (awaiting encrypt_accept).
@@ -100,6 +109,11 @@ pub(crate) async fn handle_encrypt_request(
         return Err(ErrorResponse::Conflict(
             "Room already has a pending encrypted invitation.".to_string(),
         ));
+    }
+
+    if let Err(error) = transaction.commit().await {
+        state.connection_manager.clear_pending(room_id);
+        return Err(error.into());
     }
 
     // Forward invitation to the room.

@@ -746,7 +746,7 @@ class RoomRequestChatTest:
         assert listing.status_code == 200, listing.text
         rooms = listing.json()["data"]["rooms"]
         private_rooms = [
-            room for room in rooms if room["id"] in room_ids and not room["is_group"]
+            room for room in rooms if room["id"] in room_ids
         ]
         assert len(private_rooms) == 1
 
@@ -898,6 +898,6 @@ class RoomRequestChatTest:
         assert listing.status_code == 200, listing.text
         rooms = listing.json()["data"]["rooms"]
         private_rooms = [
-            room for room in rooms if room["id"] in room_ids and not room["is_group"]
+            room for room in rooms if room["id"] in room_ids
         ]
         assert len(private_rooms) == 1

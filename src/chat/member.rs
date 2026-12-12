@@ -1,111 +1,21 @@
 use crate::ServerState;
+use crate::chat::{
+    ROLE_ADMIN, is_room_member, lock_room, record_room_event, require_room_administrator,
+};
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
-use crate::common::extractor::JsonBody;
 use crate::middleware::authenticate::AuthenticatedUser;
-use crate::user::find_user_by_username;
 use axum::Extension;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::Row;
+use sqlx::{Postgres, Row, Transaction};
 use std::sync::Arc;
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::chat::ROLE_MEMBER;
-use crate::chat::{auto_promote_admin, get_member_count, is_room_admin, is_room_member};
-
-#[derive(Debug, Deserialize)]
-pub struct AddMembersRequest {
-    pub usernames: Vec<String>,
-}
-
-// Add members to a group room. Only admins can add members.
-pub async fn add_members(
-    State(state): State<Arc<ServerState>>,
-    Extension(auth_user): Extension<AuthenticatedUser>,
-    Path(room_id): Path<Uuid>,
-    JsonBody(request): JsonBody<AddMembersRequest>,
-) -> Result<StandardResponse, ErrorResponse> {
-    if request.usernames.is_empty() {
-        return Err(ErrorResponse::BadRequest(
-            "usernames list cannot be empty.".to_string(),
-        ));
-    }
-
-    // Verify the requester is a room member.
-    if !is_room_member(&state.pool, room_id, auth_user.user_id).await? {
-        return Err(ErrorResponse::Forbidden(
-            "You are not a member of this room.".to_string(),
-        ));
-    }
-
-    // Only admins can add members in group rooms.
-    if !is_room_admin(&state.pool, room_id, auth_user.user_id).await? {
-        return Err(ErrorResponse::Forbidden(
-            "Only room admins can add members.".to_string(),
-        ));
-    }
-
-    // Resolve usernames to user IDs, check they exist and are not already members.
-    let mut added = Vec::new();
-    let now = Utc::now();
-
-    for username in &request.usernames {
-        let user =
-            find_user_by_username(username, &state.pool)
-                .await?
-                .ok_or(ErrorResponse::NotFound(format!(
-                    "User not found: {}",
-                    username
-                )))?;
-        if user.email_verified_at.is_none() {
-            return Err(ErrorResponse::Forbidden(
-                "A group member's email address is not verified.".to_string(),
-            ));
-        }
-
-        // Check if already a member.
-        let already_member =
-            sqlx::query("SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2")
-                .bind(room_id)
-                .bind(user.id)
-                .fetch_optional(&state.pool)
-                .await?;
-
-        if already_member.is_some() {
-            continue; // Skip users who are already members.
-        }
-
-        sqlx::query(
-            "INSERT INTO room_members (room_id, user_id, joined_at, role) VALUES ($1, $2, $3, $4)",
-        )
-        .bind(room_id)
-        .bind(user.id)
-        .bind(now)
-        .bind(ROLE_MEMBER)
-        .execute(&state.pool)
-        .await?;
-
-        added.push(json!({
-            "username": user.username,
-            "joined_at": now.to_rfc3339(),
-        }));
-    }
-
-    Ok(StandardResponse::success(
-        StatusCode::OK,
-        "Members added successfully.".to_string(),
-        json!({
-            "added": added,
-            "added_count": added.len(),
-        }),
-    ))
-}
-
-// List all members of a room with their user info and roles.
 pub async fn list_members(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
@@ -151,161 +61,252 @@ pub async fn list_members(
     ))
 }
 
-// Remove a member from a room.
-//
-// If target_user_id == requesting user: self-leave (any member can do this).
-// If target_user_id != requesting user: admin kick (admin only, group rooms only).
-// Private room (is_group=false) members cannot be kicked by other members.
-pub async fn remove_member(
+#[derive(Debug, Deserialize)]
+pub(crate) struct DepartureQuery {
+    successor_username: Option<String>,
+}
+
+pub(crate) async fn remove_member(
     State(state): State<Arc<ServerState>>,
-    Extension(auth_user): Extension<AuthenticatedUser>,
+    Extension(authenticated_user): Extension<AuthenticatedUser>,
+    Path((room_id, username)): Path<(Uuid, String)>,
+    Query(query): Query<DepartureQuery>,
+) -> Result<StandardResponse, ErrorResponse> {
+    let username = crate::user::normalize_username(&username)?;
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    lock_room(&mut transaction, room_id).await?;
+    let target = sqlx::query(
+        "SELECT room_members.user_id, room_members.role FROM room_members
+         JOIN users ON users.id = room_members.user_id
+         WHERE room_members.room_id = $1 AND users.username = $2",
+    )
+    .bind(room_id)
+    .bind(&username)
+    .fetch_optional(&mut *transaction)
+    .await?;
+    let target_id = target.as_ref().map(|row| row.get::<Uuid, _>("user_id"));
+    let departure = if target_id == Some(authenticated_user.user_id) {
+        depart_room(
+            &mut transaction,
+            room_id,
+            authenticated_user.user_id,
+            query.successor_username.as_deref(),
+        )
+        .await?
+    } else {
+        require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
+        let target =
+            target.ok_or_else(|| ErrorResponse::NotFound("Room member not found.".to_string()))?;
+        if target.get::<String, _>("role") == ROLE_ADMIN {
+            return Err(ErrorResponse::Forbidden(
+                "Administrators cannot remove other administrators.".to_string(),
+            ));
+        }
+        let target_id: Uuid = target.get("user_id");
+        delete_membership(&mut transaction, room_id, target_id).await?;
+        Departure {
+            room_id,
+            user_id: target_id,
+            room_deleted: false,
+            hashes: Vec::new(),
+            event: None,
+        }
+    };
+    transaction.commit().await?;
+    let room_deleted = departure.room_deleted;
+    departure.publish(&state).await;
+
+    let data = if target_id == Some(authenticated_user.user_id) {
+        json!({"room_id": room_id, "left_username": username, "room_deleted": room_deleted})
+    } else {
+        json!({"room_id": room_id, "removed_username": username})
+    };
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Room membership removed.".to_string(),
+        data,
+    ))
+}
+
+pub(crate) async fn appoint_administrator(
+    State(state): State<Arc<ServerState>>,
+    Extension(authenticated_user): Extension<AuthenticatedUser>,
     Path((room_id, username)): Path<(Uuid, String)>,
 ) -> Result<StandardResponse, ErrorResponse> {
-    // Verify the requester is a room member.
-    if !is_room_member(&state.pool, room_id, auth_user.user_id).await? {
-        return Err(ErrorResponse::Forbidden(
-            "You are not a member of this room.".to_string(),
-        ));
+    let username = crate::user::normalize_username(&username)?;
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    lock_room(&mut transaction, room_id).await?;
+    require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
+    let member = sqlx::query(
+        "SELECT room_members.user_id, room_members.role FROM room_members
+         JOIN users ON users.id = room_members.user_id
+         WHERE room_members.room_id = $1 AND users.username = $2",
+    )
+    .bind(room_id)
+    .bind(&username)
+    .fetch_optional(&mut *transaction)
+    .await?
+    .ok_or_else(|| ErrorResponse::NotFound("Room member not found.".to_string()))?;
+    if member.get::<String, _>("role") != ROLE_ADMIN {
+        let event = promote_administrator(
+            &mut transaction,
+            room_id,
+            authenticated_user.user_id,
+            member.get("user_id"),
+            &username,
+        )
+        .await?;
+        transaction.commit().await?;
+        state.connection_manager.broadcast(room_id, &event);
     }
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Room administrator appointed.".to_string(),
+        json!({"room_id": room_id, "username": username, "role": ROLE_ADMIN}),
+    ))
+}
 
-    let target_user_id = find_user_by_username(&username, &state.pool)
-        .await?
-        .ok_or_else(|| ErrorResponse::NotFound("User not found.".to_string()))?
-        .id;
-
-    let room_info = sqlx::query("SELECT is_group FROM rooms WHERE id = $1")
+async fn promote_administrator(
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    actor_id: Uuid,
+    successor_id: Uuid,
+    successor_username: &str,
+) -> Result<String, ErrorResponse> {
+    sqlx::query("UPDATE room_members SET role = $3 WHERE room_id = $1 AND user_id = $2")
         .bind(room_id)
-        .fetch_optional(&state.pool)
-        .await?
-        .ok_or(ErrorResponse::NotFound("Room not found.".to_string()))?;
+        .bind(successor_id)
+        .bind(ROLE_ADMIN)
+        .execute(&mut **transaction)
+        .await?;
+    record_room_event(
+        transaction,
+        room_id,
+        actor_id,
+        "Room administrator appointed.",
+        json!({"type": "room_administrator_appointed", "username": successor_username}),
+    )
+    .await
+}
 
-    let is_group: bool = room_info.get("is_group");
+pub(crate) struct Departure {
+    room_id: Uuid,
+    user_id: Uuid,
+    room_deleted: bool,
+    hashes: Vec<String>,
+    event: Option<String>,
+}
 
-    if target_user_id == auth_user.user_id {
-        // Self-leave: any member can leave any room.
-        handle_leave(&state, room_id, auth_user.user_id, is_group).await
-    } else {
-        // Admin kick: only for group rooms, only by admin.
-        handle_kick(&state, room_id, auth_user.user_id, target_user_id, is_group).await
+impl Departure {
+    pub(crate) async fn publish(self, state: &ServerState) {
+        state
+            .connection_manager
+            .cancel_subscription(self.user_id, self.room_id);
+        state
+            .connection_manager
+            .room_membership_changed(self.user_id, self.room_id);
+        if let Some(event) = self.event {
+            state.connection_manager.broadcast(self.room_id, &event);
+        }
+        if let Err(error) = super::file::delete_unreferenced_files(state, self.hashes).await {
+            warn!(
+                "Failed to clean files after leaving room {}: {error}",
+                self.room_id
+            );
+        }
     }
 }
 
-// Handle self-leave. If last member, delete room. If last admin, auto-promote.
-async fn handle_leave(
-    state: &Arc<ServerState>,
+pub(crate) async fn depart_room(
+    transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
     user_id: Uuid,
-    is_group: bool,
-) -> Result<StandardResponse, ErrorResponse> {
-    // Guard: verify the user is actually a member of this room.
-    if !is_room_member(&state.pool, room_id, user_id).await? {
-        return Err(ErrorResponse::Forbidden(
-            "You are not a member of this room.".to_string(),
-        ));
+    successor_username: Option<&str>,
+) -> Result<Departure, ErrorResponse> {
+    let members = sqlx::query(
+        "SELECT room_members.user_id, room_members.role, users.username FROM room_members
+         JOIN users ON users.id = room_members.user_id WHERE room_members.room_id = $1",
+    )
+    .bind(room_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let departing = members
+        .iter()
+        .find(|member| member.get::<Uuid, _>("user_id") == user_id)
+        .ok_or_else(|| {
+            ErrorResponse::Forbidden("You are not a member of this room.".to_string())
+        })?;
+    let mut departure = Departure {
+        room_id,
+        user_id,
+        room_deleted: false,
+        hashes: Vec::new(),
+        event: None,
+    };
+    if members.len() == 1 {
+        departure.room_deleted = true;
+        departure.hashes = super::file::delete_locked_room(transaction, room_id).await?;
+        return Ok(departure);
     }
-
-    let member_count = get_member_count(&state.pool, room_id).await?;
-
-    // If this is the last member, delete the room entirely (cascade handles messages + memberships).
-    if member_count <= 1 {
-        crate::chat::file::delete_room_with_files(state, room_id).await?;
-
-        state
-            .connection_manager
-            .cancel_subscription(user_id, room_id);
-
-        return Ok(StandardResponse::success(
-            StatusCode::OK,
-            "You left the room. The room has been deleted as you were the last member.".to_string(),
-            json!({
-                "room_id": room_id,
-                "left_username": crate::user::username_for_identifier(&state.pool, user_id).await?,
-                "room_deleted": true,
-            }),
-        ));
+    if departing.get::<String, _>("role") == ROLE_ADMIN
+        && members
+            .iter()
+            .filter(|member| member.get::<String, _>("role") == ROLE_ADMIN)
+            .count()
+            == 1
+    {
+        let candidates = members
+            .iter()
+            .filter(|member| member.get::<Uuid, _>("user_id") != user_id);
+        let successor = if members.len() == 2 {
+            candidates.into_iter().next()
+        } else {
+            let successor_username = successor_username
+                .map(crate::user::normalize_username)
+                .transpose()?;
+            candidates.into_iter().find(|member| {
+                successor_username.as_deref() == Some(member.get::<&str, _>("username"))
+            })
+        }
+        .ok_or_else(|| {
+            ErrorResponse::Conflict(format!(
+                "Select a current member as the successor for room {room_id}."
+            ))
+        })?;
+        departure.event = Some(
+            promote_administrator(
+                transaction,
+                room_id,
+                user_id,
+                successor.get("user_id"),
+                successor.get("username"),
+            )
+            .await?,
+        );
     }
+    delete_membership(transaction, room_id, user_id).await?;
+    Ok(departure)
+}
 
-    // For group rooms: if leaving user is an admin, try to auto-promote a successor before removing.
-    if is_group && is_room_admin(&state.pool, room_id, user_id).await? {
-        auto_promote_admin(state, room_id, user_id).await?;
-    }
-
-    // Remove the user from the room.
+async fn delete_membership(
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), ErrorResponse> {
+    sqlx::query(
+        "UPDATE room_invitations SET status = 'cancelled'
+         WHERE room_id = $1 AND sender_id = $2 AND status = 'pending'",
+    )
+    .bind(room_id)
+    .bind(user_id)
+    .execute(&mut **transaction)
+    .await?;
     sqlx::query("DELETE FROM room_members WHERE room_id = $1 AND user_id = $2")
         .bind(room_id)
         .bind(user_id)
-        .execute(&state.pool)
+        .execute(&mut **transaction)
         .await?;
-
-    state
-        .connection_manager
-        .cancel_subscription(user_id, room_id);
-
-    Ok(StandardResponse::success(
-        StatusCode::OK,
-        "You have left the room.".to_string(),
-        json!({
-            "room_id": room_id,
-            "left_username": crate::user::username_for_identifier(&state.pool, user_id).await?,
-            "room_deleted": false,
-        }),
-    ))
-}
-
-// Handle admin kicking a member from a group room.
-async fn handle_kick(
-    state: &Arc<ServerState>,
-    room_id: Uuid,
-    actor_id: Uuid,
-    target_user_id: Uuid,
-    is_group: bool,
-) -> Result<StandardResponse, ErrorResponse> {
-    // Kicking is only allowed in group rooms.
-    if !is_group {
-        return Err(ErrorResponse::Forbidden(
-            "Cannot kick members from a private chat.".to_string(),
-        ));
-    }
-
-    // Only admins can kick.
-    if !is_room_admin(&state.pool, room_id, actor_id).await? {
-        return Err(ErrorResponse::Forbidden(
-            "Only room admins can remove members.".to_string(),
-        ));
-    }
-
-    // Verify target is actually a member.
-    if !is_room_member(&state.pool, room_id, target_user_id).await? {
-        return Err(ErrorResponse::BadRequest(
-            "Target user is not a member of this room.".to_string(),
-        ));
-    }
-
-    // Check if target is also an admin.
-    let target_is_admin = is_room_admin(&state.pool, room_id, target_user_id).await?;
-
-    // Remove the target user.
-    sqlx::query("DELETE FROM room_members WHERE room_id = $1 AND user_id = $2")
-        .bind(room_id)
-        .bind(target_user_id)
-        .execute(&state.pool)
-        .await?;
-
-    state
-        .connection_manager
-        .cancel_subscription(target_user_id, room_id);
-
-    // If the kicked user was an admin, auto-promote a successor.
-    if target_is_admin {
-        auto_promote_admin(state, room_id, target_user_id).await?;
-    }
-
-    Ok(StandardResponse::success(
-        StatusCode::OK,
-        "Member removed successfully.".to_string(),
-        json!({
-            "room_id": room_id,
-            "removed_username": crate::user::username_for_identifier(&state.pool, target_user_id).await?,
-        }),
-    ))
+    Ok(())
 }

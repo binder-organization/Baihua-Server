@@ -91,3 +91,18 @@ class VerifyingSession(requests.Session):
             verification = open_verification_link(self, self.base_url, link)
             assert verification.status_code == 200, verification.text
         return response
+
+
+def accept_room_invitations(session, base_url, invitations):
+    for invitation in invitations:
+        login = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"username": invitation["receiver_username"], "password": "P@ssw0rd!"},
+        )
+        assert login.status_code == 200, login.text
+        token = login.json()["data"]["token"]
+        accepted = session.post(
+            f"{base_url}/api/v1/chat/rooms/invitations/{invitation['id']}/accept",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert accepted.status_code == 200, accepted.text

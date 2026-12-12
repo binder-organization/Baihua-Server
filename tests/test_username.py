@@ -2,6 +2,8 @@ import concurrent.futures
 import json
 import uuid
 
+from conftest import accept_room_invitations
+
 import pytest
 import requests
 import websocket
@@ -56,11 +58,12 @@ class TestUsername:
         other_token, other = _register_and_login(session, base_url, prefix="partner")
         room = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Rename continuity", "usernames": [other["username"].upper()]},
+            json={"name": "Rename continuity", "usernames": [other["username"].upper()]},
             headers=authorization(token),
         )
         assert room.status_code == 201, room.text
         room_identifier = room.json()["data"]["id"]
+        accept_room_invitations(session, base_url, room.json()["data"]["invitations"])
         socket = websocket.create_connection(f"{base_url.replace('http', 'ws')}/websocket", header=authorization(token), timeout=5)
         try:
             assert json.loads(socket.recv())["data"]["username"] == user["username"]

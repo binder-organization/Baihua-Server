@@ -6,6 +6,8 @@ import pytest
 import requests
 import websocket
 
+from conftest import accept_room_invitations
+
 
 # ── helpers (module-level, mirroring test_chat.py style) ──────────────
 
@@ -115,11 +117,12 @@ class TestGroupChat:
             usernames.append(self.user_c["username"])
         response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "test-group", "usernames": usernames},
+            json={"name": "test-group", "usernames": usernames},
             headers=self._auth(self.token_admin),
         )
         assert response.status_code == 201, response.text
         self.room_id = response.json()["data"]["id"]
+        accept_room_invitations(session, base_url, response.json()["data"]["invitations"])
 
         if request.node.name in {
             "test_g6_list_members",
@@ -132,7 +135,8 @@ class TestGroupChat:
                 json={"usernames": [self.user_d["username"]]},
                 headers=self._auth(self.token_admin),
             )
-            assert response.status_code == 200, response.text
+            assert response.status_code == 201, response.text
+            accept_room_invitations(session, base_url, response.json()["data"]["invitations"])
 
     @staticmethod
     def _auth(token: str) -> dict:
@@ -148,7 +152,7 @@ class TestGroupChat:
 
         Register user A (admin), user B and user C (members).
         A creates a group room with name and usernames [B, C].
-        Expect 201, is_group=true, name matches."""
+        Expect 201, with only the creator joined and two invitations."""
         # Register members first (no login needed for registration)
         self.user_b = _register_user(session, base_url, prefix="grpb")
         self.user_c = _register_user(session, base_url, prefix="grpc")
@@ -160,7 +164,6 @@ class TestGroupChat:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "test-group",
                 "usernames": [
                     self.user_b["username"],
@@ -180,17 +183,20 @@ class TestGroupChat:
         uuid.UUID(room_id)
 
         # verify group room fields
-        assert data["is_group"] is True
+        assert data["history_visibility"] == "all"
         assert data["name"] == "test-group"
         assert data["created_by"] == self.user_admin["username"]
 
-        # exactly 3 members containing all 3 users
-        members = data["members"]
-        assert len(members) == 3
-        assert self.user_admin["username"] in members
-        assert self.user_b["username"] in members
-        assert self.user_c["username"] in members
-
+        assert data["members"] == [self.user_admin["username"]]
+        assert {invitation["receiver_username"] for invitation in data["invitations"]} == {
+            self.user_b["username"], self.user_c["username"]
+        }
+        accept_room_invitations(session, base_url, data["invitations"])
+        details = session.get(
+            f"{base_url}/api/v1/chat/rooms/{room_id}",
+            headers=self._auth(self.token_admin),
+        )
+        assert details.json()["data"]["member_count"] == 3
 
     # ── G2 ────────────────────────────────────────────────────────────
 
@@ -201,7 +207,6 @@ class TestGroupChat:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "dup-group",
                 "usernames": [
                     self.user_b["username"],
@@ -211,7 +216,7 @@ class TestGroupChat:
             headers=self._auth(self.token_admin),
         )
         assert resp.status_code == 400, resp.text
-        assert resp.json()["code"] == "BAD_REQUEST_ERROR"
+        assert resp.json()["code"] == "VALIDATION_ERROR"
 
     # ── G3 ────────────────────────────────────────────────────────────
 
@@ -224,38 +229,37 @@ class TestGroupChat:
         # missing name
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "usernames": ["someone"]},
+            json={"usernames": ["someone"]},
             headers=headers,
         )
         assert resp.status_code == 400, resp.text
-        assert resp.json()["code"] == "BAD_REQUEST_ERROR"
+        assert resp.json()["code"] == "VALIDATION_ERROR"
 
         # empty name
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "", "usernames": ["someone"]},
+            json={"name": "", "usernames": ["someone"]},
             headers=headers,
         )
         assert resp.status_code == 400, resp.text
-        assert resp.json()["code"] == "BAD_REQUEST_ERROR"
+        assert resp.json()["code"] == "VALIDATION_ERROR"
 
         # empty usernames list
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "test", "usernames": []},
+            json={"name": "test", "usernames": []},
             headers=headers,
         )
-        assert resp.status_code == 400, resp.text
-        assert resp.json()["code"] == "BAD_REQUEST_ERROR"
+        assert resp.status_code == 201, resp.text
 
         # missing usernames
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "test"},
+            json={"name": "test"},
             headers=headers,
         )
-        assert resp.status_code == 400, resp.text
-        assert resp.json()["code"] == "BAD_REQUEST_ERROR"
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["data"]["members"] == [self.user_admin["username"]]
 
     # ── G4 ────────────────────────────────────────────────────────────
 
@@ -265,7 +269,7 @@ class TestGroupChat:
         """G4 – Admin adds new members to the group room.
 
         Register user D, then admin adds D via POST /members.
-        Expect 200, added_count == 1."""
+        Expect one unaccepted invitation."""
         self.user_d = _register_user(session, base_url, prefix="grpd")
 
         resp = session.post(
@@ -273,13 +277,13 @@ class TestGroupChat:
             json={"usernames": [self.user_d["username"]]},
             headers=self._auth(self.token_admin),
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 201, resp.text
 
         body = resp.json()
         assert body["code"] == "SUCCESS"
         data = body["data"]
-        assert data["added_count"] == 1
-        assert data["added"][0]["username"] == self.user_d["username"]
+        assert len(data["invitations"]) == 1
+        assert data["invitations"][0]["receiver_username"] == self.user_d["username"]
 
     # ── G5 ────────────────────────────────────────────────────────────
 
@@ -347,7 +351,7 @@ class TestGroupChat:
     ) -> None:
         """G7 – Get detailed room info with member details.
 
-        Verify is_group, name, member_count, and member structure."""
+        Verify history visibility, name, member_count, and member structure."""
         resp = session.get(
             f"{base_url}/api/v1/chat/rooms/{self.room_id}",
             headers=self._auth(self.token_admin),
@@ -360,7 +364,7 @@ class TestGroupChat:
 
         assert data["id"] == self.room_id
         assert data["name"] == "test-group"
-        assert data["is_group"] is True
+        assert data["history_visibility"] == "all"
         assert data["member_count"] == 4
 
         members = data["members"]
@@ -512,7 +516,7 @@ class TestGroupChat:
     ) -> None:
         """G12 – Group room appears in authenticated user's room list.
 
-        Verify is_group=true, name matches, member_count correct
+        Verify history visibility, name matches, member_count correct
         (2 remaining after G8 leave + G9 kick)."""
         resp = session.get(
             f"{base_url}/api/v1/chat/rooms",
@@ -525,7 +529,7 @@ class TestGroupChat:
         assert len(group_rooms) == 1
 
         room = group_rooms[0]
-        assert room["is_group"] is True
+        assert room["history_visibility"] == "all"
         assert room["name"] == "test-group"
         assert room["member_count"] == 2  # A + B (C left, D kicked)
 
@@ -538,7 +542,6 @@ class TestGroupChat:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "ghost-group",
                 "usernames": ["nonexistent-user-12345"],
             },
@@ -559,14 +562,13 @@ class TestGroupChat:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "self-group",
                 "usernames": [self.user_admin["username"]],
             },
             headers=self._auth(self.token_admin),
         )
         assert resp.status_code == 400, resp.text
-        assert resp.json()["code"] == "BAD_REQUEST_ERROR"
+        assert resp.json()["code"] == "VALIDATION_ERROR"
 
     # ── G15 ───────────────────────────────────────────────────────────
 

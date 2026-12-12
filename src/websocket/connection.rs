@@ -27,12 +27,14 @@ pub struct ConnectionManager {
 
     shutdown: broadcast::Sender<()>,
     revoked_users: broadcast::Sender<Uuid>,
+    changed_memberships: broadcast::Sender<(Uuid, Uuid)>,
 }
 
 impl ConnectionManager {
     pub fn new() -> Self {
         let (shutdown, _) = broadcast::channel(1);
         let (revoked_users, _) = broadcast::channel(1024);
+        let (changed_memberships, _) = broadcast::channel(1024);
         Self {
             rooms: RwLock::new(HashMap::new()),
             user_connections: RwLock::new(HashMap::new()),
@@ -43,6 +45,7 @@ impl ConnectionManager {
             grace_periods: RwLock::new(HashMap::new()),
             shutdown,
             revoked_users,
+            changed_memberships,
         }
     }
 
@@ -369,6 +372,14 @@ impl ConnectionManager {
     // Notify existing connections when account access is disabled.
     pub fn revoke_user_connections(&self, user_id: Uuid) {
         let _ = self.revoked_users.send(user_id);
+    }
+
+    pub(crate) fn room_membership_changed(&self, user_id: Uuid, room_id: Uuid) {
+        let _ = self.changed_memberships.send((user_id, room_id));
+    }
+
+    pub(crate) fn room_membership_notification(&self) -> broadcast::Receiver<(Uuid, Uuid)> {
+        self.changed_memberships.subscribe()
     }
 
     pub fn user_revocation_notification(&self) -> broadcast::Receiver<Uuid> {

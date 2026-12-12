@@ -12,6 +12,7 @@ from pathlib import Path
 import requests
 import psycopg2
 
+from conftest import accept_room_invitations
 from test_chat import _register_and_login
 from test_encrypted_chat import _active_encrypted_session
 
@@ -69,7 +70,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="downloadbudgetsecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Download budget", "usernames": [second_user["username"]]},
+            json={"name": "Download budget", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -109,7 +110,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="uploaddeadlinesecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Upload deadline", "usernames": [second_user["username"]]},
+            json={"name": "Upload deadline", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -155,11 +156,12 @@ class TestFileChat:
         third_token, third_user = _register_and_login(session, base_url, prefix="serverlimitthird")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Server upload limit", "usernames": [second_user["username"], third_user["username"]]},
+            json={"name": "Server upload limit", "usernames": [second_user["username"], third_user["username"]]},
             headers=authorization(first_token),
         )
         assert room_response.status_code == 201, room_response.text
         room_id = room_response.json()["data"]["id"]
+        accept_room_invitations(session, base_url, room_response.json()["data"]["invitations"])
         connections = []
         try:
             for token in (first_token, second_token):
@@ -207,7 +209,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="temporarybudgetsecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Temporary budget", "usernames": [second_user["username"]]},
+            json={"name": "Temporary budget", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -229,7 +231,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="storagebudgetsecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Stored budget", "usernames": [second_user["username"]]},
+            json={"name": "Stored budget", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -270,7 +272,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="failedfilesecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Failed file", "usernames": [second_user["username"]]},
+            json={"name": "Failed file", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -314,22 +316,24 @@ class TestFileChat:
         outsider_token, _ = _register_and_login(session, base_url, prefix="filesoutsider")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Shared files", "usernames": [second_user["username"]]},
+            json={"name": "Shared files", "usernames": [second_user["username"]]},
             headers=authorization(first_token),
         )
         assert room_response.status_code == 201, room_response.text
         room_id = room_response.json()["data"]["id"]
+        accept_room_invitations(session, base_url, room_response.json()["data"]["invitations"])
         data = os.urandom(48)
         content_hash = hashlib.sha256(data).hexdigest()
         file_path = Path(os.environ["BAIHUA_TEST_FILES_DIRECTORY"]) / content_hash
 
         second_room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Other files", "usernames": [second_user["username"]]},
+            json={"name": "Other files", "usernames": [second_user["username"]]},
             headers=authorization(first_token),
         )
         assert second_room_response.status_code == 201, second_room_response.text
         second_room_id = second_room_response.json()["data"]["id"]
+        accept_room_invitations(session, base_url, second_room_response.json()["data"]["invitations"])
 
         def upload(token, supplied_hash, target_room=room_id):
             return session.post(
@@ -435,11 +439,12 @@ class TestFileChat:
         second_token, second_user = _register_and_login(session, base_url, prefix="bigfilessecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Large files", "usernames": [second_user["username"]]},
+            json={"name": "Large files", "usernames": [second_user["username"]]},
             headers=authorization(first_token),
         )
         assert room_response.status_code == 201, room_response.text
         room_id = room_response.json()["data"]["id"]
+        accept_room_invitations(session, base_url, room_response.json()["data"]["invitations"])
         data = b"a" * (10 * 1024 * 1024 + 1024)
         content_hash = hashlib.sha256(data).hexdigest()
         upload = session.post(
@@ -463,7 +468,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="filelimitssecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "File limits", "usernames": [second_user["username"]]},
+            json={"name": "File limits", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -519,7 +524,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="slowfilesecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Slow file", "usernames": [second_user["username"]]},
+            json={"name": "Slow file", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -559,7 +564,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="stalledfilesecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Stalled file", "usernames": [second_user["username"]]},
+            json={"name": "Stalled file", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text
@@ -592,7 +597,7 @@ class TestFileChat:
         _, second_user = _register_and_login(session, base_url, prefix="concurrentfilesecond")
         room_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"is_group": True, "name": "Concurrent file", "usernames": [second_user["username"]]},
+            json={"name": "Concurrent file", "usernames": [second_user["username"]]},
             headers=authorization(token),
         )
         assert room_response.status_code == 201, room_response.text

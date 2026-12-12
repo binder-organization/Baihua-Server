@@ -10,17 +10,18 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 pub struct DeleteAccountRequest {
     pub password: String,
+    #[serde(default)]
+    room_successors: HashMap<Uuid, String>,
 }
 
-// Delete the caller's account after re-verifying the password. Memberships
-// and room requests cascade away; messages and rooms keep their rows with
-// sender_id/created_by set to NULL.
 pub async fn delete_account(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
@@ -39,29 +40,60 @@ pub async fn delete_account(
         .ok_or(ErrorResponse::NotFound("User not found.".to_string()))?
         .get::<String, _>("password");
 
-    if !verify_password(request.password, stored_hash).await? {
+    if !verify_password(request.password, stored_hash.clone()).await? {
         return Err(ErrorResponse::Authentication(
             "Password is incorrect.".to_string(),
         ));
     }
 
-    // Capture a previously uploaded avatar file so it can be removed from
-    // disk after the account row is gone; a failed removal only warns.
-    let previous_avatar = sqlx::query("SELECT avatar FROM users WHERE id = $1")
+    let mut transaction = state.pool.begin().await?;
+    let account = sqlx::query("SELECT avatar, password FROM users WHERE id = $1 FOR UPDATE")
         .bind(auth_user.user_id)
-        .fetch_optional(&state.pool)
+        .fetch_optional(&mut *transaction)
         .await?
-        .and_then(|row| row.get::<Option<String>, _>("avatar"));
-
+        .ok_or_else(|| ErrorResponse::NotFound("User not found.".to_string()))?;
+    if account.get::<String, _>("password") != stored_hash {
+        return Err(ErrorResponse::Authentication(
+            "Password changed. Reauthenticate and retry.".to_string(),
+        ));
+    }
+    let previous_avatar: Option<String> = account.get("avatar");
     let old_filename = previous_avatar
         .as_deref()
         .and_then(|avatar| avatar.strip_prefix("/static/avatars/"))
         .map(str::to_string);
 
+    // Lock rooms in a consistent order before changing any memberships.
+    let room_ids = sqlx::query_scalar::<_, Uuid>(
+        "SELECT rooms.id FROM rooms JOIN room_members ON room_members.room_id = rooms.id
+         WHERE room_members.user_id = $1 ORDER BY rooms.id FOR UPDATE OF rooms",
+    )
+    .bind(auth_user.user_id)
+    .fetch_all(&mut *transaction)
+    .await?;
+    let mut departures = Vec::with_capacity(room_ids.len());
+    for room_id in room_ids {
+        let departure = crate::chat::member::depart_room(
+            &mut transaction,
+            room_id,
+            auth_user.user_id,
+            request.room_successors.get(&room_id).map(String::as_str),
+        )
+        .await?;
+        departures.push(departure);
+    }
+
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(auth_user.user_id)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await?;
+    transaction.commit().await?;
+    state
+        .connection_manager
+        .revoke_user_connections(auth_user.user_id);
+    for departure in departures {
+        departure.publish(&state).await;
+    }
     if let Some(old_filename) = old_filename
         && let Err(err) = tokio::fs::remove_file(state.avatars_directory.join(&old_filename)).await
     {

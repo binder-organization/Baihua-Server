@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub struct GetMessagesQuery {
     pub limit: Option<i64>,
     pub before: Option<Uuid>,
+    pub after: Option<Uuid>,
 }
 
 pub async fn get_messages(
@@ -45,52 +46,44 @@ pub async fn get_messages(
         .fetch_one(&state.pool)
         .await?;
 
-    // Keyset pagination: use (created_at, id) composite to guarantee deterministic ordering
-    // even when two messages share the same created_at timestamp.
-    // For encrypted rooms, select encrypted_content as base64 instead of plaintext content.
-    // We alias the result to `content` so both branches use the same column name.
-    let content_expr = if is_encrypted {
-        "encode(encrypted_content, 'base64') AS content"
+    if params.before.is_some() && params.after.is_some() {
+        return Err(ErrorResponse::Validation(
+            "Supply only one message cursor.".to_string(),
+        ));
+    }
+
+    // Keep cursor order stable when multiple messages have the same timestamp.
+    let (comparison, order) = if params.after.is_some() {
+        (">", "ASC")
     } else {
-        "messages.content"
+        ("<", "DESC")
     };
-
-    let query = format!(
-        "SELECT messages.id, messages.room_id, users.username AS sender_username, {content_expr}, messages.created_at, file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted, file_attachments.encrypted_metadata FROM messages LEFT JOIN file_attachments ON file_attachments.message_id = messages.id LEFT JOIN users ON users.id = messages.sender_id"
-    );
-
-    let rows = if let Some(before_id) = params.before {
-        let q = format!(
-            "{query} \
-             WHERE room_id = $1 \
-               AND (messages.created_at, messages.id) < (SELECT created_at, id FROM messages WHERE id = $2 AND room_id = $1) \
-             ORDER BY messages.created_at DESC, messages.id DESC LIMIT $3",
-        );
-        sqlx::query(&q)
-            .bind(room_id)
-            .bind(before_id)
-            .bind(limit + 1)
-            .fetch_all(&state.pool)
-            .await
-    } else {
-        let q = format!(
-            "{query} \
-             WHERE room_id = $1 \
-             ORDER BY messages.created_at DESC, messages.id DESC LIMIT $2",
-        );
-        sqlx::query(&q)
-            .bind(room_id)
-            .bind(limit + 1)
-            .fetch_all(&state.pool)
-            .await
-    }?;
+    let rows = sqlx::query(&format!(
+        "SELECT messages.id, messages.room_id, users.username AS sender_username,
+                CASE WHEN rooms.is_encrypted AND messages.system_event IS NULL
+                     THEN encode(messages.encrypted_content, 'base64') ELSE messages.content END AS content,
+                messages.created_at, messages.system_event, file_attachments.content_hash,
+                file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size,
+                file_attachments.encrypted, file_attachments.encrypted_metadata
+         FROM messages
+         LEFT JOIN file_attachments ON file_attachments.message_id = messages.id
+         LEFT JOIN users ON users.id = messages.sender_id
+         JOIN rooms ON rooms.id = messages.room_id
+         JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $2
+         WHERE messages.room_id = $1 AND (rooms.history_visibility = 'all' OR messages.created_at >= room_members.joined_at)
+           AND ($3::UUID IS NULL OR (messages.created_at, messages.id) {comparison}
+               (SELECT created_at, id FROM messages WHERE id = $3 AND room_id = $1))
+         ORDER BY messages.created_at {order}, messages.id {order} LIMIT $4",
+    )).bind(room_id).bind(auth_user.user_id).bind(params.before.or(params.after))
+        .bind(limit + 1).fetch_all(&state.pool).await?;
 
     let has_more = rows.len() > limit as usize;
     let visible = rows.iter().take(limit as usize);
 
     let messages: Vec<serde_json::Value> = visible
         .map(|row| {
-            let content_key = if is_encrypted {
+            let system_event = row.get::<Option<serde_json::Value>, _>("system_event");
+            let content_key = if is_encrypted && system_event.is_none() {
                 "ciphertext"
             } else {
                 "content"
@@ -110,6 +103,7 @@ pub async fn get_messages(
                 "sender_username": row.get::<Option<String>, _>("sender_username"),
                 content_key: row.get::<Option<String>, _>("content"),
                 "file": file,
+                "system_event": system_event,
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
             })
         })
