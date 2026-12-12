@@ -71,6 +71,10 @@ pub struct LogsConfiguration {
 // required POSTGRES_* variables.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DatabaseConfiguration {
+    #[serde(default = "default_database_transport_security")]
+    pub transport_security: String,
+    #[serde(default)]
+    pub trusted_root_certificate_path: String,
     #[serde(default = "default_max_connections")]
     pub max_connections: u32,
     #[serde(default = "default_min_connections")]
@@ -89,8 +93,6 @@ pub struct UserConfiguration {
     pub maximum_username_length: u32,
     #[serde(default = "default_jsonwebtoken_expiration_hours")]
     pub jsonwebtoken_expiration_hours: u32,
-    #[serde(default = "default_bcrypt_cost")]
-    pub bcrypt_cost: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -414,8 +416,8 @@ fn default_maximum_username_length() -> u32 {
 fn default_jsonwebtoken_expiration_hours() -> u32 {
     24
 }
-fn default_bcrypt_cost() -> u32 {
-    10
+fn default_database_transport_security() -> String {
+    "verify-full".to_string()
 }
 fn default_login_max_requests() -> u32 {
     60
@@ -511,6 +513,8 @@ impl Default for ServerConfiguration {
                 level: default_log_level(),
             },
             database: DatabaseConfiguration {
+                transport_security: default_database_transport_security(),
+                trusted_root_certificate_path: String::new(),
                 max_connections: default_max_connections(),
                 min_connections: default_min_connections(),
                 pool_idle_timeout_secs: default_pool_idle_timeout_secs(),
@@ -520,7 +524,6 @@ impl Default for ServerConfiguration {
                 minimum_username_length: default_username_length(),
                 maximum_username_length: default_maximum_username_length(),
                 jsonwebtoken_expiration_hours: default_jsonwebtoken_expiration_hours(),
-                bcrypt_cost: default_bcrypt_cost(),
             },
             email_verification: EmailVerificationConfiguration::default(),
             rate_limit: RateLimitConfiguration::default(),
@@ -594,6 +597,12 @@ level = "info"
 # Refer to .env.example for the required POSTGRES_* variables.
 
 [database]
+# Remote connections must authenticate the DB server. Explicitly choose
+# disable only for a protected local network; automatic fallback is forbidden.
+transport_security = "verify-full"
+# Leave empty to use the system trust store.
+trusted_root_certificate_path = ""
+
 # The maximum number of concurrent connections the connection pool can
 # hold. When omitted, defaults to 20.
 #
@@ -641,10 +650,9 @@ maximum_username_length = 40
 # Must be greater than 0.
 jsonwebtoken_expiration_hours = 24
 
-# The bcrypt cost factor used when hashing passwords. When omitted,
-# defaults to 10. Must be between 4 and 31; higher values are slower but
-# more resistant to brute-force attacks.
-bcrypt_cost = 10
+# Passwords use Argon2id with bounded memory and computation.
+# New passwords require at least 15 characters and at most 1024 bytes.
+# Legacy bcrypt hashes are upgraded after successful login.
 
 # ---- Email Verification ----
 
@@ -851,6 +859,12 @@ maximum_total_download_mibps = 512
                 "The maximum number of connections in the database cannot be less than the minimum number of connections."
             );
         }
+        if !matches!(
+            self.database.transport_security.as_str(),
+            "disable" | "require" | "verify-ca" | "verify-full"
+        ) {
+            bail!("DB transport security must be disable, require, verify-ca, or verify-full.");
+        }
         if self.database.pool_idle_timeout_secs == 0 {
             bail!("The pool idle timeout cannot be 0.");
         }
@@ -873,9 +887,6 @@ maximum_total_download_mibps = 512
         }
         if self.user.jsonwebtoken_expiration_hours == 0 {
             bail!("The jsonwebtoken expiration hours cannot be 0.");
-        }
-        if !(4..=31).contains(&self.user.bcrypt_cost) {
-            bail!("The bcrypt cost must be between 4 and 31.");
         }
 
         if self.rate_limit.login_max_requests == 0 {

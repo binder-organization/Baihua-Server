@@ -3,7 +3,9 @@ use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
 use crate::common::extractor::JsonBody;
 use crate::middleware::authenticate::AuthenticatedUser;
-use crate::user::{hash_password, validate_password_length, verify_password};
+use crate::user::{
+    hash_password, validate_new_password, validate_password_length, verify_password,
+};
 use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -32,7 +34,7 @@ pub async fn change_password(
         ));
     }
     validate_password_length(&request.old_password)?;
-    validate_password_length(&request.new_password)?;
+    validate_new_password(&request.new_password)?;
 
     let stored_hash = sqlx::query("SELECT password FROM users WHERE id = $1")
         .bind(auth_user.user_id)
@@ -41,22 +43,28 @@ pub async fn change_password(
         .ok_or(ErrorResponse::NotFound("User not found.".to_string()))?
         .get::<String, _>("password");
 
-    if !verify_password(request.old_password, stored_hash).await? {
+    if !verify_password(request.old_password, stored_hash.clone()).await? {
         return Err(ErrorResponse::Authentication(
             "Old password is incorrect.".to_string(),
         ));
     }
 
-    let new_hash =
-        hash_password(request.new_password, state.configuration.user.bcrypt_cost).await?;
+    let new_hash = hash_password(request.new_password).await?;
 
     // Bump token_version so every previously issued JWT (other devices
     // included) stops passing the version check.
-    sqlx::query("UPDATE users SET password = $1, token_version = token_version + 1 WHERE id = $2")
+    let updated = sqlx::query("UPDATE users SET password = $1, token_version = token_version + 1 WHERE id = $2 AND password = $3 AND token_version = $4")
         .bind(new_hash)
         .bind(auth_user.user_id)
+        .bind(stored_hash)
+        .bind(auth_user.token_version)
         .execute(&state.pool)
         .await?;
+    if updated.rows_affected() != 1 {
+        return Err(ErrorResponse::Authentication(
+            "Credentials changed. Log in again.".to_string(),
+        ));
+    }
 
     state
         .connection_manager

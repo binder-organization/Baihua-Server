@@ -17,6 +17,26 @@ def _server_version() -> str:
 
 
 class TestGreet:
+    @pytest.mark.parametrize(
+        ("method", "path", "status"),
+        [
+            ("GET", "/greet", 200),
+            ("GET", "/missing-security-header-test", 404),
+            ("GET", "/api/v1/user/search?username=alice", 401),
+            ("POST", "/greet", 405),
+            ("GET", "/api/v1/user/verify-email?token=invalid", 400),
+        ],
+    )
+    def test_security_headers_cover_success_and_errors(self, session, base_url, method, path, status):
+        response = session.request(method, f"{base_url}{path}")
+        assert response.status_code == status, response.text
+        assert response.headers["Referrer-Policy"] == "no-referrer"
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.headers["Content-Security-Policy"] == (
+            "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+        )
+
     @pytest.mark.smoke
     def test_greet_ok(self, session: requests.Session, base_url: str):
         resp = session.get(f"{base_url}/greet")

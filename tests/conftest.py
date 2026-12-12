@@ -97,7 +97,7 @@ def accept_room_invitations(session, base_url, invitations):
     for invitation in invitations:
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": invitation["receiver_username"], "password": "P@ssw0rd!"},
+            json={"username": invitation["receiver_username"], "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         token = login.json()["data"]["token"]

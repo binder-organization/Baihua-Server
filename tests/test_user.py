@@ -65,7 +65,7 @@ class TestRegister:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -84,7 +84,7 @@ class TestRegister:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         # Register with the same username but different email
@@ -93,7 +93,7 @@ class TestRegister:
             json={
                 "username": uname,
                 "email": f"{uname}_other@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 400
@@ -103,7 +103,7 @@ class TestRegister:
         """Should reject register with empty username string."""
         resp = session.post(
             f"{base_url}/api/v1/user/register",
-            json={"username": "", "email": "a@b.com", "password": "P@ssw0rd!"},
+            json={"username": "", "email": "a@b.com", "password": "Baihua-test-password!"},
         )
         assert resp.status_code == 400
         body = resp.json()
@@ -114,7 +114,7 @@ class TestRegister:
         """Should reject register with empty email string."""
         resp = session.post(
             f"{base_url}/api/v1/user/register",
-            json={"username": "testuser", "email": "", "password": "P@ssw0rd!"},
+            json={"username": "testuser", "email": "", "password": "Baihua-test-password!"},
         )
         assert resp.status_code == 400
         body = resp.json()
@@ -139,34 +139,34 @@ class TestRegister:
             json={
                 "username": username,
                 "email": f"{username}@example.com",
-                "password": "界" * 25,
+                "password": "界" * 342,
             },
         )
         assert rejected.status_code == 400, rejected.text
-        assert "Password must be at most 72 bytes." in rejected.json()["message"]
+        assert "Password must be at most 1024 bytes." in rejected.json()["message"]
 
         accepted = session.post(
             f"{base_url}/api/v1/user/register",
             json={
                 "username": username,
                 "email": f"{username}@example.com",
-                "password": "界" * 24,
+                "password": "界" * 341,
             },
         )
         assert accepted.status_code == 201, accepted.text
 
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": username, "password": "界" * 24},
+            json={"username": username, "password": "界" * 341},
         )
         assert login.status_code == 200, login.text
 
         too_long = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": username, "password": "界" * 24 + "a"},
+            json={"username": username, "password": "界" * 341 + "ab"},
         )
         assert too_long.status_code == 400, too_long.text
-        assert "Password must be at most 72 bytes." in too_long.json()["message"]
+        assert "Password must be at most 1024 bytes." in too_long.json()["message"]
 
 
 class TestLogin:
@@ -287,7 +287,7 @@ class TestLogin:
             json={
                 "username": username,
                 "email": f"{username}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert registered.status_code == 201, registered.text
@@ -357,7 +357,7 @@ class TestLoginFullFlow:
         """Full flow: register a user, then login, expect token back."""
         uname = _unique("flowtest")
         email = f"{uname}@example.com"
-        password = "C0rrect!pass"
+        password = "Baihua-correct-password!"
 
         # Register
         reg = session.post(
@@ -395,7 +395,7 @@ class TestRegisterIdentifierShapedUsername:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -413,7 +413,7 @@ class TestRegisterIdentifierShapedUsername:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -432,13 +432,13 @@ class TestPublicProfile:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -515,13 +515,13 @@ class TestUpdateProfile:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -667,13 +667,13 @@ class TestChangePassword:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -684,7 +684,7 @@ class TestChangePassword:
     ) -> None:
         resp = session.patch(
             f"{base_url}/api/v1/user/me/password",
-            json={"old_password": "P@ssw0rd!", "new_password": "N3w-pass!"},
+            json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
         )
         assert resp.status_code == 401, resp.text
         assert resp.json()["code"] == "AUTHENTICATION_ERROR"
@@ -697,7 +697,7 @@ class TestChangePassword:
         )
         resp = session.patch(
             f"{base_url}/api/v1/user/me/password",
-            json={"old_password": "Wrong-password!", "new_password": "N3w-pass!"},
+            json={"old_password": "Wrong-password!", "new_password": "Baihua-new-password!"},
             headers=_auth(token),
         )
         assert resp.status_code == 401, resp.text
@@ -723,15 +723,15 @@ class TestChangePassword:
         token, user = self._register_and_login(session, base_url, prefix="longchange")
         response = session.patch(
             f"{base_url}/api/v1/user/me/password",
-            json={"old_password": "P@ssw0rd!", "new_password": "x" * 73},
+            json={"old_password": "Baihua-test-password!", "new_password": "x" * 1025},
             headers=_auth(token),
         )
         assert response.status_code == 400, response.text
-        assert "Password must be at most 72 bytes." in response.json()["message"]
+        assert "Password must be at most 1024 bytes." in response.json()["message"]
 
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "P@ssw0rd!"},
+            json={"username": user["username"], "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
 
@@ -743,7 +743,7 @@ class TestChangePassword:
         )
         resp = session.patch(
             f"{base_url}/api/v1/user/me/password",
-            json={"old_password": "P@ssw0rd!", "new_password": "N3w-pass!"},
+            json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
             headers=_auth(token),
         )
         assert resp.status_code == 200, resp.text
@@ -752,13 +752,13 @@ class TestChangePassword:
 
         old_login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "P@ssw0rd!"},
+            json={"username": user["username"], "password": "Baihua-test-password!"},
         )
         assert old_login.status_code == 401, old_login.text
 
         new_login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "N3w-pass!"},
+            json={"username": user["username"], "password": "Baihua-new-password!"},
         )
         assert new_login.status_code == 200, new_login.text
 
@@ -775,7 +775,7 @@ class TestChangePassword:
             assert json.loads(socket.recv())["type"] == "connected"
             response = session.patch(
                 f"{base_url}/api/v1/user/me/password",
-                json={"old_password": "P@ssw0rd!", "new_password": "N3w-pass!"},
+                json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
                 headers=_auth(token),
             )
             assert response.status_code == 200, response.text
@@ -798,13 +798,13 @@ class TestLogout:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -841,7 +841,7 @@ class TestLogout:
         # A fresh login issues a token that works again.
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "P@ssw0rd!"},
+            json={"username": user["username"], "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         new_token = login.json()["data"]["token"]
@@ -939,13 +939,13 @@ class TestDeleteAccount:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -1006,7 +1006,7 @@ class TestDeleteAccount:
         )
         resp = session.delete(
             f"{base_url}/api/v1/user/me",
-            json={"password": "P@ssw0rd!"},
+            json={"password": "Baihua-test-password!"},
             headers=_auth(token),
         )
         assert resp.status_code == 200, resp.text
@@ -1024,7 +1024,7 @@ class TestDeleteAccount:
         # ...and the credentials cannot log in again.
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "P@ssw0rd!"},
+            json={"username": user["username"], "password": "Baihua-test-password!"},
         )
         assert login.status_code == 401, login.text
         assert login.json()["code"] == "AUTHENTICATION_ERROR"
@@ -1043,13 +1043,13 @@ class TestProfileBioAvatar:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -1186,13 +1186,13 @@ class TestAvatarUpload:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()

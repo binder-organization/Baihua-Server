@@ -29,7 +29,7 @@ def _register_user(
         json={
             "username": uname,
             "email": f"{uname}@example.com",
-            "password": "P@ssw0rd!",
+            "password": "Baihua-test-password!",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -43,7 +43,7 @@ def _register_and_login(
     user = _register_user(session, base_url, prefix=prefix)
     login_resp = session.post(
         f"{base_url}/api/v1/user/login",
-        json={"username": user["username"], "password": "P@ssw0rd!"},
+        json={"username": user["username"], "password": "Baihua-test-password!"},
     )
     assert login_resp.status_code == 200, login_resp.text
     body = login_resp.json()
@@ -512,7 +512,7 @@ class ChatTest:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -967,7 +967,7 @@ class TestDeletedAccountPreservesChat:
         # A deletes the account (password verified).
         del_resp = session.delete(
             f"{base_url}/api/v1/user/me",
-            json={"password": "P@ssw0rd!"},
+            json={"password": "Baihua-test-password!"},
             headers=self._auth(token_a),
         )
         assert del_resp.status_code == 200, del_resp.text

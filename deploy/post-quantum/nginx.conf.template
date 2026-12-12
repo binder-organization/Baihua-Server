@@ -54,6 +54,7 @@ http {
     server {
         listen 2424 ssl;
         server_name ${BAIHUA_DOMAIN};
+        add_header Strict-Transport-Security "max-age=31536000" always;
 
         ssl_certificate /certificates/server.pem;
         ssl_certificate_key /certificates/server.key;

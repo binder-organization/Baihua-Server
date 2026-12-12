@@ -232,7 +232,7 @@ class TestRun:
         app_directory.mkdir()
         (app_directory / "config.toml").write_text(
             f'[web]\nhost = "{host}"\nport = {port}\nrequest_timeout_secs = 2\n'
-            "[logs]\n[database]\n[user]\n"
+            '[logs]\n[database]\ntransport_security = "disable"\n[user]\n'
             "[rate_limit]\nlogin_max_requests = 10000\nregister_max_requests = 10000\n"
             "[file]\nmaximum_concurrent_uploads_per_user = 1\n"
             "maximum_concurrent_uploads = 2\n"

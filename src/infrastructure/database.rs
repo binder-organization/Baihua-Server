@@ -5,6 +5,28 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Pool, Postgres};
 use std::path::Path;
 
+fn configure_transport(
+    connection: PgConnectOptions,
+    security: &str,
+    trusted_root_certificate_path: &str,
+) -> Result<PgConnectOptions> {
+    let mode = match security {
+        "disable" => PgSslMode::Disable,
+        "require" => PgSslMode::Require,
+        "verify-ca" => PgSslMode::VerifyCa,
+        "verify-full" => PgSslMode::VerifyFull,
+        _ => anyhow::bail!(
+            "DB transport security must be disable, require, verify-ca, or verify-full."
+        ),
+    };
+    let connection = connection.ssl_mode(mode);
+    if trusted_root_certificate_path.is_empty() {
+        Ok(connection)
+    } else {
+        Ok(connection.ssl_root_cert(trusted_root_certificate_path))
+    }
+}
+
 pub async fn get_pool(
     environment: Environment,
     config: &DatabaseConfiguration,
@@ -29,7 +51,25 @@ pub async fn get_pool(
         }
         Ok(_) => anyhow::bail!("POSTGRES_SOCKET_DIRECTORY must be an absolute directory."),
         Err(std::env::VarError::NotPresent) if !require_local_socket => {
-            connection.host(&environment.variable_or("POSTGRES_HOST", "localhost"))
+            if environment.is_production() {
+                match config.transport_security.as_str() {
+                    "disable" => tracing::warn!(
+                        "DB transport encryption is explicitly disabled. Use only a protected local network."
+                    ),
+                    "require" => tracing::warn!(
+                        "DB transport is encrypted without server certificate verification. Prefer verify-full."
+                    ),
+                    "verify-ca" => tracing::warn!(
+                        "DB transport does not verify the server hostname. Prefer verify-full."
+                    ),
+                    _ => {}
+                }
+            }
+            configure_transport(
+                connection.host(&environment.variable_or("POSTGRES_HOST", "localhost")),
+                &config.transport_security,
+                &config.trusted_root_certificate_path,
+            )?
         }
         Err(_) => anyhow::bail!("A local DB socket is required for post-quantum deployment."),
     };
@@ -46,4 +86,33 @@ pub async fn get_pool(
         .connect_with(connection)
         .await
         .context("Failed to connect to database.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::configure_transport;
+    use sqlx::postgres::{PgConnectOptions, PgSslMode};
+
+    #[test]
+    fn database_transport_never_allows_automatic_plaintext_fallback() {
+        for security in ["prefer", "allow", "", "verify-fuul"] {
+            assert!(
+                configure_transport(PgConnectOptions::new_without_pgpass(), security, "").is_err()
+            );
+        }
+        for (security, expected) in [
+            ("disable", PgSslMode::Disable),
+            ("require", PgSslMode::Require),
+            ("verify-ca", PgSslMode::VerifyCa),
+            ("verify-full", PgSslMode::VerifyFull),
+        ] {
+            let connection =
+                configure_transport(PgConnectOptions::new_without_pgpass(), security, "")
+                    .expect("The explicit transport policy must be accepted.");
+            assert_eq!(
+                format!("{:?}", connection.get_ssl_mode()),
+                format!("{expected:?}")
+            );
+        }
+    }
 }

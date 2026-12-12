@@ -4,7 +4,8 @@ use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
 use crate::common::extractor::JsonBody;
 use crate::user::{
-    LoginIdentifier, UserLogin, find_user_with_password, validate_password_length, verify_password,
+    LoginIdentifier, UserLogin, find_user_with_password, hash_password, validate_password_length,
+    verify_password,
 };
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -52,7 +53,7 @@ pub async fn login(
         ));
     };
 
-    if !verify_password(user_login.password, password_hash).await? {
+    if !verify_password(user_login.password.clone(), password_hash.clone()).await? {
         return Err(ErrorResponse::Authentication(
             "Invalid login credentials.".to_string(),
         ));
@@ -68,6 +69,20 @@ pub async fn login(
         return Err(ErrorResponse::Authentication(
             "Email address is not verified.".to_string(),
         ));
+    }
+
+    if !password_hash.starts_with("$argon2id$") {
+        let upgraded_hash = hash_password(user_login.password).await?;
+        // A concurrent password change must never be overwritten by a hash upgrade.
+        sqlx::query(
+            "UPDATE users SET password = $1 WHERE id = $2 AND password = $3 AND token_version = $4",
+        )
+        .bind(upgraded_hash)
+        .bind(user.id)
+        .bind(password_hash)
+        .bind(user.token_version)
+        .execute(&state.pool)
+        .await?;
     }
 
     let token = generate_token(

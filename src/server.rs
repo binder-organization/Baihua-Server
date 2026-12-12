@@ -53,6 +53,9 @@ pub async fn server(
         .layer(DefaultBodyLimit::max(
             state.configuration.web.max_body_size as usize,
         ))
+        .layer(axum::middleware::from_fn(
+            middleware::encrypted_transport::security_headers,
+        ))
         .with_state(state.clone());
 
     let listener = tokio::net::TcpListener::bind(&address).await?;

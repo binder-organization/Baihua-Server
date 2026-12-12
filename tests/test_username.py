@@ -21,7 +21,7 @@ class TestUsername:
     def test_reject_invalid_or_reserved_names(self, session, base_url, username):
         response = session.post(
             f"{base_url}/api/v1/user/register",
-            json={"username": username, "email": f"{uuid.uuid4().hex}@example.test", "password": "P@ssw0rd!"},
+            json={"username": username, "email": f"{uuid.uuid4().hex}@example.test", "password": "Baihua-test-password!"},
         )
         assert response.status_code == 400, response.text
         assert response.json()["code"] == "VALIDATION_ERROR"
@@ -32,7 +32,7 @@ class TestUsername:
         for username in candidates:
             response = session.post(
                 f"{base_url}/api/v1/user/register",
-                json={"username": username, "email": f"{uuid.uuid4().hex}@example.test", "password": "P@ssw0rd!"},
+                json={"username": username, "email": f"{uuid.uuid4().hex}@example.test", "password": "Baihua-test-password!"},
             )
             if response.status_code == 201:
                 assert len(response.json()["data"]["user"]["username"]) == length
@@ -42,7 +42,7 @@ class TestUsername:
 
     def test_case_insensitive_identity_and_concurrent_registration(self, session, base_url):
         username = f"case-{uuid.uuid4().hex[:12]}"
-        payload = {"username": username.upper(), "email": f"{username}@example.test", "password": "P@ssw0rd!"}
+        payload = {"username": username.upper(), "email": f"{username}@example.test", "password": "Baihua-test-password!"}
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
             responses = list(executor.map(lambda _: requests.post(f"{base_url}/api/v1/user/register", json=payload), range(2)))
         assert sorted(response.status_code for response in responses) == [201, 400]
@@ -73,7 +73,7 @@ class TestUsername:
             username = f"renamed-{uuid.uuid4().hex[:12]}"
             rejected = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(token), json={"username": username, "password": "incorrect"})
             assert rejected.status_code == 401
-            changed = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(token), json={"username": username.upper(), "password": "P@ssw0rd!"})
+            changed = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(token), json={"username": username.upper(), "password": "Baihua-test-password!"})
             assert changed.status_code == 200, changed.text
             assert changed.json()["data"]["username"] == username
             while True:
@@ -83,11 +83,11 @@ class TestUsername:
         finally:
             socket.close()
         assert session.get(f"{base_url}/api/v1/user/{username}", headers=authorization(token)).status_code == 401
-        assert session.post(f"{base_url}/api/v1/user/login", json={"username": user["username"], "password": "P@ssw0rd!"}).status_code == 401
-        login = session.post(f"{base_url}/api/v1/user/login", json={"username": username.upper(), "password": "P@ssw0rd!"})
+        assert session.post(f"{base_url}/api/v1/user/login", json={"username": user["username"], "password": "Baihua-test-password!"}).status_code == 401
+        login = session.post(f"{base_url}/api/v1/user/login", json={"username": username.upper(), "password": "Baihua-test-password!"})
         assert login.status_code == 200, login.text
         new_token = login.json()["data"]["token"]
-        limited = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(new_token), json={"username": f"third-{uuid.uuid4().hex[:12]}", "password": "P@ssw0rd!"})
+        limited = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(new_token), json={"username": f"third-{uuid.uuid4().hex[:12]}", "password": "Baihua-test-password!"})
         assert limited.status_code == 409
         old_profile = session.get(f"{base_url}/api/v1/user/{user['username']}", headers=authorization(other_token))
         assert old_profile.status_code == 404
@@ -102,12 +102,12 @@ class TestUsername:
         with database_connection() as connection:
             with connection.cursor() as cursor:
                 cursor.execute("UPDATE users SET username_changed_at = now() - interval '30 days' WHERE username = %s", (username,))
-        reuse = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(new_token), json={"username": user["username"], "password": "P@ssw0rd!"})
+        reuse = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(new_token), json={"username": user["username"], "password": "Baihua-test-password!"})
         assert reuse.status_code == 400
-        deleted = session.delete(f"{base_url}/api/v1/user/me", headers=authorization(new_token), json={"password": "P@ssw0rd!"})
+        deleted = session.delete(f"{base_url}/api/v1/user/me", headers=authorization(new_token), json={"password": "Baihua-test-password!"})
         assert deleted.status_code == 200
         for retired in (username, user["username"]):
-            registration = session.post(f"{base_url}/api/v1/user/register", json={"username": retired, "email": f"{uuid.uuid4().hex}@example.test", "password": "P@ssw0rd!"})
+            registration = session.post(f"{base_url}/api/v1/user/register", json={"username": retired, "email": f"{uuid.uuid4().hex}@example.test", "password": "Baihua-test-password!"})
             assert registration.status_code == 400, registration.text
 
     def test_competing_renames_reserve_one_identity(self, session, base_url):
@@ -119,7 +119,7 @@ class TestUsername:
             return requests.patch(
                 f"{base_url}/api/v1/user/me/username",
                 headers=authorization(token),
-                json={"username": username, "password": "P@ssw0rd!"},
+                json={"username": username, "password": "Baihua-test-password!"},
             )
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:

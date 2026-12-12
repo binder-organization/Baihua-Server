@@ -11,8 +11,12 @@ mod username;
 
 use crate::common::error::ErrorResponse;
 use crate::{ServerState, middleware};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use chrono::{DateTime, Utc};
 use lazy_static::lazy_static;
+use rand::TryRngCore;
+use rand::rngs::OsRng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sqlx::{self, Row};
@@ -29,12 +33,23 @@ static PASSWORD_COMPUTATION_LIMIT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(parallelism))
 });
 
-const MAXIMUM_PASSWORD_BYTES: usize = 72;
+const MINIMUM_PASSWORD_CHARACTERS: usize = 15;
+const MAXIMUM_PASSWORD_BYTES: usize = 1024;
 
 pub(crate) fn validate_password_length(password: &str) -> Result<(), ErrorResponse> {
     if password.len() > MAXIMUM_PASSWORD_BYTES {
         return Err(ErrorResponse::Validation(
-            "Password must be at most 72 bytes.".to_string(),
+            "Password must be at most 1024 bytes.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_new_password(password: &str) -> Result<(), ErrorResponse> {
+    validate_password_length(password)?;
+    if password.chars().count() < MINIMUM_PASSWORD_CHARACTERS {
+        return Err(ErrorResponse::Validation(
+            "Password must contain at least 15 characters.".to_string(),
         ));
     }
     Ok(())
@@ -45,27 +60,46 @@ async fn run_password_computation<ResultType, Operation>(
 ) -> Result<ResultType, ErrorResponse>
 where
     ResultType: Send + 'static,
-    Operation: FnOnce() -> Result<ResultType, bcrypt::BcryptError> + Send + 'static,
+    Operation: FnOnce() -> Result<ResultType, ErrorResponse> + Send + 'static,
 {
-    // Bound password work to avoid overwhelming the blocking thread pool.
+    // Bound memory and computation before entering the blocking thread pool.
     let permit = PASSWORD_COMPUTATION_LIMIT
         .clone()
         .acquire_owned()
         .await
         .map_err(|error| ErrorResponse::InternalError(error.to_string()))?;
-
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         operation()
     })
     .await
     .map_err(|error| ErrorResponse::InternalError(format!("Password task failed: {error}.")))?
-    .map_err(|error| ErrorResponse::InternalError(format!("Password operation failed: {error}.")))
 }
 
-pub(crate) async fn hash_password(password: String, cost: u32) -> Result<String, ErrorResponse> {
+fn password_hasher() -> Argon2<'static> {
+    let parameters = Params::new(19456, 2, 1, Some(32))
+        .expect("The password hashing parameters are fixed valid values.");
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters)
+}
+
+pub(crate) async fn hash_password(password: String) -> Result<String, ErrorResponse> {
     validate_password_length(&password)?;
-    run_password_computation(move || bcrypt::hash(password, cost)).await
+    run_password_computation(move || {
+        let mut random_salt = [0_u8; 16];
+        OsRng.try_fill_bytes(&mut random_salt).map_err(|error| {
+            ErrorResponse::InternalError(format!("Password salt generation failed: {error}."))
+        })?;
+        let salt = SaltString::encode_b64(&random_salt).map_err(|error| {
+            ErrorResponse::InternalError(format!("Password salt encoding failed: {error}."))
+        })?;
+        password_hasher()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|hash| hash.to_string())
+            .map_err(|error| {
+                ErrorResponse::InternalError(format!("Password hashing failed: {error}."))
+            })
+    })
+    .await
 }
 
 pub(crate) async fn verify_password(
@@ -75,7 +109,30 @@ pub(crate) async fn verify_password(
     if password.len() > MAXIMUM_PASSWORD_BYTES {
         return Ok(false);
     }
-    run_password_computation(move || bcrypt::verify(password, &stored_hash)).await
+    run_password_computation(move || {
+        if !stored_hash.starts_with("$argon2id$") {
+            // Legacy hashes must retain their original byte limit during migration.
+            if password.len() > 72 {
+                return Ok(false);
+            }
+            return bcrypt::verify(password, &stored_hash).map_err(|error| {
+                ErrorResponse::InternalError(format!(
+                    "Legacy password verification failed: {error}."
+                ))
+            });
+        }
+        let parsed_hash = PasswordHash::new(&stored_hash).map_err(|error| {
+            ErrorResponse::InternalError(format!("Stored password hash is invalid: {error}."))
+        })?;
+        match password_hasher().verify_password(password.as_bytes(), &parsed_hash) {
+            Ok(()) => Ok(true),
+            Err(argon2::password_hash::Error::Password) => Ok(false),
+            Err(error) => Err(ErrorResponse::InternalError(format!(
+                "Password verification failed: {error}."
+            ))),
+        }
+    })
+    .await
 }
 
 pub(crate) fn normalize_username(username: &str) -> Result<String, ErrorResponse> {
@@ -208,7 +265,7 @@ impl UserRegister {
                 "Username, email, and password cannot be empty.".to_string(),
             ));
         }
-        validate_password_length(&self.password)?;
+        validate_new_password(&self.password)?;
 
         // Email regex.
         match EMAIL_REGEX.as_ref() {
@@ -242,7 +299,6 @@ impl UserRegister {
 
 pub async fn new_user(
     mut new_user: UserRegister,
-    bcrypt_cost: u32,
     pool: &sqlx::Pool<sqlx::Postgres>,
 ) -> Result<User, ErrorResponse> {
     // Validate the user.
@@ -267,7 +323,7 @@ pub async fn new_user(
     let created_at = Utc::now();
 
     // Hash password.
-    let password_hashed = hash_password(new_user.password, bcrypt_cost).await?;
+    let password_hashed = hash_password(new_user.password).await?;
 
     // Insert user into database.
     sqlx::query(

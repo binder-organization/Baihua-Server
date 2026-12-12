@@ -17,7 +17,7 @@ def register_unverified(client, base_url, *, email_address=None):
     email_address = email_address or f"{username}@example.test"
     response = client.post(
         f"{base_url}/api/v1/user/register",
-        json={"username": username, "email": email_address, "password": "P@ssw0rd!"},
+        json={"username": username, "email": email_address, "password": "Baihua-test-password!"},
     )
     assert response.status_code == 201, response.text
     assert response.json()["data"]["user"]["email_verified_at"] is None
@@ -45,7 +45,7 @@ class TestEmailVerification:
         username, email_address, user_id = register_unverified(raw_session, base_url)
         login = raw_session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": username, "password": "P@ssw0rd!"},
+            json={"username": username, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 401, login.text
         assert login.json()["message"] == (
@@ -74,7 +74,7 @@ class TestEmailVerification:
 
         login = raw_session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": username, "password": "P@ssw0rd!"},
+            json={"username": username, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         assert login.json()["data"]["user"]["email_verified_at"] is not None
@@ -117,7 +117,7 @@ class TestEmailVerification:
         assert verification.status_code == 400, verification.text
         login = raw_session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": username, "password": "P@ssw0rd!"},
+            json={"username": username, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 401, login.text
 

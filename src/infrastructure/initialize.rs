@@ -32,6 +32,34 @@ fn is_hexadecimal_secret(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn validate_token_secret(secret: &str, environment: Environment) -> Result<()> {
+    if secret.is_empty() {
+        anyhow::bail!("JWT_SECRET cannot be empty.");
+    }
+    if environment.is_production()
+        && (secret.len() < 32
+            || secret.trim() != secret
+            || secret.starts_with("replace-")
+            || secret.bytes().all(|byte| byte == secret.as_bytes()[0]))
+    {
+        anyhow::bail!(
+            "JWT_SECRET must be an independently generated random value of at least 32 bytes in production."
+        );
+    }
+    Ok(())
+}
+
+fn transport_environment_value(primary: &str, fallback: &str) -> Result<Option<String>> {
+    for name in [primary, fallback] {
+        match std::env::var(name) {
+            Ok(value) => return Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => {}
+            Err(error) => return Err(error).with_context(|| format!("Invalid {name} value.")),
+        }
+    }
+    Ok(None)
+}
+
 pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSystem)> {
     println!("Initialize: Start initializing the server.");
 
@@ -45,6 +73,15 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
 
     // Load configuration.
     let mut configuration = load_or_create_profile(&app_directory).await?;
+    if let Some(security) = transport_environment_value("POSTGRES_TRANSPORT_SECURITY", "PGSSLMODE")?
+    {
+        configuration.database.transport_security = security;
+    }
+    if let Some(certificate_path) =
+        transport_environment_value("POSTGRES_TRUSTED_ROOT_CERTIFICATE_PATH", "PGSSLROOTCERT")?
+    {
+        configuration.database.trusted_root_certificate_path = certificate_path;
+    }
     if let Ok(greet_message) = std::env::var("BAIHUA_GREET_MESSAGE")
         && !greet_message.is_empty()
     {
@@ -227,12 +264,21 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
     let jwt_secret = environment
         .require_variable("JWT_SECRET", "default-jwt-secret-key")
         .context("Failed to load JWT secret.")?;
-    if jwt_secret.is_empty() {
-        anyhow::bail!("JWT_SECRET cannot be empty.");
+    validate_token_secret(&jwt_secret, environment)?;
+    if environment.is_production() && !configuration.web.require_encrypted_transport {
+        tracing::warn!(
+            "Production client transport protection is explicitly disabled. Unencrypted business requests are allowed."
+        );
     }
 
     let trusted_proxy_hosts = std::env::var("BAIHUA_TRUSTED_PROXY_HOSTS").unwrap_or_default();
     let trusted_proxy_secret = std::env::var("BAIHUA_TRUSTED_PROXY_SECRET").unwrap_or_default();
+    if environment.is_production()
+        && !trusted_proxy_secret.is_empty()
+        && jwt_secret == trusted_proxy_secret
+    {
+        anyhow::bail!("Token and trusted proxy secrets must be independently generated.");
+    }
     if require_post_quantum_transport
         && (!is_hexadecimal_secret(&jwt_secret)
             || !is_hexadecimal_secret(&trusted_proxy_secret)
@@ -316,12 +362,10 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
     CryptoProvider::install_default(&DEFAULT_PROVIDER)
         .expect("Failed to install the default crypto provider.");
 
-    let invalid_account_password_hash = crate::user::hash_password(
-        "invalid-account-password".to_string(),
-        configuration.user.bcrypt_cost,
-    )
-    .await
-    .context("Failed to prepare login password verification.")?;
+    let invalid_account_password_hash =
+        crate::user::hash_password("invalid-account-password".to_string())
+            .await
+            .context("Failed to prepare login password verification.")?;
 
     let login_rate_limiter = Arc::new(SlidingWindowRateLimiter::new(
         configuration.rate_limit.login_max_requests,
@@ -423,4 +467,29 @@ async fn load_or_create_profile(app_directory: &Path) -> Result<ServerConfigurat
     }
 
     Ok(configuration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_token_secret;
+    use crate::infrastructure::environment::Environment;
+
+    #[test]
+    fn production_token_secrets_reject_short_and_placeholder_values() {
+        for secret in [
+            "",
+            "a",
+            "default-jwt-secret-key",
+            "replace-with-a-long-random-token-signing-secret",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            " 0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(validate_token_secret(secret, Environment::Production).is_err());
+        }
+        let secret = "c8fb6240b1d9a7e3f06a529dc748e6b1";
+        assert!(validate_token_secret(&secret[..31], Environment::Production).is_err());
+        assert!(validate_token_secret(secret, Environment::Production).is_ok());
+        assert!(validate_token_secret("development-only", Environment::Development).is_ok());
+        assert!(validate_token_secret("", Environment::Development).is_err());
+    }
 }

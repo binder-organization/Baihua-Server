@@ -132,12 +132,12 @@ class TestRooms:
 
         account_url = f"{base_url}/api/v1/user/me"
         refused = session.delete(account_url, headers=authorization(creator_token),
-                                 json={"password": "P@ssw0rd!"})
+                                 json={"password": "Baihua-test-password!"})
         assert refused.status_code == 409, refused.text
         assert session.get(f"{base_url}/api/v1/chat/rooms/{personal['id']}",
                            headers=authorization(creator_token)).status_code == 200
         deleted = session.delete(account_url, headers=authorization(creator_token),
-                                 json={"password": "P@ssw0rd!", "room_successors": {shared["id"]: third["username"]}})
+                                 json={"password": "Baihua-test-password!", "room_successors": {shared["id"]: third["username"]}})
         assert deleted.status_code == 200, deleted.text
         for room, token, username in [(pair, second_token, second["username"]), (shared, third_token, third["username"])]:
             details = session.get(f"{base_url}/api/v1/chat/rooms/{room['id']}", headers=authorization(token))

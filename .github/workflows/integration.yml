@@ -32,3 +32,6 @@ jobs:
         env:
           BAIHUA_TEST_PREBUILT_IMAGE: "1"
         run: python3 tests/run_tests.py --docker --skip-checks
+
+      - name: security startup rejection tests
+        run: python3 tests/check_security_startup.py
