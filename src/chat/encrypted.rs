@@ -1,4 +1,5 @@
 use crate::ServerState;
+use crate::chat::message::{MessageQuote, validate_message_quote};
 use crate::common::error::ErrorResponse;
 use crate::user::User;
 use base64::Engine as _;
@@ -268,16 +269,19 @@ pub(crate) async fn handle_encrypt_message(
     user: &User,
     room_id: Uuid,
     ciphertext: String,
+    quote: Option<MessageQuote>,
 ) -> Result<Option<String>, ErrorResponse> {
-    // Must be in an active encrypted session.
-    if !state.connection_manager.is_session_active(room_id) {
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user.id).await?;
+    let room_is_encrypted = super::lock_room(&mut transaction, room_id).await?;
+    if !room_is_encrypted || !state.connection_manager.is_session_active(room_id) {
         return Err(ErrorResponse::Conflict(
             "No active encrypted session in this room.".to_string(),
         ));
     }
 
     // Validate membership.
-    if !crate::chat::is_room_member(&state.pool, room_id, user.id).await? {
+    if !crate::chat::is_room_member(&mut *transaction, room_id, user.id).await? {
         return Err(ErrorResponse::Forbidden(
             "You are not a member of this room.".to_string(),
         ));
@@ -301,21 +305,24 @@ pub(crate) async fn handle_encrypt_message(
     let encrypted_bytes = BASE64.decode(ciphertext.as_bytes()).map_err(|error| {
         ErrorResponse::Validation(format!("Invalid base64 ciphertext: {}", error))
     })?;
+    validate_message_quote(&mut transaction, room_id, user.id, quote.as_ref()).await?;
 
     let message_id = Uuid::now_v7();
     let now = Utc::now();
 
     sqlx::query(
-        "INSERT INTO messages (id, room_id, sender_id, content, encrypted_content, created_at) \
-         VALUES ($1, $2, $3, NULL, $4, $5)",
+        "INSERT INTO messages (id, room_id, sender_id, content, encrypted_content, created_at, quote)
+         VALUES ($1, $2, $3, NULL, $4, $5, $6)",
     )
     .bind(message_id)
     .bind(room_id)
     .bind(user.id)
     .bind(&encrypted_bytes)
     .bind(now)
-    .execute(&state.pool)
+    .bind(quote.as_ref().map(sqlx::types::Json))
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
 
     // Broadcast ciphertext to the room (relay only).
     let ws_msg = json!({
@@ -326,6 +333,7 @@ pub(crate) async fn handle_encrypt_message(
             "sender_username": user.username,
             "ciphertext": ciphertext,
             "created_at": now.to_rfc3339(),
+            "quote": quote,
         }
     })
     .to_string();
@@ -337,6 +345,7 @@ pub(crate) async fn handle_encrypt_message(
         "data": {
             "id": message_id,
             "room_id": room_id,
+            "quote": quote,
         }
     })
     .to_string();

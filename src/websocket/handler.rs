@@ -560,58 +560,49 @@ async fn handle_incoming(
                 })?;
 
             let content = crate::chat::validate_message_content(content.to_string(), 5000)?;
+            let quote = crate::chat::message::read_message_quote(data)?;
 
             // Order message writes with room membership changes and account deletion.
             let mut transaction = state.pool.begin().await?;
             crate::chat::lock_active_user(&mut transaction, user.id).await?;
             crate::chat::lock_room(&mut transaction, room_id).await?;
-            let is_member: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2)",
-            )
-            .bind(room_id)
-            .bind(user.id)
-            .fetch_one(&mut *transaction)
-            .await?;
-            if !is_member {
+            if !is_room_member(&mut *transaction, room_id, user.id).await? {
                 return Err(ErrorResponse::Forbidden(
                     "You are not a member of this room.".to_string(),
                 ));
             }
+            crate::chat::message::validate_message_quote(
+                &mut transaction,
+                room_id,
+                user.id,
+                quote.as_ref(),
+            )
+            .await?;
 
             let message_id = Uuid::now_v7();
             let now = Utc::now();
             sqlx::query(
-                "INSERT INTO messages (id, room_id, sender_id, content, created_at) VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO messages (id, room_id, sender_id, content, created_at, quote) VALUES ($1, $2, $3, $4, $5, $6)",
             ).bind(message_id).bind(room_id).bind(user.id).bind(&content).bind(now)
+                .bind(quote.as_ref().map(sqlx::types::Json))
                 .execute(&mut *transaction).await?;
             transaction.commit().await?;
 
-            let ws_message = json!({
-                "type": WS_NEW_MESSAGE,
-                "data": {
-                    "id": message_id,
-                    "room_id": room_id,
-                    "sender_username": user.username,
-                    "content": content,
-                    "created_at": now.to_rfc3339(),
-                }
-            })
-            .to_string();
-            state.connection_manager.broadcast(room_id, &ws_message);
-
-            let ack = json!({
-                "type": WS_MESSAGE_SENT,
-                "data": {
-                    "id": message_id,
-                    "room_id": room_id,
-                    "sender_username": user.username,
-                    "content": content,
-                    "created_at": now.to_rfc3339(),
-                }
-            })
-            .to_string();
-
-            Ok(Some(ack))
+            let message = json!({
+                "id": message_id,
+                "room_id": room_id,
+                "sender_username": user.username,
+                "content": content,
+                "created_at": now.to_rfc3339(),
+                "quote": quote,
+            });
+            state.connection_manager.broadcast(
+                room_id,
+                &json!({"type": WS_NEW_MESSAGE, "data": message}).to_string(),
+            );
+            Ok(Some(
+                json!({"type": WS_MESSAGE_SENT, "data": message}).to_string(),
+            ))
         }
 
         WS_ENCRYPT_REQUEST => {
@@ -666,7 +657,8 @@ async fn handle_incoming(
             })?;
             let room_id = parse_uuid_field(data, "room_id")?;
             let ciphertext = parse_string_field(data, "ciphertext")?;
-            encrypted::handle_encrypt_message(state, user, room_id, ciphertext).await
+            let quote = crate::chat::message::read_message_quote(data)?;
+            encrypted::handle_encrypt_message(state, user, room_id, ciphertext, quote).await
         }
 
         WS_ENCRYPT_LEAVE => {

@@ -1,4 +1,5 @@
 use crate::ServerState;
+use crate::chat::message::{MessageQuote, validate_message_quote};
 use crate::chat::{find_room_by_id, is_room_member};
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
@@ -148,6 +149,7 @@ pub async fn upload_file(
 
     let mut supplied_hash = None;
     let mut encrypted_metadata = None;
+    let mut quote = None;
     let mut uploaded_file: Option<PendingUploadedFile> = None;
     let mut original_name = None;
     let mut media_type = None;
@@ -227,6 +229,21 @@ pub async fn upload_file(
                                 )));
                             }
                         },
+                    );
+                }
+                Some("quote") => {
+                    if quote.is_some() {
+                        return Err(ErrorResponse::Validation(
+                            "Only one message quote is allowed.".to_string(),
+                        ));
+                    }
+                    let supplied_quote =
+                        read_bounded_text(&mut field, 512, "Message quote", upload_idle_timeout)
+                            .await?;
+                    quote = Some(
+                        serde_json::from_str::<MessageQuote>(&supplied_quote).map_err(|error| {
+                            ErrorResponse::Validation(format!("Invalid message quote: {error}."))
+                        })?,
                     );
                 }
                 Some("file") => {
@@ -341,6 +358,13 @@ pub async fn upload_file(
             "No active encrypted session in this room.".to_string(),
         ));
     }
+    validate_message_quote(
+        &mut transaction,
+        room_id,
+        authenticated_user.user_id,
+        quote.as_ref(),
+    )
+    .await?;
     let encrypted_metadata = if encrypted {
         let metadata = match encrypted_metadata {
             Some(metadata) => metadata,
@@ -508,8 +532,9 @@ pub async fn upload_file(
         sqlx::query("INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2) ON CONFLICT (content_hash) DO NOTHING")
             .bind(&actual_hash).bind(uploaded_file.byte_size as i64)
             .execute(&mut *transaction).await?;
-        sqlx::query("INSERT INTO messages (id, room_id, sender_id, content, created_at) VALUES ($1, $2, $3, NULL, $4)")
+        sqlx::query("INSERT INTO messages (id, room_id, sender_id, content, created_at, quote) VALUES ($1, $2, $3, NULL, $4, $5)")
             .bind(message_id).bind(room_id).bind(authenticated_user.user_id).bind(now)
+            .bind(quote.as_ref().map(sqlx::types::Json))
             .execute(&mut *transaction).await?;
         sqlx::query("INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted, encrypted_metadata) VALUES ($1, $2, $3, $4, $5, $6, $7)")
             .bind(message_id).bind(&actual_hash).bind(&original_name).bind(&media_type)
@@ -543,6 +568,7 @@ pub async fn upload_file(
             "download_url": format!("/api/v1/chat/rooms/{room_id}/files/{message_id}"),
         },
         "created_at": now.to_rfc3339(),
+        "quote": quote,
     });
     state.connection_manager.broadcast(
         room_id,

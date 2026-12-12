@@ -9,7 +9,8 @@ CREATE TABLE messages (
     content TEXT,
     encrypted_content BYTEA,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    system_event JSONB
+    system_event JSONB,
+    quote JSONB
 );
 
 -- Messages use keyset pagination: WHERE room_id = $1

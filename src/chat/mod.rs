@@ -2,7 +2,7 @@ pub(crate) mod encrypted;
 pub(crate) mod file;
 mod invitation;
 pub(crate) mod member;
-mod message;
+pub(crate) mod message;
 mod request;
 mod room;
 
@@ -50,15 +50,15 @@ pub(crate) fn validate_message_content(
 }
 
 // Check if a user is a member of a room.
-pub async fn is_room_member(
-    pool: &PgPool,
+pub async fn is_room_member<'executor>(
+    executor: impl sqlx::PgExecutor<'executor>,
     room_id: Uuid,
     user_id: Uuid,
 ) -> Result<bool, ErrorResponse> {
     let row = sqlx::query("SELECT 1 FROM room_members WHERE room_id = $1 AND user_id = $2")
         .bind(room_id)
         .bind(user_id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
 
     Ok(row.is_some())
