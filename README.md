@@ -90,7 +90,7 @@ Before starting a public deployment, check these items:
 
 - Install Docker and Docker Compose on the deployment host.
 - Point `BAIHUA_DOMAIN` to the deployment host.
-- Allow incoming traffic on ports 80 and 2424. Port 80 is used for certificate verification and redirects; clients use encrypted connections on port 2424.
+- Allow incoming traffic on ports 80 and 2424. Port 80 serves the plaintext greeting, certificate verification, and redirects; clients use encrypted connections on port 2424.
 - Replace `POSTGRES_PASSWORD` and `JWT_SECRET` with strong random values.
 - Keep `.env.production` outside version control.
 - Back up the database, avatar, and file volumes before upgrades.
@@ -101,11 +101,11 @@ This starts the database, server, and encrypted public entry point:
 |---------|-----------|------|
 | **database** | `baihua-database` | 2423 (localhost only) |
 | **server** | `baihua-server` | Internal Docker network only |
-| **reverse proxy** | `caddy` | 80 for certificate verification and redirects; 2424 for encrypted connections |
+| **reverse proxy** | `caddy` | 80 for the plaintext greeting, certificate verification, and redirects; 2424 for encrypted connections |
 
-The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Caddy reaches it over the private Docker network. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 is used only for certificate verification and to redirect visitors to the encrypted address. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-avatar-data` volume; file message bytes are stored in `baihua-file-data`; database records are stored in `baihua-postgres-data`.
+The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Caddy reaches it over the private Docker network. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-avatar-data` volume; file message bytes are stored in `baihua-file-data`; database records are stored in `baihua-postgres-data`.
 
-When encrypted transport is required in production, the server accepts requests marked by a configured reverse proxy whose source address and shared secret both match. Only the local loopback health check can call `/greet` directly. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
+When encrypted transport is required in production, the server accepts requests marked by a configured reverse proxy whose source address and shared secret both match. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. Both deployment entries serve it on port 80. The strict deployment allows its greeting port to be changed with `BAIHUA_GREETING_PORT`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
 
 The strict post-quantum deployment uses [a separate Compose file](compose.post-quantum.yml) and [environment template](.env.post-quantum.example). It requires a private post-quantum certificate authority and a compatible client. The [deployment guide](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/deployment#strict-post-quantum-transport-development-server) covers certificate distribution, the configured mail provider and transport acceptance.
 
@@ -115,7 +115,7 @@ File uploads default to a 5 gibibyte limit, a 50 gibibyte logical quota for each
 
 The container entrypoint starts as root to prepare application directories, then runs the server as the `baihua` user. If a bind mount rejects ownership changes, startup continues only when that user can write to the mounted directory.
 
-To accept public traffic, set `BAIHUA_DOMAIN` in `.env.production` to a domain whose address points to this host. Caddy starts automatically with the production profile, obtains and renews the certificate, and redirects unencrypted requests to port 2424. Encrypted transport is enforced by default; set `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT=false` only if you deliberately need the server to accept unencrypted requests. Allow incoming connections on ports 80 and 2424:
+To accept public traffic, set `BAIHUA_DOMAIN` in `.env.production` to a domain whose address points to this host. Caddy starts automatically with the production profile, obtains and renews the certificate, and serves `/greet` over plaintext while redirecting other unencrypted requests to port 2424. Encrypted transport is enforced by default; set `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT=false` only if you deliberately need the server to accept unencrypted requests. Allow incoming connections on ports 80 and 2424:
 
 ```bash
 docker compose --env-file .env.production --profile production up -d --build

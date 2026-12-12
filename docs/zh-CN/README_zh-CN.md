@@ -82,7 +82,7 @@ docker compose --env-file .env.production --profile production up -d --build
 
 - 部署主机已经安装 Docker 和 Docker Compose。
 - 将 `BAIHUA_DOMAIN` 指向部署主机。
-- 允许外部访问 80 和 2424 端口。80 端口仅用于证书验证和跳转；客户端通过 2424 端口建立加密连接。
+- 允许外部访问 80 和 2424 端口。80 端口用于明文问候、证书验证和其他路径的跳转；客户端通过 2424 端口建立加密连接。
 - 将 `POSTGRES_PASSWORD` 和 `JWT_SECRET` 替换为强随机值。
 - 不要将 `.env.production` 提交到版本控制。
 - 升级前备份数据库和头像数据卷。
@@ -93,17 +93,17 @@ docker compose --env-file .env.production --profile production up -d --build
 |--------------|-------------------|----------|
 | **database** | `baihua-database` | 2423（仅本机） |
 | **server**   | `baihua-server`   | 仅限 Docker 内部网络 |
-| **reverse proxy** | `caddy` | 80 用于证书验证和跳转；2424 用于加密连接 |
+| **reverse proxy** | `caddy` | 80 用于明文问候、证书验证和其他路径的跳转；2424 用于加密连接 |
 
-数据库端口只绑定到部署主机的本地地址，不会暴露到互联网。服务端没有主机端口映射，Caddy 通过 Docker 内部网络访问服务端。客户端使用 `https://BAIHUA_DOMAIN:2424` 连接；80 端口仅用于证书验证，并将访问者跳转到加密地址。WebSocket 客户端使用 `wss://BAIHUA_DOMAIN:2424/websocket` 连接。数据库记录保存在 `baihua-postgres-data` 卷，上传的头像保存在 `baihua-avatar-data` 卷。
+数据库端口只绑定到部署主机的本地地址，不会暴露到互联网。服务端没有主机端口映射，Caddy 通过 Docker 内部网络访问服务端。客户端使用 `https://BAIHUA_DOMAIN:2424` 连接；80 端口直接提供明文 `/greet`，并用于证书验证及其他路径的跳转。WebSocket 客户端使用 `wss://BAIHUA_DOMAIN:2424/websocket` 连接。数据库记录保存在 `baihua-postgres-data` 卷，上传的头像保存在 `baihua-avatar-data` 卷。
 
 在 `.env.production` 中设置 `BAIHUA_GREET_MESSAGE` 可自定义公开的 `/greet` 问候语。默认值为 `Hello Baihua.`。响应始终包含 `server_identity: "baihua"`，客户端不必依赖问候语识别服务器。
 
-生产环境要求加密传输时，应用同时校验代理来源地址和共享秘密，再接收代理提供的加密连接标记。只有本机回环健康检查可以直接调用 `/greet`。使用其他反向代理时，需在终止加密连接后覆盖 `X-Forwarded-Proto`，将其设为 `https`。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
+生产环境要求加密传输时，应用同时校验代理来源地址和共享秘密，再接收代理提供的加密连接标记。公开的 `/greet` 接口允许任意来源直接明文访问，无需代理身份验证。两种部署入口均通过 80 端口提供该接口，严格部署可用 `BAIHUA_GREETING_PORT` 修改问候端口。使用其他反向代理时，需在终止加密连接后覆盖 `X-Forwarded-Proto`，将其设为 `https`。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
 
 严格后量子部署使用[独立的 Compose 文件](../../compose.post-quantum.yml)和[环境变量模板](../../.env.post-quantum.example)，需要自建后量子根证书和兼容客户端。[部署指南](https://binder-organize.github.io/Baihua-Server-Docs/zh-CN/docs/v0.1.5/deployment)说明如何分发证书、授权发信和验收入站连接。
 
-如需公开访问，在 `.env.production` 中将 `BAIHUA_DOMAIN` 设为指向此主机的域名，并允许外部连接端口 80 和 2424。Caddy 会随生产配置自动启动、申请并续期证书，并将未加密请求跳转到 2424 端口。服务端默认强制加密；只有确实需要接受未加密请求时，才将 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 设为 `false`：
+如需公开访问，在 `.env.production` 中将 `BAIHUA_DOMAIN` 设为指向此主机的域名，并允许外部连接端口 80 和 2424。Caddy 会随生产配置自动启动、申请并续期证书，直接提供明文 `/greet`，并将其他未加密请求跳转到 2424 端口。服务端默认强制加密；只有确实需要接受未加密请求时，才将 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 设为 `false`：
 
 ```bash
 docker compose --env-file .env.production --profile production up -d --build

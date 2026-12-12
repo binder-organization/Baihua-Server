@@ -10,3 +10,13 @@
         header_up X-Baihua-Proxy-Secret {$BAIHUA_TRUSTED_PROXY_SECRET}
     }
 }
+
+http://{$BAIHUA_DOMAIN} {
+    handle /greet {
+        reverse_proxy server:2424
+    }
+
+    handle {
+        redir https://{$BAIHUA_DOMAIN}:2424{uri} permanent
+    }
+}

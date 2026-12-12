@@ -39,15 +39,14 @@ pub async fn enforce_encrypted_transport(
     request: Request,
     next: Next,
 ) -> Response {
-    if !state.environment.is_production() || !state.configuration.web.require_encrypted_transport {
+    if request.uri().path() == "/greet"
+        || !state.environment.is_production()
+        || !state.configuration.web.require_encrypted_transport
+    {
         return next.run(request).await;
     }
 
     if let Some(ConnectInfo(peer_address)) = request.extensions().get::<ConnectInfo<SocketAddr>>() {
-        if peer_address.ip().is_loopback() && request.uri().path() == "/greet" {
-            return next.run(request).await;
-        }
-
         let protocol_is_encrypted = request
             .headers()
             .get("x-forwarded-proto")
