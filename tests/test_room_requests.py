@@ -41,7 +41,8 @@ import requests
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 def _auth(token: str) -> dict:
@@ -93,7 +94,7 @@ def _send_request(
     return session.post(
         f"{base_url}/api/v1/chat/rooms/requests",
         json={
-            "receiver_id": receiver_id,
+            "receiver_username": receiver_id,
             "message": message,
             "is_encrypted": is_encrypted,
         },
@@ -144,7 +145,7 @@ class RoomRequestChatTest:
 
         resp = session.get(
             f"{base_url}/api/v1/user/search",
-            params={"username": user_b["username"]},
+            params={"username": user_b["username"].upper()},
             headers=_auth(token_a),
         )
         assert resp.status_code == 200, resp.text
@@ -177,7 +178,7 @@ class RoomRequestChatTest:
 
     # ── R3 ────────────────────────────────────────────────────────────
 
-    def test_search_by_user_id(
+    def test_search_by_username_ignores_case(
         self, session: requests.Session, base_url: str
     ) -> None:
         """Search by exact user_id finds the target user."""
@@ -186,7 +187,7 @@ class RoomRequestChatTest:
 
         resp = session.get(
             f"{base_url}/api/v1/user/search",
-            params={"user_id": user_b["id"]},
+            params={"username": user_b["username"].upper()},
             headers=_auth(token_a),
         )
         assert resp.status_code == 200, resp.text
@@ -195,7 +196,7 @@ class RoomRequestChatTest:
 
         users = body["data"]["users"]
         assert len(users) == 1
-        assert users[0]["id"] == user_b["id"]
+        assert "id" not in users[0]
         assert users[0]["username"] == user_b["username"]
 
     # ── R4 ────────────────────────────────────────────────────────────
@@ -234,15 +235,15 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqa")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqb")
 
-        resp = _send_request(session, base_url, token_a, user_b["id"])
+        resp = _send_request(session, base_url, token_a, user_b["username"])
         assert resp.status_code == 201, resp.text
         body = resp.json()
         assert body["code"] == "SUCCESS"
 
         data = body["data"]
         assert data["status"] == "pending"
-        assert data["sender_id"] == user_a["id"]
-        assert data["receiver_id"] == user_b["id"]
+        assert data["sender_username"] == user_a["username"]
+        assert data["receiver_username"] == user_b["username"]
         uuid.UUID(data["request_id"])
 
     # ── R6 ────────────────────────────────────────────────────────────
@@ -253,7 +254,7 @@ class RoomRequestChatTest:
         """Sending a room request to yourself is rejected with 400."""
         token, user = _register_and_login(session, base_url, prefix="rqself")
 
-        resp = _send_request(session, base_url, token, user["id"])
+        resp = _send_request(session, base_url, token, user["username"])
         assert resp.status_code == 400, resp.text
         assert resp.json()["code"] == "BAD_REQUEST_ERROR"
 
@@ -280,10 +281,10 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqdupa")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqdupb")
 
-        first = _send_request(session, base_url, token_a, user_b["id"])
+        first = _send_request(session, base_url, token_a, user_b["username"])
         assert first.status_code == 201, first.text
 
-        second = _send_request(session, base_url, token_a, user_b["id"])
+        second = _send_request(session, base_url, token_a, user_b["username"])
         assert second.status_code == 409, second.text
         assert second.json()["code"] == "CONFLICT_ERROR"
 
@@ -299,7 +300,7 @@ class RoomRequestChatTest:
 
         for bad_message in ("", "\x00\x01", "a" * 501):
             resp = _send_request(
-                session, base_url, token_a, user_b["id"], message=bad_message
+                session, base_url, token_a, user_b["username"], message=bad_message
             )
             assert resp.status_code == 400, resp.text
             assert resp.json()["code"] == "VALIDATION_ERROR"
@@ -314,7 +315,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqpena")
         token_b, _user_b = _register_and_login(session, base_url, prefix="rqpenb")
 
-        sent = _send_request(session, base_url, token_a, _user_b["id"])
+        sent = _send_request(session, base_url, token_a, _user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -343,7 +344,7 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqsenta")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqsentb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -372,7 +373,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqacca")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqaccb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -395,8 +396,8 @@ class RoomRequestChatTest:
 
         members = room["members"]
         assert len(members) == 2
-        assert user_a["id"] in members
-        assert user_b["id"] in members
+        assert user_a["username"] in members
+        assert user_b["username"] in members
 
     # ── R13 ───────────────────────────────────────────────────────────
 
@@ -408,7 +409,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqidema")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqidemb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -439,7 +440,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqonlya")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqonlyb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -477,7 +478,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqdecla")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqdeclb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -537,7 +538,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqgate2a")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqgate2b")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -580,7 +581,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rquuida")
         token_b, user_b = _register_and_login(session, base_url, prefix="rquuidb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -605,7 +606,7 @@ class RoomRequestChatTest:
         # create request
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
-            json={"receiver_id": random_id, "message": "hello"},
+            json={"receiver_username": random_id, "message": "hello"},
         )
         assert resp.status_code == 401, resp.text
         assert resp.json()["code"] == "AUTHENTICATION_ERROR"
@@ -651,7 +652,7 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqexpa")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqexpb")
 
-        first = _send_request(session, base_url, token_a, user_b["id"])
+        first = _send_request(session, base_url, token_a, user_b["username"])
         assert first.status_code == 201, first.text
         request_id = first.json()["data"]["request_id"]
 
@@ -659,7 +660,7 @@ class RoomRequestChatTest:
         # marks it expired before any pending-based checks run.
         _expire_request(request_id)
 
-        resend = _send_request(session, base_url, token_a, user_b["id"])
+        resend = _send_request(session, base_url, token_a, user_b["username"])
         assert resend.status_code == 201, resend.text
 
     # ── R22 ───────────────────────────────────────────────────────────
@@ -673,7 +674,7 @@ class RoomRequestChatTest:
         token_b, user_b = _register_and_login(session, base_url, prefix="rqencb")
 
         sent = _send_request(
-            session, base_url, token_a, user_b["id"], is_encrypted=True
+            session, base_url, token_a, user_b["username"], is_encrypted=True
         )
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
@@ -718,7 +719,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqconc")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqconcb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -759,7 +760,7 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqcala")
         token_b, _user_b = _register_and_login(session, base_url, prefix="rqcalb")
 
-        sent = _send_request(session, base_url, token_a, _user_b["id"])
+        sent = _send_request(session, base_url, token_a, _user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -784,7 +785,7 @@ class RoomRequestChatTest:
         assert request_id not in pending_ids
 
         # The pair is free again: a fresh request is accepted.
-        resend = _send_request(session, base_url, token_a, _user_b["id"])
+        resend = _send_request(session, base_url, token_a, _user_b["username"])
         assert resend.status_code == 201, resend.text
 
     # ── R25 ───────────────────────────────────────────────────────────
@@ -797,7 +798,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqcalauth")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqcalauthb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -855,11 +856,11 @@ class RoomRequestChatTest:
 
         # Both directions can hold a pending request because the unique
         # partial index only guards the same (sender, receiver) pair.
-        req_ab = _send_request(session, base_url, token_a, _user_b["id"])
+        req_ab = _send_request(session, base_url, token_a, _user_b["username"])
         assert req_ab.status_code == 201, req_ab.text
         request_ab = req_ab.json()["data"]["request_id"]
 
-        req_ba = _send_request(session, base_url, token_b, _user_a["id"])
+        req_ba = _send_request(session, base_url, token_b, _user_a["username"])
         assert req_ba.status_code == 201, req_ba.text
         request_ba = req_ba.json()["data"]["request_id"]
 

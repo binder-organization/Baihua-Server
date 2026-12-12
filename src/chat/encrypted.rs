@@ -107,7 +107,6 @@ pub(crate) async fn handle_encrypt_request(
         "type": "encrypt_invitation",
         "data": {
             "room_id": room_id,
-            "inviter_id": user.id,
             "inviter_username": user.username,
             "public_key": public_key,
             "identity_key": identity_key,
@@ -171,7 +170,7 @@ pub(crate) async fn handle_encrypt_accept(
         "type": "encrypt_accept_response",
         "data": {
             "room_id": room_id,
-            "acceptor_id": user.id,
+            "acceptor_username": user.username,
             "public_key": public_key,
             "identity_key": identity_key,
             "signature": signature,
@@ -310,7 +309,7 @@ pub(crate) async fn handle_encrypt_message(
         "data": {
             "id": message_id,
             "room_id": room_id,
-            "sender_id": user.id,
+            "sender_username": user.username,
             "ciphertext": ciphertext,
             "created_at": now.to_rfc3339(),
         }
@@ -390,7 +389,7 @@ pub(crate) async fn start_grace_periods_for_user(
             "type": "encrypt_partner_disconnected",
             "data": {
                 "room_id": room_id,
-                "offline_user_id": user_id,
+                "offline_username": crate::user::optional_username_for_identifier(pool, Some(user_id)).await.ok().flatten(),
                 "grace_until": grace_until,
             }
         })
@@ -516,7 +515,7 @@ pub(crate) async fn cleanup_encrypted_room(
         "data": {
             "room_id": room_id,
             "reason": reason,
-            "offline_user_id": offline_id,
+            "offline_username": crate::user::optional_username_for_identifier(pool, offline_id).await.ok().flatten(),
         }
     })
     .to_string();

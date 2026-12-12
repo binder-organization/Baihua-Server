@@ -205,7 +205,7 @@ async fn dispatch_user_command(arguments: &[&str], state: &ServerState) {
     match arguments {
         ["status", username] => {
             let result = sqlx::query("SELECT is_enabled FROM users WHERE username = $1")
-                .bind(username)
+                .bind(username.to_ascii_lowercase())
                 .fetch_optional(&state.pool)
                 .await;
             match result {
@@ -230,7 +230,7 @@ async fn dispatch_user_command(arguments: &[&str], state: &ServerState) {
                 "UPDATE users SET is_enabled = $1, token_version = token_version + CASE WHEN is_enabled AND NOT $1 THEN 1 ELSE 0 END WHERE username = $2 RETURNING id",
             )
             .bind(enabled)
-            .bind(username)
+            .bind(username.to_ascii_lowercase())
             .fetch_optional(&state.pool)
             .await;
             match result {

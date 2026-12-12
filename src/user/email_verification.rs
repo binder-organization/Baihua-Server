@@ -112,7 +112,7 @@ pub async fn resend_verification(
             "SELECT id FROM users WHERE lower(email) = lower($1) AND username = $2 AND email_verified_at IS NULL",
         )
         .bind(&request.email)
-        .bind(username)
+        .bind(username.to_ascii_lowercase())
         .fetch_optional(&state.pool)
         .await?
     } else {

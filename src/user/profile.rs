@@ -12,7 +12,6 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::Row;
 use std::sync::Arc;
-use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 pub struct UpdateProfileRequest {
@@ -99,33 +98,15 @@ fn validate_avatar(avatar: &str) -> Result<(), ErrorResponse> {
     Ok(())
 }
 
-// Return the public profile of a user looked up by id or by exact
-// username; the two lookup keys are equivalent and share the response shape.
+// Keep contact details private when another user looks up an account.
 pub async fn get_public_profile(
     State(state): State<Arc<ServerState>>,
     Extension(_auth_user): Extension<AuthenticatedUser>,
     Path(user_key): Path<String>,
 ) -> Result<StandardResponse, ErrorResponse> {
-    let row = match Uuid::parse_str(&user_key) {
-        Ok(user_id) => {
-            sqlx::query(
-                "SELECT id, username, nickname, bio, avatar FROM users \
-                 WHERE is_enabled = true AND id = $1",
-            )
-            .bind(user_id)
-            .fetch_optional(&state.pool)
-            .await?
-        }
-        Err(_) => {
-            sqlx::query(
-                "SELECT id, username, nickname, bio, avatar FROM users \
-                 WHERE is_enabled = true AND username = $1",
-            )
-            .bind(&user_key)
-            .fetch_optional(&state.pool)
-            .await?
-        }
-    };
+    let row = sqlx::query("SELECT username, nickname, bio, avatar FROM users WHERE is_enabled = true AND email_verified_at IS NOT NULL AND username = $1")
+        .bind(user_key.to_ascii_lowercase())
+        .fetch_optional(&state.pool).await?;
 
     let Some(row) = row else {
         return Err(ErrorResponse::NotFound("User not found.".to_string()));
@@ -136,7 +117,6 @@ pub async fn get_public_profile(
         "User profile retrieved successfully.".to_string(),
         json!({
             "user": {
-                "id": row.get::<Uuid, _>("id"),
                 "username": row.get::<String, _>("username"),
                 "nickname": row.get::<Option<String>, _>("nickname"),
                 "bio": row.get::<Option<String>, _>("bio"),
@@ -235,7 +215,7 @@ pub(crate) async fn respond_with_full_user(
     message: String,
 ) -> Result<StandardResponse, ErrorResponse> {
     let user = sqlx::query(
-        "SELECT id, username, email, nickname, phone_number, bio, avatar, created_at, is_enabled \
+        "SELECT id, username, email, nickname, phone_number, bio, avatar, created_at, is_enabled, email_verified_at \
          FROM users WHERE id = $1",
     )
     .bind(auth_user.user_id)
@@ -247,7 +227,6 @@ pub(crate) async fn respond_with_full_user(
         message,
         json!({
             "user": {
-                "id": user.get::<Uuid, _>("id"),
                 "username": user.get::<String, _>("username"),
                 "email": user.get::<String, _>("email"),
                 "nickname": user.get::<Option<String>, _>("nickname"),
@@ -256,6 +235,7 @@ pub(crate) async fn respond_with_full_user(
                 "avatar": user.get::<Option<String>, _>("avatar"),
                 "created_at": user.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                 "is_enabled": user.get::<bool, _>("is_enabled"),
+                "email_verified_at": user.get::<Option<chrono::DateTime<chrono::Utc>>, _>("email_verified_at"),
             }
         }),
     ))

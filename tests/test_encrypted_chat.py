@@ -43,7 +43,8 @@ SAMPLE_SIGNATURE = base64.b64encode(bytes([3] * 64)).decode("ascii")
 
 def _unique(name: str) -> str:
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 def _register_user(
@@ -140,7 +141,7 @@ def _create_encrypted_room(
     resp = session.post(
         f"{base_url}/api/v1/chat/rooms/requests",
         json={
-            "receiver_id": user_b["id"],
+            "receiver_username": user_b["username"],
             "message": "Room request for encrypted chat test",
             "is_encrypted": is_encrypted,
         },
@@ -316,9 +317,9 @@ class EncryptedChatTest:
 
         members = data["members"]
         assert len(members) == 2
-        member_ids = [m["user_id"] for m in members]
-        assert user_a["id"] in member_ids
-        assert user_b["id"] in member_ids
+        member_ids = [m["username"] for m in members]
+        assert user_a["username"] in member_ids
+        assert user_b["username"] in member_ids
 
 
     # ── E2 ─────────────────────────────────────────────────────────────
@@ -400,7 +401,7 @@ class EncryptedChatTest:
                 msg = _drain_until(ws_b, "encrypt_invitation")
                 data = msg["data"]
                 assert data["room_id"] == self._room_id
-                assert data["inviter_id"] == self._user_a["id"]
+                assert data["inviter_username"] == self._user_a["username"]
                 assert data["public_key"] == fake_pubkey
                 assert data["identity_key"] == fake_idkey
                 assert data["signature"] == fake_sig
@@ -442,7 +443,7 @@ class EncryptedChatTest:
                 msg = _drain_until(ws_a, "encrypt_accept_response")
                 data = msg["data"]
                 assert data["room_id"] == self._room_id
-                assert data["acceptor_id"] == self._user_b["id"]
+                assert data["acceptor_username"] == self._user_b["username"]
                 assert data["public_key"] == fake_pubkey_b
                 assert data["identity_key"] == fake_idkey_b
                 assert data["signature"] == fake_sig_b
@@ -612,7 +613,7 @@ class EncryptedChatTest:
                 # B receives the ciphertext
                 msg = _drain_until(ws_b, "new_encrypted_message")
                 assert msg["data"]["room_id"] == room_id
-                assert msg["data"]["sender_id"] == user_a["id"]
+                assert msg["data"]["sender_username"] == user_a["username"]
                 assert msg["data"]["ciphertext"] == ciphertext
                 message_id = msg["data"]["id"]
                 uuid.UUID(message_id)
@@ -716,7 +717,7 @@ class EncryptedChatTest:
 
                 msg = _drain_until(ws_b, "encrypt_partner_disconnected")
                 assert msg["data"]["room_id"] == room_id
-                assert msg["data"]["offline_user_id"] == user_a["id"]
+                assert msg["data"]["offline_username"] == user_a["username"]
 
             finally:
                 ws_b.close()
@@ -824,7 +825,7 @@ class EncryptedChatTest:
                 )
                 assert msg["data"]["room_id"] == room_id
                 assert msg["data"]["reason"] == "partner_timeout"
-                assert msg["data"]["offline_user_id"] == user_a["id"]
+                assert msg["data"]["offline_username"] == user_a["username"]
             finally:
                 ws_b.close()
         finally:
@@ -860,7 +861,7 @@ class EncryptedChatTest:
                 message = _drain_until(active_socket, "encrypt_session_ended")
                 assert message["data"]["room_id"] == room_id
                 assert message["data"]["reason"] == "user_left"
-                assert message["data"]["offline_user_id"] == user_a["id"]
+                assert message["data"]["offline_username"] == user_a["username"]
 
     # ── E13 ──────────────────────────────────────────────────────────
 

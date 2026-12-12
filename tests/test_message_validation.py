@@ -17,7 +17,8 @@ import websocket
 
 def _unique(name: str) -> str:
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 def _register_user(
@@ -118,7 +119,7 @@ class TestMessageValidation:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": user_b["id"],
+                "receiver_username": user_b["username"],
                 "message": "hi",
                 "is_encrypted": False,
             },

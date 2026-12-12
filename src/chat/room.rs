@@ -129,9 +129,9 @@ async fn create_group_room(
     }
 
     // Deduplicate and validate usernames.
-    let mut unique_usernames: HashSet<&str> = HashSet::new();
+    let mut unique_usernames: HashSet<String> = HashSet::new();
     for username in usernames {
-        if !unique_usernames.insert(username.as_str()) {
+        if !unique_usernames.insert(crate::user::normalize_username(username)?) {
             return Err(ErrorResponse::BadRequest(format!(
                 "Duplicate username: {}",
                 username
@@ -145,7 +145,7 @@ async fn create_group_room(
 
     for username in unique_usernames {
         let user =
-            find_user_by_username(username, &state.pool)
+            find_user_by_username(&username, &state.pool)
                 .await?
                 .ok_or(ErrorResponse::NotFound(format!(
                     "User not found: {}",
@@ -205,10 +205,10 @@ async fn create_group_room(
         json!({
             "id": room_id,
             "name": name,
-            "created_by": auth_user.user_id,
+            "created_by": crate::user::username_for_identifier(&state.pool, auth_user.user_id).await?,
             "created_at": now.to_rfc3339(),
             "is_group": true,
-            "members": member_ids
+            "members": member_identifiers_to_usernames(&state.pool, &member_ids).await?
         }),
     ))
 }
@@ -317,11 +317,11 @@ pub(crate) async fn create_private_room(
             json!({
                 "id": room_id,
                 "name": Option::<String>::None,
-            "created_by": row.get::<Option<Uuid>, _>("created_by"),
+                "created_by": crate::user::optional_username_for_identifier(&state.pool, row.get("created_by")).await?,
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
                 "is_group": row.get::<bool, _>("is_group"),
                 "is_encrypted": row.get::<bool, _>("is_encrypted"),
-                "members": members
+                "members": member_identifiers_to_usernames(&state.pool, &members).await?
             }),
         ));
     }
@@ -360,11 +360,11 @@ pub(crate) async fn create_private_room(
         json!({
             "id": room_id,
             "name": Option::<String>::None,
-            "created_by": auth_user.user_id,
+            "created_by": crate::user::username_for_identifier(&state.pool, auth_user.user_id).await?,
             "created_at": now.to_rfc3339(),
             "is_group": false,
             "is_encrypted": request.is_encrypted,
-            "members": member_ids
+            "members": member_identifiers_to_usernames(&state.pool, &member_ids).await?
         }),
     ))
 }
@@ -407,7 +407,6 @@ pub async fn get_room_detail(
         .iter()
         .map(|row| {
             json!({
-                "user_id": row.get::<Uuid, _>("user_id"),
                 "username": row.get::<String, _>("username"),
                 "nickname": row.get::<Option<String>, _>("nickname"),
                 "role": row.get::<String, _>("role"),
@@ -424,7 +423,7 @@ pub async fn get_room_detail(
         json!({
             "id": room_row.get::<Uuid, _>("id"),
             "name": room_row.get::<Option<String>, _>("name"),
-            "created_by": room_row.get::<Option<Uuid>, _>("created_by"),
+            "created_by": crate::user::optional_username_for_identifier(&state.pool, room_row.get("created_by")).await?,
             "created_at": room_row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
             "is_group": room_row.get::<bool, _>("is_group"),
             "is_encrypted": room_row.get::<bool, _>("is_encrypted"),
@@ -460,7 +459,7 @@ pub async fn list_rooms(
     }
 
     let mut room_rows = sqlx::query(
-        "SELECT r.id, r.name, r.created_by, r.created_at, r.is_group, r.is_encrypted, r.role, \
+        "SELECT r.id, r.name, creator.username AS creator_username, r.created_at, r.is_group, r.is_encrypted, r.role, \
                 mc.cnt AS member_count, \
                 lm.msg_id AS last_msg_id, lm.content AS last_msg_content, \
                 lm.created_at AS last_msg_created_at, lm.sender_username AS last_msg_sender_username \
@@ -473,6 +472,7 @@ pub async fn list_rooms(
              ORDER BY rooms.created_at DESC, rooms.id DESC \
              LIMIT $2 OFFSET $3 \
          ) r \
+         LEFT JOIN users creator ON creator.id = r.created_by \
          LEFT JOIN LATERAL ( \
              SELECT COUNT(*) AS cnt FROM room_members WHERE room_id = r.id \
          ) mc ON true \
@@ -496,25 +496,22 @@ pub async fn list_rooms(
     let has_more = room_rows.len() > limit as usize;
     room_rows.truncate(limit as usize);
 
-    // Collect room IDs for the member UUID query.
     let room_ids: Vec<Uuid> = room_rows.iter().map(|r| r.get("id")).collect();
 
-    // Query 2: member UUIDs for all visible rooms.
     let member_rows = if room_ids.is_empty() {
         vec![]
     } else {
-        sqlx::query("SELECT room_id, user_id FROM room_members WHERE room_id = ANY($1)")
+        sqlx::query("SELECT room_id, users.username FROM room_members JOIN users ON users.id = room_members.user_id WHERE room_id = ANY($1)")
             .bind(&room_ids)
             .fetch_all(&state.pool)
             .await?
     };
 
-    // Group member UUIDs by room_id.
-    let mut members_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut members_map: HashMap<Uuid, Vec<String>> = HashMap::new();
     for row in &member_rows {
         let rid: Uuid = row.get("room_id");
-        let uid: Uuid = row.get("user_id");
-        members_map.entry(rid).or_default().push(uid);
+        let username: String = row.get("username");
+        members_map.entry(rid).or_default().push(username);
     }
 
     // Build response.
@@ -542,7 +539,7 @@ pub async fn list_rooms(
         rooms.push(json!({
             "id": room_id,
             "name": row.get::<Option<String>, _>("name"),
-            "created_by": row.get::<Option<Uuid>, _>("created_by"),
+            "created_by": row.get::<Option<String>, _>("creator_username"),
             "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
             "is_group": row.get::<bool, _>("is_group"),
             "is_encrypted": is_encrypted,
@@ -563,4 +560,12 @@ pub async fn list_rooms(
             "offset": offset,
         }),
     ))
+}
+
+async fn member_identifiers_to_usernames(
+    pool: &sqlx::PgPool,
+    member_identifiers: &[Uuid],
+) -> Result<Vec<String>, ErrorResponse> {
+    sqlx::query_scalar("SELECT username FROM unnest($1::uuid[]) WITH ORDINALITY AS members(user_id, position) JOIN users ON users.id = members.user_id ORDER BY members.position")
+        .bind(member_identifiers).fetch_all(pool).await.map_err(Into::into)
 }

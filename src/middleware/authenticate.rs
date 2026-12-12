@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone)]
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
+    pub token_version: i64,
     #[allow(dead_code)]
     pub access_token: String,
 }
@@ -61,6 +62,7 @@ pub async fn authenticate(
     let mut request = request;
     request.extensions_mut().insert(AuthenticatedUser {
         user_id,
+        token_version: claims.token_version,
         access_token: token.to_string(),
     });
 

@@ -12,7 +12,8 @@ import websocket
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 def _register_user(
@@ -181,14 +182,14 @@ class TestGroupChat:
         # verify group room fields
         assert data["is_group"] is True
         assert data["name"] == "test-group"
-        assert data["created_by"] == self.user_admin["id"]
+        assert data["created_by"] == self.user_admin["username"]
 
         # exactly 3 members containing all 3 users
         members = data["members"]
         assert len(members) == 3
-        assert self.user_admin["id"] in members
-        assert self.user_b["id"] in members
-        assert self.user_c["id"] in members
+        assert self.user_admin["username"] in members
+        assert self.user_b["username"] in members
+        assert self.user_c["username"] in members
 
 
     # ── G2 ────────────────────────────────────────────────────────────
@@ -330,11 +331,11 @@ class TestGroupChat:
         # verify member structure
         admin_found = False
         for m in members:
-            assert "user_id" in m
+            assert "username" in m
             assert "username" in m
             assert "role" in m
             assert "joined_at" in m
-            if m["user_id"] == self.user_admin["id"]:
+            if m["username"] == self.user_admin["username"]:
                 assert m["role"] == "admin"
                 admin_found = True
         assert admin_found, "Admin not found in members list"
@@ -365,7 +366,7 @@ class TestGroupChat:
         members = data["members"]
         assert len(members) == 4
         for m in members:
-            assert "user_id" in m
+            assert "username" in m
             assert "username" in m
             assert "role" in m
             assert "joined_at" in m
@@ -391,7 +392,7 @@ class TestGroupChat:
         token_c = resp.json()["data"]["token"]
 
         resp = session.delete(
-            f"{base_url}/api/v1/chat/rooms/{self.room_id}/members/{self.user_c['id']}",
+            f"{base_url}/api/v1/chat/rooms/{self.room_id}/members/{self.user_c['username']}",
             headers=self._auth(token_c),
         )
         assert resp.status_code == 200, resp.text
@@ -399,7 +400,7 @@ class TestGroupChat:
         body = resp.json()
         assert body["code"] == "SUCCESS"
         data = body["data"]
-        assert data["left_user_id"] == self.user_c["id"]
+        assert data["left_username"] == self.user_c["username"]
         assert data["room_deleted"] is False
 
         # verify user_c is no longer a member
@@ -407,8 +408,8 @@ class TestGroupChat:
             f"{base_url}/api/v1/chat/rooms/{self.room_id}/members",
             headers=self._auth(self.token_admin),
         )
-        member_ids = [m["user_id"] for m in resp.json()["data"]["members"]]
-        assert self.user_c["id"] not in member_ids
+        member_ids = [m["username"] for m in resp.json()["data"]["members"]]
+        assert self.user_c["username"] not in member_ids
 
     # ── G9 ────────────────────────────────────────────────────────────
 
@@ -420,7 +421,7 @@ class TestGroupChat:
         Admin removes user D. Expect 200, removed_user_id matches.
         Verify D is no longer in the member list."""
         resp = session.delete(
-            f"{base_url}/api/v1/chat/rooms/{self.room_id}/members/{self.user_d['id']}",
+            f"{base_url}/api/v1/chat/rooms/{self.room_id}/members/{self.user_d['username']}",
             headers=self._auth(self.token_admin),
         )
         assert resp.status_code == 200, resp.text
@@ -428,15 +429,15 @@ class TestGroupChat:
         body = resp.json()
         assert body["code"] == "SUCCESS"
         data = body["data"]
-        assert data["removed_user_id"] == self.user_d["id"]
+        assert data["removed_username"] == self.user_d["username"]
 
         # verify user_d is no longer a member
         resp = session.get(
             f"{base_url}/api/v1/chat/rooms/{self.room_id}/members",
             headers=self._auth(self.token_admin),
         )
-        member_ids = [m["user_id"] for m in resp.json()["data"]["members"]]
-        assert self.user_d["id"] not in member_ids
+        member_ids = [m["username"] for m in resp.json()["data"]["members"]]
+        assert self.user_d["username"] not in member_ids
 
     # ── G10 ───────────────────────────────────────────────────────────
 
@@ -498,7 +499,7 @@ class TestGroupChat:
             )
             msg = _recv_until(ws, "message_sent")
             data = msg["data"]
-            assert data["sender_id"] == self.user_admin["id"]
+            assert data["sender_username"] == self.user_admin["username"]
             assert data["content"] == "hello from group"
             assert data["room_id"] == self.room_id
         finally:
@@ -539,7 +540,7 @@ class TestGroupChat:
             json={
                 "is_group": True,
                 "name": "ghost-group",
-                "usernames": ["nonexistent_user_12345"],
+                "usernames": ["nonexistent-user-12345"],
             },
             headers=self._auth(self.token_admin),
         )

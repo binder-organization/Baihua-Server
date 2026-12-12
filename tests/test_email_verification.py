@@ -13,7 +13,7 @@ from conftest import open_verification_link
 
 
 def register_unverified(client, base_url, *, email_address=None):
-    username = f"verify_{uuid.uuid4().hex[:12]}"
+    username = f"verify-{uuid.uuid4().hex[:12]}"
     email_address = email_address or f"{username}@example.test"
     response = client.post(
         f"{base_url}/api/v1/user/register",
@@ -21,7 +21,11 @@ def register_unverified(client, base_url, *, email_address=None):
     )
     assert response.status_code == 201, response.text
     assert response.json()["data"]["user"]["email_verified_at"] is None
-    return username, email_address, response.json()["data"]["user"]["id"]
+    with database_connection() as connection:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM users WHERE username = %s", (username,))
+            internal_identifier = cursor.fetchone()[0]
+    return username, email_address, internal_identifier
 
 
 def database_connection():

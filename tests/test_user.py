@@ -14,7 +14,8 @@ import websocket
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 class TestRegister:
@@ -382,10 +383,10 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-class TestRegisterUuidUsernameRejected:
-    """Registration must reject usernames that parse as a UUID."""
+class TestRegisterIdentifierShapedUsername:
+    """Identifier-shaped usernames are unambiguous when lookup uses names only."""
 
-    def test_uuid_username_rejected(
+    def test_identifier_shaped_username_allowed(
         self, session: requests.Session, base_url: str
     ) -> None:
         uname = str(uuid.uuid4())
@@ -397,10 +398,9 @@ class TestRegisterUuidUsernameRejected:
                 "password": "P@ssw0rd!",
             },
         )
-        assert resp.status_code == 400, resp.text
-        body = resp.json()
-        assert body["code"] == "VALIDATION_ERROR"
-        assert "uuid" in body["message"].lower()
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["data"]["user"]["username"] == uname
+        assert "id" not in resp.json()["data"]["user"]
 
     def test_uuid_like_username_still_allowed(
         self, session: requests.Session, base_url: str
@@ -444,50 +444,50 @@ class TestPublicProfile:
         body = login.json()
         return body["data"]["token"], body["data"]["user"]
 
-    def test_get_by_id_without_auth(
+    def test_get_by_username_without_auth(
         self, session: requests.Session, base_url: str
     ) -> None:
         _, user = self._register_and_login(
             session, base_url, prefix="pubprof"
         )
-        resp = session.get(f"{base_url}/api/v1/user/{user['id']}")
+        resp = session.get(f"{base_url}/api/v1/user/{user['username']}")
         assert resp.status_code == 401, resp.text
         assert resp.json()["code"] == "AUTHENTICATION_ERROR"
 
-    def test_get_by_id_returns_public_fields(
+    def test_get_by_username_returns_public_fields(
         self, session: requests.Session, base_url: str
     ) -> None:
         token, user = self._register_and_login(
             session, base_url, prefix="pubprof"
         )
         resp = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["code"] == "SUCCESS"
         data = body["data"]["user"]
-        assert data["id"] == user["id"]
+        assert "id" not in data
         assert data["username"] == user["username"]
         assert data["nickname"] is None
         for private_key in ("email", "phone_number", "is_enabled", "created_at"):
             assert private_key not in data
 
-    def test_get_by_username_matches_by_id(
+    def test_get_by_username_ignores_case(
         self, session: requests.Session, base_url: str
     ) -> None:
         token, user = self._register_and_login(
             session, base_url, prefix="pubprof"
         )
         by_id = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username'].upper()}", headers=_auth(token)
         )
         by_name = session.get(
             f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert by_id.status_code == 200, by_id.text
         assert by_name.status_code == 200, by_name.text
-        assert by_id.json()["data"]["user"]["id"] == by_name.json()["data"]["user"]["id"]
+        assert by_id.json()["data"]["user"] == by_name.json()["data"]["user"]
 
     def test_get_unknown_user_returns_404(
         self, session: requests.Session, base_url: str
@@ -833,7 +833,7 @@ class TestLogout:
 
         # The pre-logout token must now be rejected everywhere.
         protected = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert protected.status_code == 401, protected.text
         assert protected.json()["code"] == "AUTHENTICATION_ERROR"
@@ -846,7 +846,7 @@ class TestLogout:
         assert login.status_code == 200, login.text
         new_token = login.json()["data"]["token"]
         ok = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(new_token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(new_token)
         )
         assert ok.status_code == 200, ok.text
 
@@ -911,8 +911,8 @@ class TestLogout:
             ) as connection:
                 with connection.cursor() as cursor:
                     cursor.execute(
-                        "UPDATE users SET token_version = token_version + 1 WHERE id = %s",
-                        (user["id"],),
+                        "UPDATE users SET token_version = token_version + 1 WHERE username = %s",
+                        (user["username"],),
                     )
             for socket, message in zip(sockets, messages):
                 socket.send(json.dumps(message))
@@ -1016,7 +1016,7 @@ class TestDeleteAccount:
 
         # The deleted account no longer exists: the old token is rejected...
         protected = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert protected.status_code == 401, protected.text
         assert protected.json()["code"] == "AUTHENTICATION_ERROR"
@@ -1091,7 +1091,7 @@ class TestProfileBioAvatar:
         assert set_resp.status_code == 200, set_resp.text
 
         resp = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert resp.status_code == 200, resp.text
         data = resp.json()["data"]["user"]
@@ -1210,7 +1210,7 @@ class TestAvatarUpload:
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["code"] == "SUCCESS"
-        assert body["data"]["user"]["avatar"] == f"/static/avatars/{user['id']}.png"
+        assert re.fullmatch(r"/static/avatars/[0-9a-f-]{36}\.png", body["data"]["user"]["avatar"])
 
     def test_serve_uploaded_avatar(
         self, session: requests.Session, base_url: str
@@ -1230,7 +1230,7 @@ class TestAvatarUpload:
         assert resp.content.startswith(b"\x89PNG\r\n\x1a\n")
         assert resp.headers["Cache-Control"] == "no-store"
 
-    def test_replacement_uses_user_filename(
+    def test_replacement_preserves_media_filename(
         self, session: requests.Session, base_url: str
     ) -> None:
         token, user = self._register_and_login(session, base_url, prefix="avtreplace")
@@ -1239,14 +1239,14 @@ class TestAvatarUpload:
             files={"file": ("first.png", self.image_payload(), "image/png")},
             headers=_auth(token),
         )
-        first_bytes = session.get(f"{base_url}/static/avatars/{user['id']}.png").content
+        expected_path = first.json()["data"]["user"]["avatar"]
+        first_bytes = session.get(f"{base_url}{expected_path}").content
         second = session.post(
             f"{base_url}/api/v1/user/me/avatar",
             files={"file": ("second.png", self.image_payload(b"\x00\xff\x00"), "image/png")},
             headers=_auth(token),
         )
         assert first.status_code == second.status_code == 200
-        expected_path = f"/static/avatars/{user['id']}.png"
         assert first.json()["data"]["user"]["avatar"] == expected_path
         assert second.json()["data"]["user"]["avatar"] == expected_path
         assert session.get(f"{base_url}{expected_path}").content != first_bytes
@@ -1262,7 +1262,7 @@ class TestAvatarUpload:
         )
         assert response.status_code == 400
         assert response.json()["code"] == "VALIDATION_ERROR"
-        assert session.get(f"{base_url}/static/avatars/{user['id']}.png").status_code == 404
+        assert session.get(f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)).json()["data"]["user"]["avatar"] is None
 
     def test_rejects_mismatched_media_type(
         self, session: requests.Session, base_url: str

@@ -13,7 +13,8 @@ import websocket
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 def _register_user(
@@ -122,7 +123,7 @@ class ChatTest:
         request_response = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": self.user_b["id"],
+                "receiver_username": self.user_b["username"],
                 "message": "hello",
                 "is_encrypted": False,
             },
@@ -171,7 +172,7 @@ class ChatTest:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": user_b["id"],
+                "receiver_username": user_b["username"],
                 "message": "hello",
                 "is_encrypted": False,
             },
@@ -214,8 +215,8 @@ class ChatTest:
         # exactly 2 members containing both A and B
         members = room["members"]
         assert len(members) == 2
-        assert user_a["id"] in members
-        assert user_b["id"] in members
+        assert user_a["username"] in members
+        assert user_b["username"] in members
 
 
     # ── S2 ────────────────────────────────────────────────────────────
@@ -258,7 +259,7 @@ class ChatTest:
             )
             msg = _recv_until(ws, "message_sent")
             data = msg["data"]
-            assert data["sender_id"] == self.user_a["id"]
+            assert data["sender_username"] == self.user_a["username"]
             assert data["content"] == "hello"
             assert data["room_id"] == self.room_id
         finally:
@@ -477,7 +478,7 @@ class ChatTest:
         assert isinstance(users, list)
         assert len(users) > 0
         for user in users:
-            assert "id" in user
+            assert "id" not in user
             assert "username" in user
             assert "email" not in user
             assert "phone_number" not in user
@@ -665,7 +666,7 @@ class ChatTest:
                 # B receives broadcast
                 msg = _recv_until(ws_b, "new_message")
                 assert msg["data"]["room_id"] == self.room_id
-                assert msg["data"]["sender_id"] == self.user_a["id"]
+                assert msg["data"]["sender_username"] == self.user_a["username"]
                 assert msg["data"]["content"] == "hello from S18"
             finally:
                 ws_a.close()
@@ -694,7 +695,7 @@ class ChatTest:
 
                 msg = _recv_until(ws_b, "typing")
                 assert msg["data"]["room_id"] == self.room_id
-                assert msg["data"]["user_id"] == self.user_a["id"]
+                assert msg["data"]["username"] == self.user_a["username"]
                 assert msg["data"]["username"] == self.user_a["username"]
                 assert msg["data"]["typing"] is True
             finally:
@@ -747,13 +748,13 @@ class ChatTest:
                 _recv(ws_a)
 
                 msg = _recv_until(ws_b, "user_online")
-                assert msg["data"]["user_id"] == self.user_a["id"]
+                assert msg["data"]["username"] == self.user_a["username"]
                 assert msg["data"]["username"] == self.user_a["username"]
             finally:
                 ws_a.close()
 
             msg = _recv_until(ws_b, "user_offline")
-            assert msg["data"]["user_id"] == self.user_a["id"]
+            assert msg["data"]["username"] == self.user_a["username"]
             assert msg["data"]["username"] == self.user_a["username"]
         finally:
             ws_b.close()
@@ -797,7 +798,7 @@ class ChatTest:
                 # B leaves the room
                 resp = session.delete(
                     f"{base_url}/api/v1/chat/rooms/"
-                    f"{self.room_id}/members/{self.user_b['id']}",
+                    f"{self.room_id}/members/{self.user_b['username']}",
                     headers=self._auth(self.token_b),
                 )
                 assert resp.status_code == 200, resp.text
@@ -856,7 +857,7 @@ class ChatTest:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": user_b["id"],
+                "receiver_username": user_b["username"],
                 "message": "hello",
                 "is_encrypted": False,
             },
@@ -890,7 +891,7 @@ class ChatTest:
 
                 # B must receive the typing indicator
                 msg = _recv_until(ws_b, "typing", timeout=5)
-                assert msg["data"]["user_id"] == user_a["id"]
+                assert msg["data"]["username"] == user_a["username"]
                 assert msg["data"]["username"] == user_a["username"]
                 assert msg["data"]["typing"] is True
 
@@ -958,7 +959,7 @@ class TestDeletedAccountPreservesChat:
                 })
             )
             ack = _recv_until(ws_a, "message_sent")
-            assert ack["data"]["sender_id"] == user_a["id"]
+            assert ack["data"]["sender_username"] == user_a["username"]
         finally:
             ws_a.close()
 
@@ -979,7 +980,7 @@ class TestDeletedAccountPreservesChat:
         messages = msgs.json()["data"]["messages"]
         assert len(messages) == 1, messages
         assert messages[0]["content"] == "bye from A"
-        assert messages[0]["sender_id"] is None
+        assert messages[0]["sender_username"] is None
 
         # B still sees the room detail; A's creator reference is null.
         detail = session.get(

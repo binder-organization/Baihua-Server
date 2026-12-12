@@ -229,7 +229,7 @@ pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
             get(member::list_members).post(member::add_members),
         )
         .route(
-            "/rooms/{room_id}/members/{user_id}",
+            "/rooms/{room_id}/members/{username}",
             axum::routing::delete(member::remove_member),
         )
         .route("/rooms/{room_id}/messages", get(message::get_messages))

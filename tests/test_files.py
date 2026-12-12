@@ -380,7 +380,7 @@ class TestFileChat:
 
         for token, user in ((first_token, first_user), (second_token, second_user)):
             leave = session.delete(
-                f"{base_url}/api/v1/chat/rooms/{room_id}/members/{user['id']}",
+                f"{base_url}/api/v1/chat/rooms/{room_id}/members/{user['username']}",
                 headers=authorization(token),
             )
             assert leave.status_code == 200, leave.text
@@ -388,7 +388,7 @@ class TestFileChat:
         assert stored_reference_count(content_hash) == 1
         for token, user in ((first_token, first_user), (second_token, second_user)):
             leave = session.delete(
-                f"{base_url}/api/v1/chat/rooms/{second_room_id}/members/{user['id']}",
+                f"{base_url}/api/v1/chat/rooms/{second_room_id}/members/{user['username']}",
                 headers=authorization(token),
             )
             assert leave.status_code == 200, leave.text
@@ -495,8 +495,8 @@ class TestFileChat:
             (quota_hash, 50 * 1024 * 1024 * 1024),
         )
         execute_statement(
-            "INSERT INTO messages (id, room_id, sender_id, content) VALUES (%s, %s, %s, NULL)",
-            (quota_message_id, room_id, user["id"]),
+            "INSERT INTO messages (id, room_id, sender_id, content) VALUES (%s, %s, (SELECT id FROM users WHERE username = %s), NULL)",
+            (quota_message_id, room_id, user["username"]),
         )
         execute_statement(
             "INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted, encrypted_metadata) VALUES (%s, %s, %s, %s, %s, FALSE, NULL)",

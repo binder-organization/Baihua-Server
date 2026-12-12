@@ -52,11 +52,11 @@ pub async fn get_messages(
     let content_expr = if is_encrypted {
         "encode(encrypted_content, 'base64') AS content"
     } else {
-        "content"
+        "messages.content"
     };
 
     let query = format!(
-        "SELECT messages.id, messages.room_id, messages.sender_id, {content_expr}, messages.created_at, file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted, file_attachments.encrypted_metadata FROM messages LEFT JOIN file_attachments ON file_attachments.message_id = messages.id"
+        "SELECT messages.id, messages.room_id, users.username AS sender_username, {content_expr}, messages.created_at, file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted, file_attachments.encrypted_metadata FROM messages LEFT JOIN file_attachments ON file_attachments.message_id = messages.id LEFT JOIN users ON users.id = messages.sender_id"
     );
 
     let rows = if let Some(before_id) = params.before {
@@ -107,7 +107,7 @@ pub async fn get_messages(
             json!({
                 "id": row.get::<Uuid, _>("id"),
                 "room_id": row.get::<Uuid, _>("room_id"),
-                "sender_id": row.get::<Option<Uuid>, _>("sender_id"),
+                "sender_username": row.get::<Option<String>, _>("sender_username"),
                 content_key: row.get::<Option<String>, _>("content"),
                 "file": file,
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),

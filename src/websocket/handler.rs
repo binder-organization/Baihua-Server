@@ -160,7 +160,6 @@ async fn handle_socket(
         let online_msg = json!({
             "type": WS_USER_ONLINE,
             "data": {
-                "user_id": user.id,
                 "username": user.username,
             }
         })
@@ -175,14 +174,21 @@ async fn handle_socket(
 
     // Auto-subscribe: connect → immediately subscribe to all rooms.
     for &room_id in &user_room_ids {
-        subscribe_to_room(user.id, room_id, &state, &msg_tx, &mut subscribed_rooms);
+        subscribe_to_room(
+            user.id,
+            &user.username,
+            room_id,
+            &state,
+            &msg_tx,
+            &mut subscribed_rooms,
+        );
     }
 
     // Send a "connected" confirmation.
     let connected_msg = json!({
         "type": "connected",
         "data": {
-            "user_id": user.id,
+            "username": user.username,
             "rooms": user_room_ids,
         }
     })
@@ -329,7 +335,6 @@ async fn handle_socket(
         let offline_msg = json!({
             "type": WS_USER_OFFLINE,
             "data": {
-                "user_id": user.id,
                 "username": user.username,
             }
         })
@@ -347,6 +352,7 @@ async fn handle_socket(
 // connection closes.
 fn subscribe_to_room(
     user_id: Uuid,
+    username: &str,
     room_id: Uuid,
     state: &Arc<ServerState>,
     msg_tx: &mpsc::UnboundedSender<String>,
@@ -361,6 +367,7 @@ fn subscribe_to_room(
         .connection_manager
         .register_subscription(user_id, room_id);
     let forward_tx = msg_tx.clone();
+    let username = username.to_string();
 
     tokio::spawn(async move {
         loop {
@@ -372,7 +379,7 @@ fn subscribe_to_room(
                 msg = rx.recv() => {
                     match msg {
                         Ok(text) => {
-                            if is_own_typing_indicator(&text, user_id) {
+                            if is_own_typing_indicator(&text, &username) {
                                 continue;
                             }
                             if forward_tx.send(text).is_err() {
@@ -398,32 +405,16 @@ fn subscribe_to_room(
 
 // Check whether a broadcast message is a typing indicator from the given user.
 // Used in forward tasks to avoid echoing a user's own typing events back to them.
-fn is_own_typing_indicator(message: &str, user_id: Uuid) -> bool {
-    let value: serde_json::Value = match serde_json::from_str(message) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let msg_type = match value.get("type").and_then(|v| v.as_str()) {
-        Some(t) => t,
-        None => return false,
-    };
-    if msg_type != WS_TYPING_INDICATOR {
+fn is_own_typing_indicator(message: &str, username: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(message) else {
         return false;
-    }
-    match value
-        .get("data")
-        .and_then(|d| d.get("user_id"))
-        .and_then(|u| u.as_str())
-    {
-        Some(id_str) => {
-            let id = match Uuid::parse_str(id_str) {
-                Ok(id) => id,
-                Err(_) => return false,
-            };
-            id == user_id
-        }
-        None => false,
-    }
+    };
+    value.get("type").and_then(serde_json::Value::as_str) == Some(WS_TYPING_INDICATOR)
+        && value
+            .get("data")
+            .and_then(|data| data.get("username"))
+            .and_then(serde_json::Value::as_str)
+            == Some(username)
 }
 
 // Process a JSON message received from the client.
@@ -466,7 +457,6 @@ async fn handle_incoming(
                 "type": WS_TYPING_INDICATOR,
                 "data": {
                     "room_id": room_id,
-                    "user_id": user.id,
                     "username": user.username,
                     "typing": true,
                 }
@@ -530,7 +520,7 @@ async fn handle_incoming(
                 "data": {
                     "id": message_id,
                     "room_id": room_id,
-                    "sender_id": user.id,
+                    "sender_username": user.username,
                     "content": content,
                     "created_at": now.to_rfc3339(),
                 }
@@ -543,7 +533,7 @@ async fn handle_incoming(
                 "data": {
                     "id": message_id,
                     "room_id": room_id,
-                    "sender_id": user.id,
+                    "sender_username": user.username,
                     "content": content,
                     "created_at": now.to_rfc3339(),
                 }

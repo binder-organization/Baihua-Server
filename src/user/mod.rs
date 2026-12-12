@@ -7,6 +7,7 @@ mod password;
 mod profile;
 mod register;
 mod search;
+mod username;
 
 use crate::common::error::ErrorResponse;
 use crate::{ServerState, middleware};
@@ -77,9 +78,84 @@ pub(crate) async fn verify_password(
     run_password_computation(move || bcrypt::verify(password, &stored_hash)).await
 }
 
+pub(crate) fn normalize_username(username: &str) -> Result<String, ErrorResponse> {
+    let normalized = username.to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.len() > 39
+        || !normalized.bytes().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'-'
+        })
+        || normalized.starts_with('-')
+        || normalized.ends_with('-')
+        || normalized.contains("--")
+    {
+        return Err(ErrorResponse::Validation("Username must contain 1 to 39 English letters, digits, or single hyphens, and cannot begin or end with a hyphen.".to_string()));
+    }
+    if matches!(
+        normalized.as_str(),
+        "admin"
+            | "administrator"
+            | "system"
+            | "support"
+            | "root"
+            | "baihua"
+            | "me"
+            | "search"
+            | "register"
+            | "login"
+            | "logout"
+            | "verify-email"
+            | "resend-verification"
+    ) {
+        return Err(ErrorResponse::Validation(
+            "This username is reserved.".to_string(),
+        ));
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn username_write_error(error: sqlx::Error) -> ErrorResponse {
+    if let Some(database_error) = error.as_database_error()
+        && database_error.is_unique_violation()
+        && matches!(
+            database_error.constraint(),
+            Some("users_username_key" | "usernames_pkey")
+        )
+    {
+        return ErrorResponse::Validation("Username is unavailable.".to_string());
+    }
+    error.into()
+}
+
+pub(crate) async fn username_for_identifier(
+    pool: &sqlx::PgPool,
+    user_identifier: Uuid,
+) -> Result<String, ErrorResponse> {
+    sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(user_identifier)
+        .fetch_one(pool)
+        .await
+        .map_err(Into::into)
+}
+
+pub(crate) async fn optional_username_for_identifier(
+    pool: &sqlx::PgPool,
+    user_identifier: Option<Uuid>,
+) -> Result<Option<String>, ErrorResponse> {
+    match user_identifier {
+        Some(user_identifier) => sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+            .bind(user_identifier)
+            .fetch_optional(pool)
+            .await
+            .map_err(Into::into),
+        None => Ok(None),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct User {
     // Primary key.
+    #[serde(skip_serializing)]
     pub id: Uuid,
     pub username: String,
     pub email: String,
@@ -158,20 +234,7 @@ impl UserRegister {
             ));
         }
 
-        // Check username.
-        if self.username.len() <= 3 || self.username.len() >= 40 {
-            return Err(ErrorResponse::Validation(
-                "Username must be between 4 and 40 characters long.".to_string(),
-            ));
-        }
-
-        // A username that parses as a UUID would make the /user/{user}
-        // lookup ambiguous, so reject it at registration time.
-        if Uuid::parse_str(&self.username).is_ok() {
-            return Err(ErrorResponse::Validation(
-                "Username cannot be in UUID format.".to_string(),
-            ));
-        }
+        normalize_username(&self.username)?;
 
         Ok(())
     }
@@ -185,6 +248,7 @@ pub async fn new_user(
     // Validate the user.
     new_user.validate().await?;
     new_user.email = new_user.email.to_lowercase();
+    new_user.username = normalize_username(&new_user.username)?;
 
     // Keep account identity separate from the mailbox used for verification.
     let existing_user = sqlx::query("SELECT id FROM users WHERE username = $1")
@@ -216,7 +280,8 @@ pub async fn new_user(
     .bind(created_at)
     .bind(true)
     .execute(pool)
-        .await?;
+    .await
+    .map_err(username_write_error)?;
 
     info!(
         "New user: {} is created, UUID is: {}.",
@@ -278,7 +343,7 @@ pub async fn find_user_by_username(
         r#"SELECT id, username, email, nickname, phone_number, bio, avatar, created_at, is_enabled, email_verified_at, token_version
            FROM users WHERE username = $1"#,
     )
-    .bind(username)
+    .bind(username.to_ascii_lowercase())
     .fetch_optional(pool)
     .await?;
 
@@ -305,7 +370,7 @@ pub async fn find_user_with_password(
     pool: &sqlx::Pool<sqlx::Postgres>,
 ) -> Result<Option<(User, String)>, ErrorResponse> {
     let (username, email) = match identifier {
-        LoginIdentifier::Username(username) => (Some(username), None),
+        LoginIdentifier::Username(username) => (Some(username.to_ascii_lowercase()), None),
         LoginIdentifier::Email(email) => (None, Some(email)),
     };
     let row = sqlx::query(
@@ -395,6 +460,10 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
         .route(
             "/me/password",
             axum::routing::patch(password::change_password),
+        )
+        .route(
+            "/me/username",
+            axum::routing::patch(username::change_username),
         )
         .route("/me/avatar", axum::routing::post(avatar::upload_avatar))
         .route_layer(axum::middleware::from_fn_with_state(

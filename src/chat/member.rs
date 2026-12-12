@@ -90,7 +90,6 @@ pub async fn add_members(
         .await?;
 
         added.push(json!({
-            "user_id": user.id,
             "username": user.username,
             "joined_at": now.to_rfc3339(),
         }));
@@ -134,7 +133,6 @@ pub async fn list_members(
         .iter()
         .map(|row| {
             json!({
-                "user_id": row.get::<Uuid, _>("user_id"),
                 "username": row.get::<String, _>("username"),
                 "nickname": row.get::<Option<String>, _>("nickname"),
                 "role": row.get::<String, _>("role"),
@@ -161,7 +159,7 @@ pub async fn list_members(
 pub async fn remove_member(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    Path((room_id, target_user_id)): Path<(Uuid, Uuid)>,
+    Path((room_id, username)): Path<(Uuid, String)>,
 ) -> Result<StandardResponse, ErrorResponse> {
     // Verify the requester is a room member.
     if !is_room_member(&state.pool, room_id, auth_user.user_id).await? {
@@ -169,6 +167,11 @@ pub async fn remove_member(
             "You are not a member of this room.".to_string(),
         ));
     }
+
+    let target_user_id = find_user_by_username(&username, &state.pool)
+        .await?
+        .ok_or_else(|| ErrorResponse::NotFound("User not found.".to_string()))?
+        .id;
 
     let room_info = sqlx::query("SELECT is_group FROM rooms WHERE id = $1")
         .bind(room_id)
@@ -216,7 +219,7 @@ async fn handle_leave(
             "You left the room. The room has been deleted as you were the last member.".to_string(),
             json!({
                 "room_id": room_id,
-                "left_user_id": user_id,
+                "left_username": crate::user::username_for_identifier(&state.pool, user_id).await?,
                 "room_deleted": true,
             }),
         ));
@@ -243,7 +246,7 @@ async fn handle_leave(
         "You have left the room.".to_string(),
         json!({
             "room_id": room_id,
-            "left_user_id": user_id,
+            "left_username": crate::user::username_for_identifier(&state.pool, user_id).await?,
             "room_deleted": false,
         }),
     ))
@@ -302,7 +305,7 @@ async fn handle_kick(
         "Member removed successfully.".to_string(),
         json!({
             "room_id": room_id,
-            "removed_user_id": target_user_id,
+            "removed_username": crate::user::username_for_identifier(&state.pool, target_user_id).await?,
         }),
     ))
 }

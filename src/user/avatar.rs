@@ -164,8 +164,6 @@ async fn process_avatar_field(
     .await
     .map_err(upload_retry_error)??;
 
-    let filename = format!("{}.png", auth_user.user_id);
-    let target_path = state.avatars_directory.join(&filename);
     let temporary_path = state
         .avatars_directory
         .join(format!("{}.part", Uuid::now_v7()));
@@ -185,6 +183,11 @@ async fn process_avatar_field(
         .as_deref()
         .and_then(|avatar| avatar.strip_prefix(AVATAR_URL_PREFIX))
         .map(str::to_string);
+
+    let filename = old_filename
+        .clone()
+        .unwrap_or_else(|| format!("{}.png", Uuid::now_v7()));
+    let target_path = state.avatars_directory.join(&filename);
 
     if let Err(error) = tokio::fs::write(&temporary_path, processed_bytes).await {
         let _ = tokio::fs::remove_file(&temporary_path).await;

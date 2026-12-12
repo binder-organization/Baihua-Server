@@ -526,7 +526,7 @@ pub async fn upload_file(
     let attachment = json!({
         "id": message_id,
         "room_id": room_id,
-        "sender_id": authenticated_user.user_id,
+        "sender_username": crate::user::username_for_identifier(&state.pool, authenticated_user.user_id).await?,
         "content": null,
         "file": {
             "sha256": actual_hash,

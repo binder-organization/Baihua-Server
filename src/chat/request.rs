@@ -54,7 +54,7 @@ impl RoomRequestStatus {
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRoomRequestPayload {
-    pub receiver_id: Uuid,
+    pub receiver_username: String,
     // Encryption flag the sender wants for the room once accepted.
     #[serde(default)]
     pub is_encrypted: bool,
@@ -92,23 +92,14 @@ pub async fn create_room_request(
 ) -> Result<StandardResponse, ErrorResponse> {
     let cfg = &state.configuration.room_request;
 
-    if payload.receiver_id == auth_user.user_id {
+    let receiver = crate::user::find_user_by_username(&payload.receiver_username, &state.pool)
+        .await?
+        .filter(|user| user.is_enabled && user.email_verified_at.is_some())
+        .ok_or_else(|| ErrorResponse::BadRequest("Target user not found.".to_string()))?;
+    let receiver_id = receiver.id;
+    if receiver_id == auth_user.user_id {
         return Err(ErrorResponse::BadRequest(
             "You cannot send a room request to yourself.".to_string(),
-        ));
-    }
-
-    // The receiver must have access to the service.
-    let receiver = sqlx::query(
-        "SELECT id FROM users WHERE id = $1 AND is_enabled = true AND email_verified_at IS NOT NULL",
-    )
-    .bind(payload.receiver_id)
-    .fetch_optional(&state.pool)
-    .await?;
-
-    if receiver.is_none() {
-        return Err(ErrorResponse::BadRequest(
-            "Target user not found.".to_string(),
         ));
     }
 
@@ -135,7 +126,7 @@ pub async fn create_room_request(
     let pending_count: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM room_requests WHERE receiver_id = $1 AND status = 'pending'",
     )
-    .bind(payload.receiver_id)
+    .bind(receiver_id)
     .fetch_one(&state.pool)
     .await?;
 
@@ -151,7 +142,7 @@ pub async fn create_room_request(
          WHERE sender_id = $1 AND receiver_id = $2 AND status = 'pending'",
     )
     .bind(auth_user.user_id)
-    .bind(payload.receiver_id)
+    .bind(receiver_id)
     .fetch_optional(&state.pool)
     .await?;
 
@@ -172,7 +163,7 @@ pub async fn create_room_request(
     )
     .bind(request_id)
     .bind(auth_user.user_id)
-    .bind(payload.receiver_id)
+    .bind(receiver_id)
     .bind(message)
     .bind(payload.is_encrypted)
     .bind(now)
@@ -184,8 +175,8 @@ pub async fn create_room_request(
         "Room request sent successfully.".to_string(),
         json!({
             "request_id": request_id,
-            "sender_id": auth_user.user_id,
-            "receiver_id": payload.receiver_id,
+            "sender_username": crate::user::username_for_identifier(&state.pool, auth_user.user_id).await?,
+            "receiver_username": receiver.username,
             "status": RoomRequestStatus::Pending.as_str(),
             "created_at": now.to_rfc3339(),
         }),
@@ -231,7 +222,6 @@ pub async fn list_pending_requests(
                 "is_encrypted": row.get::<bool, _>("is_encrypted"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
                 "sender": {
-                    "user_id": row.get::<Uuid, _>("sender_user_id"),
                     "username": row.get::<String, _>("username"),
                     "nickname": row.get::<Option<String>, _>("nickname"),
                 },
@@ -290,7 +280,6 @@ pub async fn list_sent_requests(
                 "status": row.get::<String, _>("status"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
                 "receiver": {
-                    "user_id": row.get::<Uuid, _>("receiver_user_id"),
                     "username": row.get::<String, _>("username"),
                     "nickname": row.get::<Option<String>, _>("nickname"),
                 },
