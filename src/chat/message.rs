@@ -60,8 +60,11 @@ pub(crate) async fn validate_message_quote(
          FROM messages
          JOIN rooms ON rooms.id = messages.room_id
          JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
+         LEFT JOIN messages AS sticker_target ON sticker_target.id = messages.sticker_target_id
          WHERE messages.id = $1 AND messages.room_id = $2
-           AND (rooms.history_visibility = 'all' OR messages.created_at >= room_members.joined_at)
+           AND (rooms.history_visibility = 'all' OR
+                (messages.created_at >= room_members.joined_at AND
+                 (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at)))
          FOR KEY SHARE OF messages",
     )
     .bind(quote.message_id)
@@ -129,7 +132,8 @@ pub async fn get_messages(
                 (messages.encrypted_content IS NOT NULL OR COALESCE(file_attachments.encrypted, false)) AS encrypted_message,
                 CASE WHEN messages.encrypted_content IS NOT NULL
                      THEN encode(messages.encrypted_content, 'base64') ELSE messages.content END AS content,
-                messages.created_at, messages.system_event, file_attachments.content_hash,
+                messages.created_at, messages.system_event, messages.sticker_kind,
+                messages.sticker_target_id, messages.sticker_position, messages.sticker_emoji, file_attachments.content_hash,
                 file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size,
                 file_attachments.encrypted, file_attachments.encrypted_metadata,
                 CASE WHEN messages.quote IS NULL THEN NULL
@@ -141,11 +145,18 @@ pub async fn get_messages(
          LEFT JOIN users ON users.id = messages.sender_id
          JOIN rooms ON rooms.id = messages.room_id
          JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $2
+         LEFT JOIN messages AS sticker_target ON sticker_target.id = messages.sticker_target_id
+         LEFT JOIN messages AS quoted_target ON quoted_target.id = (messages.quote->>'message_id')::UUID
+         LEFT JOIN messages AS quoted_sticker_target ON quoted_sticker_target.id = quoted_target.sticker_target_id
          LEFT JOIN messages AS quoted_message
-           ON quoted_message.id = (messages.quote->>'message_id')::UUID
+           ON quoted_message.id = quoted_target.id
           AND quoted_message.room_id = messages.room_id
-          AND (rooms.history_visibility = 'all' OR quoted_message.created_at >= room_members.joined_at)
-         WHERE messages.room_id = $1 AND (rooms.history_visibility = 'all' OR messages.created_at >= room_members.joined_at)
+          AND (rooms.history_visibility = 'all' OR
+               (quoted_message.created_at >= room_members.joined_at AND
+                (quoted_sticker_target.id IS NULL OR quoted_sticker_target.created_at >= room_members.joined_at)))
+         WHERE messages.room_id = $1 AND (rooms.history_visibility = 'all' OR
+               (messages.created_at >= room_members.joined_at AND
+                (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at)))
            AND ($3::UUID IS NULL OR (messages.created_at, messages.id) {comparison}
                (SELECT created_at, id FROM messages WHERE id = $3 AND room_id = $1))
            AND ($5::UUID IS NULL OR messages.id = $5)
@@ -155,9 +166,33 @@ pub async fn get_messages(
 
     let has_more = rows.len() > limit as usize;
     let visible = rows.iter().take(limit as usize);
+    let message_ids: Vec<Uuid> = visible.clone().map(|row| row.get("id")).collect();
+    let reaction_rows: Vec<(Uuid, String, i64, bool)> = sqlx::query_as(
+        "SELECT message_id, emoji, count(*), bool_or(user_id = $2)
+         FROM message_reactions WHERE message_id = ANY($1)
+         GROUP BY message_id, emoji ORDER BY message_id, count(*) DESC, emoji",
+    )
+    .bind(&message_ids)
+    .bind(auth_user.user_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut reactions: std::collections::HashMap<Uuid, Vec<Value>> =
+        std::collections::HashMap::new();
+    for (message_id, emoji, count, reacted_by_me) in reaction_rows {
+        reactions.entry(message_id).or_default().push(json!({
+            "emoji": emoji, "count": count, "reacted_by_me": reacted_by_me,
+        }));
+    }
 
     let messages: Vec<serde_json::Value> = visible
         .map(|row| {
+            let message_id = row.get::<Uuid, _>("id");
+            let sticker = row.get::<Option<String>, _>("sticker_kind").map(|kind| json!({
+                "kind": kind,
+                "target_message_id": row.get::<Option<Uuid>, _>("sticker_target_id"),
+                "position": row.get::<Option<Value>, _>("sticker_position"),
+                "emoji": row.get::<Option<String>, _>("sticker_emoji"),
+            }));
             let system_event = row.get::<Option<serde_json::Value>, _>("system_event");
             let content_key = if row.get::<bool, _>("encrypted_message") {
                 "ciphertext"
@@ -179,6 +214,8 @@ pub async fn get_messages(
                 "sender_username": row.get::<Option<String>, _>("sender_username"),
                 content_key: row.get::<Option<String>, _>("content"),
                 "file": file,
+                "sticker": sticker,
+                "reactions": reactions.remove(&message_id).unwrap_or_default(),
                 "system_event": system_event,
                 "quote": row.get::<Option<Value>, _>("quote"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),

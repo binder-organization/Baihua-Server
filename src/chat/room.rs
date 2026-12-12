@@ -414,11 +414,12 @@ pub async fn list_rooms(
              SELECT COUNT(*) AS cnt FROM room_members WHERE room_id = r.id \
          ) mc ON true \
          LEFT JOIN LATERAL ( \
-             SELECT m.id AS msg_id, COALESCE(m.content, 'File: ' || f.original_name) AS content, m.created_at, u.username AS sender_username \
+             SELECT m.id AS msg_id, COALESCE(m.content, m.sticker_emoji, 'File: ' || f.original_name) AS content, m.created_at, u.username AS sender_username \
              FROM messages m \
              LEFT JOIN users u ON m.sender_id = u.id \
              LEFT JOIN file_attachments f ON f.message_id = m.id \
-             WHERE m.room_id = r.id AND (r.history_visibility = 'all' OR m.created_at >= r.joined_at) \
+             WHERE m.room_id = r.id AND m.sticker_target_id IS NULL \
+               AND (r.history_visibility = 'all' OR m.created_at >= r.joined_at) \
              ORDER BY m.created_at DESC, m.id DESC \
              LIMIT 1 \
          ) lm ON true \

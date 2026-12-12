@@ -90,7 +90,7 @@ impl Drop for TemporaryUploadReservation {
     }
 }
 
-struct ActiveFileUpload {
+pub(super) struct ActiveFileUpload {
     active_uploads: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, u32>>>,
     budget: Arc<std::sync::Mutex<UploadResourceBudget>>,
     user_id: Uuid,
@@ -595,8 +595,11 @@ pub async fn download_file(
     let row = sqlx::query(
         "SELECT file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id JOIN rooms ON rooms.id = messages.room_id
          JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
+         LEFT JOIN messages AS sticker_target ON sticker_target.id = messages.sticker_target_id
          WHERE messages.id = $1 AND messages.room_id = $2
-           AND (rooms.history_visibility = 'all' OR messages.created_at >= room_members.joined_at)",
+           AND (rooms.history_visibility = 'all' OR
+                (messages.created_at >= room_members.joined_at AND
+                 (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at)))",
     )
     .bind(message_id).bind(room_id).bind(authenticated_user.user_id).fetch_optional(&state.pool).await?
     .ok_or_else(|| ErrorResponse::NotFound("File not found.".to_string()))?;
@@ -605,6 +608,28 @@ pub async fn download_file(
     let media_type = row.get::<String, _>("media_type");
     let byte_size = row.get::<i64, _>("byte_size");
     let encrypted = row.get::<bool, _>("encrypted");
+    let content_type = if encrypted {
+        "application/octet-stream"
+    } else {
+        &media_type
+    };
+    serve_stored_file(
+        &state,
+        &content_hash,
+        &original_name,
+        content_type,
+        byte_size,
+    )
+    .await
+}
+
+pub(super) async fn serve_stored_file(
+    state: &ServerState,
+    content_hash: &str,
+    original_name: &str,
+    content_type: &str,
+    byte_size: i64,
+) -> Result<Response, ErrorResponse> {
     let download_slot = state
         .download_slots
         .clone()
@@ -618,14 +643,9 @@ pub async fn download_file(
             std::io::ErrorKind::NotFound => ErrorResponse::NotFound("File not found.".to_string()),
             _ => ErrorResponse::InternalError(format!("Failed to read file: {error}.")),
         })?;
-    let content_type = if encrypted {
-        "application/octet-stream".to_string()
-    } else {
-        media_type
-    };
     let content_disposition = format!(
         "attachment; filename*=UTF-8''{}",
-        percent_encode_filename(&original_name)
+        percent_encode_filename(original_name)
     );
     let stream = stream_file(
         file,
@@ -647,6 +667,105 @@ pub async fn download_file(
         .map_err(|error| {
             ErrorResponse::InternalError(format!("Failed to build response: {error}."))
         })
+}
+
+pub(super) async fn save_sticker_image(
+    state: &ServerState,
+    user_id: Uuid,
+    image: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<Uuid, ErrorResponse> {
+    let content_hash = format!("{:x}", Sha256::digest(&image));
+    let path = state.files_directory.join(&content_hash);
+    let byte_size = image.len() as i64;
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user_id).await?;
+    for key in [
+        format!("file-user:{user_id}"),
+        "stored-files-total".to_string(),
+        format!("stored-file:{content_hash}"),
+    ] {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if let Some(existing) =
+        sqlx::query_scalar("SELECT id FROM saved_stickers WHERE user_id = $1 AND content_hash = $2")
+            .bind(user_id)
+            .bind(&content_hash)
+            .fetch_optional(&mut *transaction)
+            .await?
+    {
+        return Ok(existing);
+    }
+    super::require_sticker_library_capacity(&mut transaction, user_id).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(&content_hash)
+    .bind(byte_size)
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected()
+        == 1;
+    if inserted {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COALESCE(SUM(byte_size), 0)::BIGINT FROM stored_files")
+                .fetch_one(&mut *transaction)
+                .await?;
+        if total as u64 > state.configuration.file.maximum_stored_file_bytes {
+            return Err(ErrorResponse::PayloadTooLarge(
+                "Server file storage is at capacity.".to_string(),
+            ));
+        }
+    }
+    let sticker_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO saved_stickers (id, user_id, content_hash, width, height) VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(sticker_id)
+    .bind(user_id)
+    .bind(&content_hash)
+    .bind(width as i32)
+    .bind(height as i32)
+    .execute(&mut *transaction)
+    .await?;
+
+    let newly_saved = !tokio::fs::try_exists(&path)
+        .await
+        .map_err(image_storage_error)?;
+    if newly_saved {
+        let temporary = state
+            .file_uploads_directory
+            .join(format!("{}.part", Uuid::now_v7()));
+        let _reservation = TemporaryUploadReservation {
+            budget: state.upload_resource_budget.clone(),
+            path: Some(temporary.clone()),
+            bytes: 0,
+        };
+        tokio::fs::write(&temporary, image)
+            .await
+            .map_err(image_storage_error)?;
+        tokio::fs::rename(&temporary, &path)
+            .await
+            .map_err(image_storage_error)?;
+    }
+    if let Err(error) = transaction.commit().await {
+        if newly_saved
+            && let Err(cleanup_error) =
+                remove_newly_saved_file_if_unreferenced(state, &content_hash, &path).await
+        {
+            warn!("Failed to clean up sticker file after database write error: {cleanup_error}");
+        }
+        return Err(error.into());
+    }
+    Ok(sticker_id)
+}
+
+fn image_storage_error(error: std::io::Error) -> ErrorResponse {
+    ErrorResponse::InternalError(format!("Failed to store sticker image: {error}."))
 }
 
 pub(crate) async fn delete_unreferenced_files(
@@ -711,7 +830,7 @@ pub(crate) async fn delete_locked_room(
     Ok(hashes)
 }
 
-fn begin_file_upload(
+pub(super) fn begin_file_upload(
     state: &ServerState,
     user_id: Uuid,
 ) -> Result<ActiveFileUpload, ErrorResponse> {

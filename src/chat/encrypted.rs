@@ -8,7 +8,7 @@ use chrono::Utc;
 use serde_json::json;
 use sqlx::PgPool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{error, info};
 use uuid::Uuid;
 
@@ -106,7 +106,7 @@ pub(crate) async fn handle_encrypt_request(
         .await?;
 
     // Mark room as pending (awaiting encrypt_accept).
-    if !state.connection_manager.mark_pending(room_id) {
+    if !state.connection_manager.mark_pending(room_id, user.id) {
         return Err(ErrorResponse::Conflict(
             "Room already has a pending encrypted invitation.".to_string(),
         ));
@@ -177,8 +177,15 @@ pub(crate) async fn handle_encrypt_accept(
         ));
     }
 
+    if state.connection_manager.pending_inviter(room_id) == Some(user.id) {
+        return Err(ErrorResponse::Conflict(
+            "The encrypted invitation must be accepted by another room member.".to_string(),
+        ));
+    }
+
     // Clear pending state.
     state.connection_manager.clear_pending(room_id);
+    state.connection_manager.mark_accepted(room_id);
 
     // Forward acceptance to the room.
     let accept_msg = json!({
@@ -225,6 +232,12 @@ pub(crate) async fn handle_encrypt_ready(
     if state.connection_manager.is_session_active(room_id) {
         return Err(ErrorResponse::Conflict(
             "Session is already active.".to_string(),
+        ));
+    }
+
+    if !state.connection_manager.is_accepted(room_id) {
+        return Err(ErrorResponse::Conflict(
+            "An encrypted invitation must be accepted before session readiness.".to_string(),
         ));
     }
 
@@ -447,7 +460,14 @@ async fn grace_period_waiter(
         None => false,
     };
 
-    if should_cleanup {
+    if should_cleanup
+        && state
+            .connection_manager
+            .get_grace_period(room_id)
+            .is_some_and(|(user_id, deadline)| {
+                user_id == offline_user_id && deadline <= Instant::now()
+            })
+    {
         cleanup_encrypted_room(&state, room_id, None, Some(offline_user_id), &pool).await;
     }
 }
@@ -479,7 +499,7 @@ pub(crate) async fn cleanup_encrypted_room(
         return;
     }
     let hashes = sqlx::query_scalar::<_, String>(
-        "SELECT DISTINCT file_attachments.content_hash FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id WHERE messages.room_id = $1",
+        "SELECT DISTINCT file_attachments.content_hash FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id WHERE messages.room_id = $1 AND (messages.encrypted_content IS NOT NULL OR file_attachments.encrypted)",
     ).bind(room_id).fetch_all(&mut *transaction).await;
     let hashes = match hashes {
         Ok(hashes) => hashes,
@@ -488,7 +508,9 @@ pub(crate) async fn cleanup_encrypted_room(
             return;
         }
     };
-    if let Err(error) = sqlx::query("DELETE FROM messages WHERE room_id = $1")
+    if let Err(error) = sqlx::query(
+        "DELETE FROM messages WHERE room_id = $1 AND (encrypted_content IS NOT NULL OR EXISTS (SELECT 1 FROM file_attachments WHERE file_attachments.message_id = messages.id AND file_attachments.encrypted))",
+    )
         .bind(room_id)
         .execute(&mut *transaction)
         .await

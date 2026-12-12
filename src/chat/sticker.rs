@@ -1,0 +1,577 @@
+use super::file::{
+    begin_file_upload, delete_unreferenced_files, save_sticker_image, serve_stored_file,
+};
+use super::message::{MessageQuote, validate_message_quote};
+use crate::ServerState;
+use crate::common::StandardResponse;
+use crate::common::error::ErrorResponse;
+use crate::common::extractor::JsonBody;
+use crate::middleware::authenticate::AuthenticatedUser;
+use axum::Extension;
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use chrono::Utc;
+use image::{DynamicImage, ImageEncoder, ImageFormat, ImageReader, Limits};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::io::Cursor;
+use std::sync::Arc;
+use uuid::Uuid;
+
+pub(super) const MAXIMUM_INPUT_BYTES: usize = 2 * 1024 * 1024;
+const MAXIMUM_STICKER_BYTES: usize = 1024 * 1024;
+const MAXIMUM_INPUT_DIMENSION: u32 = 2048;
+const MAXIMUM_STICKER_DIMENSION: u32 = 512;
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StickerKind {
+    Sticker,
+    Emoticon,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    x: f64,
+    y: f64,
+    scale: f64,
+    rotation: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SendSticker {
+    sticker_id: Option<Uuid>,
+    emoji: Option<String>,
+    kind: StickerKind,
+    target_message_id: Option<Uuid>,
+    position: Option<Position>,
+    quote: Option<MessageQuote>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StickerPack {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StickerPackAssignment {
+    pack_id: serde_json::Value,
+}
+
+pub(super) async fn upload(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    request: Request,
+) -> Result<StandardResponse, ErrorResponse> {
+    let upload = begin_file_upload(&state, user.user_id)?;
+    let bytes = Bytes::from_request(request, &state)
+        .await
+        .map_err(|error| {
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                return ErrorResponse::PayloadTooLarge(
+                    "Sticker upload exceeds two mebibytes.".to_string(),
+                );
+            }
+            ErrorResponse::BadRequest("Unable to read sticker image.".to_string())
+        })?;
+    save_image(&state, user.user_id, upload, bytes).await
+}
+
+pub(super) async fn save_from_message(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path((room_id, message_id)): Path<(Uuid, Uuid)>,
+) -> Result<StandardResponse, ErrorResponse> {
+    use tokio::io::AsyncReadExt;
+
+    let mut transaction = state.pool.begin().await?;
+    super::lock_plaintext_room_member(&mut transaction, room_id, user.user_id).await?;
+    super::require_visible_message(&mut transaction, room_id, user.user_id, message_id).await?;
+    let emoji: Option<String> =
+        sqlx::query_scalar("SELECT sticker_emoji FROM messages WHERE id = $1")
+            .bind(message_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if let Some(emoji) = emoji {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("file-user:{}", user.user_id))
+            .execute(&mut *transaction)
+            .await?;
+        let existing = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM saved_stickers WHERE user_id = $1 AND emoji = $2",
+        )
+        .bind(user.user_id)
+        .bind(&emoji)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        let sticker_id = if let Some(existing) = existing {
+            existing
+        } else {
+            super::require_sticker_library_capacity(&mut transaction, user.user_id).await?;
+            let sticker_id = Uuid::now_v7();
+            sqlx::query("INSERT INTO saved_stickers (id, user_id, emoji) VALUES ($1, $2, $3)")
+                .bind(sticker_id)
+                .bind(user.user_id)
+                .bind(&emoji)
+                .execute(&mut *transaction)
+                .await?;
+            sticker_id
+        };
+        transaction.commit().await?;
+        return Ok(StandardResponse::success(
+            StatusCode::OK,
+            "Sticker saved.".to_string(),
+            json!({"id": sticker_id, "emoji": emoji}),
+        ));
+    }
+    let upload = begin_file_upload(&state, user.user_id)?;
+    let hash: String = sqlx::query_scalar(
+        "SELECT content_hash FROM file_attachments
+         WHERE message_id = $1 AND NOT encrypted AND byte_size <= $2",
+    )
+    .bind(message_id)
+    .bind(MAXIMUM_INPUT_BYTES as i64)
+    .fetch_optional(&mut *transaction)
+    .await?
+    .ok_or_else(|| {
+        ErrorResponse::NotFound("A usable image attachment is unavailable.".to_string())
+    })?;
+    let file = tokio::fs::File::open(state.files_directory.join(hash.trim()))
+        .await
+        .map_err(|error| {
+            ErrorResponse::InternalError(format!("Failed to open sticker source: {error}."))
+        })?;
+    transaction.commit().await?;
+    let mut bytes = Vec::new();
+    file.take(MAXIMUM_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|error| {
+            ErrorResponse::InternalError(format!("Failed to read sticker source: {error}."))
+        })?;
+    if bytes.len() > MAXIMUM_INPUT_BYTES {
+        return Err(ErrorResponse::PayloadTooLarge(
+            "Sticker source exceeds two mebibytes.".to_string(),
+        ));
+    }
+    save_image(&state, user.user_id, upload, Bytes::from(bytes)).await
+}
+
+async fn save_image(
+    state: &ServerState,
+    user_id: Uuid,
+    upload: super::file::ActiveFileUpload,
+    bytes: Bytes,
+) -> Result<StandardResponse, ErrorResponse> {
+    let (image, width, height) = tokio::task::spawn_blocking(move || {
+        let _upload = upload;
+        normalize_image(&bytes)
+    })
+    .await
+    .map_err(|error| {
+        ErrorResponse::InternalError(format!("Sticker image worker failed: {error}."))
+    })??;
+    let sticker_id = save_sticker_image(state, user_id, image, width, height).await?;
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Sticker saved.".to_string(),
+        sticker_response(sticker_id, width, height),
+    ))
+}
+
+fn normalize_image(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), ErrorResponse> {
+    let invalid = |_| {
+        ErrorResponse::Validation(
+            "Sticker image is invalid or exceeds the image limits.".to_string(),
+        )
+    };
+    let format = image::guess_format(bytes).map_err(invalid)?;
+    let cursor = Cursor::new(bytes);
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAXIMUM_INPUT_DIMENSION);
+    limits.max_image_height = Some(MAXIMUM_INPUT_DIMENSION);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+    let image = match format {
+        ImageFormat::Png => {
+            let decoder =
+                image::codecs::png::PngDecoder::with_limits(cursor, limits).map_err(invalid)?;
+            if decoder.is_apng().map_err(invalid)? {
+                return Err(ErrorResponse::Validation(
+                    "Animated sticker images are not supported.".to_string(),
+                ));
+            }
+            DynamicImage::from_decoder(decoder).map_err(invalid)?
+        }
+        ImageFormat::Jpeg | ImageFormat::WebP => {
+            if format == ImageFormat::WebP
+                && image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+                    .map_err(invalid)?
+                    .has_animation()
+            {
+                return Err(ErrorResponse::Validation(
+                    "Animated sticker images are not supported.".to_string(),
+                ));
+            }
+            let mut reader = ImageReader::with_format(cursor, format);
+            reader.limits(limits);
+            reader.decode().map_err(invalid)?
+        }
+        _ => {
+            return Err(ErrorResponse::Validation(
+                "Sticker images must use PNG, JPEG, or WebP.".to_string(),
+            ));
+        }
+    };
+    let image = if image.width() <= MAXIMUM_STICKER_DIMENSION
+        && image.height() <= MAXIMUM_STICKER_DIMENSION
+    {
+        image.into_rgba8()
+    } else {
+        image
+            .thumbnail(MAXIMUM_STICKER_DIMENSION, MAXIMUM_STICKER_DIMENSION)
+            .into_rgba8()
+    };
+    let (width, height) = image.dimensions();
+    let mut encoded = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut encoded)
+        .write_image(
+            image.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|error| {
+            ErrorResponse::InternalError(format!("Failed to encode sticker image: {error}."))
+        })?;
+    if encoded.len() > MAXIMUM_STICKER_BYTES {
+        return Err(ErrorResponse::PayloadTooLarge(
+            "Processed sticker exceeds one mebibyte.".to_string(),
+        ));
+    }
+    Ok((encoded, width, height))
+}
+
+fn sticker_response(sticker_id: Uuid, width: u32, height: u32) -> serde_json::Value {
+    json!({
+        "id": sticker_id, "width": width, "height": height,
+        "download_url": format!("/api/v1/chat/stickers/{sticker_id}/image"),
+    })
+}
+
+pub(super) async fn list(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+) -> Result<StandardResponse, ErrorResponse> {
+    let stickers = sqlx::query(
+        "SELECT id, width, height, pack_id, emoji FROM saved_stickers WHERE user_id = $1 ORDER BY id DESC",
+    )
+    .bind(user.user_id)
+    .fetch_all(&state.pool)
+    .await?;
+    let stickers: Vec<_> = stickers
+        .into_iter()
+        .map(|row| {
+            use sqlx::Row;
+            let identifier: Uuid = row.get("id");
+            let emoji: Option<String> = row.get("emoji");
+            let mut sticker = if let Some(emoji) = emoji {
+                json!({"id": identifier, "emoji": emoji})
+            } else {
+                sticker_response(
+                    identifier,
+                    row.get::<i32, _>("width") as u32,
+                    row.get::<i32, _>("height") as u32,
+                )
+            };
+            sticker["pack_id"] = json!(row.get::<Option<Uuid>, _>("pack_id"));
+            sticker
+        })
+        .collect();
+    let packs: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM sticker_packs WHERE user_id = $1 ORDER BY name, id")
+            .bind(user.user_id)
+            .fetch_all(&state.pool)
+            .await?;
+    let packs: Vec<_> = packs
+        .into_iter()
+        .map(|(identifier, name)| json!({"id": identifier, "name": name}))
+        .collect();
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Stickers retrieved.".to_string(),
+        json!({"stickers": stickers, "packs": packs}),
+    ))
+}
+
+pub(super) async fn create_pack(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    JsonBody(pack): JsonBody<StickerPack>,
+) -> Result<StandardResponse, ErrorResponse> {
+    let name = pack.name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(ErrorResponse::Validation("Sticker pack names must contain one to sixty-four characters without control characters.".to_string()));
+    }
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user.user_id).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("sticker-pack-user:{}", user.user_id))
+        .execute(&mut *transaction)
+        .await?;
+    if let Some(pack_id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM sticker_packs WHERE user_id = $1 AND name = $2",
+    )
+    .bind(user.user_id)
+    .bind(name)
+    .fetch_optional(&mut *transaction)
+    .await?
+    {
+        return Ok(StandardResponse::success(
+            StatusCode::OK,
+            "Sticker pack saved.".to_string(),
+            json!({"id": pack_id, "name": name}),
+        ));
+    }
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM sticker_packs WHERE user_id = $1")
+        .bind(user.user_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+    if count >= 32 {
+        return Err(ErrorResponse::PayloadTooLarge(
+            "Sticker pack library is full.".to_string(),
+        ));
+    }
+    let pack_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO sticker_packs (id, user_id, name) VALUES ($1, $2, $3)")
+        .bind(pack_id)
+        .bind(user.user_id)
+        .bind(name)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(StandardResponse::success(
+        StatusCode::CREATED,
+        "Sticker pack saved.".to_string(),
+        json!({"id": pack_id, "name": name}),
+    ))
+}
+
+pub(super) async fn remove_pack(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(pack_id): Path<Uuid>,
+) -> Result<StandardResponse, ErrorResponse> {
+    sqlx::query("DELETE FROM sticker_packs WHERE user_id = $1 AND id = $2")
+        .bind(user.user_id)
+        .bind(pack_id)
+        .execute(&state.pool)
+        .await?;
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Sticker pack removed.".to_string(),
+        json!(null),
+    ))
+}
+
+pub(super) async fn move_to_pack(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(sticker_id): Path<Uuid>,
+    JsonBody(assignment): JsonBody<StickerPackAssignment>,
+) -> Result<StandardResponse, ErrorResponse> {
+    let pack_id: Option<Uuid> = serde_json::from_value(assignment.pack_id).map_err(|_| {
+        ErrorResponse::Validation(
+            "Sticker pack identifier must be a valid identifier or null.".to_string(),
+        )
+    })?;
+    let mut transaction = state.pool.begin().await?;
+    if let Some(pack_id) = pack_id {
+        sqlx::query("SELECT 1 FROM sticker_packs WHERE user_id = $1 AND id = $2 FOR KEY SHARE")
+            .bind(user.user_id)
+            .bind(pack_id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or_else(|| ErrorResponse::NotFound("Sticker pack is unavailable.".to_string()))?;
+    }
+    let result =
+        sqlx::query("UPDATE saved_stickers SET pack_id = $1 WHERE user_id = $2 AND id = $3")
+            .bind(pack_id)
+            .bind(user.user_id)
+            .bind(sticker_id)
+            .execute(&mut *transaction)
+            .await?;
+    if result.rows_affected() == 0 {
+        return Err(sticker_unavailable());
+    }
+    transaction.commit().await?;
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Sticker pack assignment updated.".to_string(),
+        json!({"id": sticker_id, "pack_id": pack_id}),
+    ))
+}
+
+pub(super) async fn download(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(sticker_id): Path<Uuid>,
+) -> Result<Response, ErrorResponse> {
+    let (hash, byte_size): (String, i64) = sqlx::query_as(
+        "SELECT saved_stickers.content_hash, stored_files.byte_size FROM saved_stickers
+         JOIN stored_files USING (content_hash)
+         WHERE saved_stickers.id = $1 AND user_id = $2",
+    )
+    .bind(sticker_id)
+    .bind(user.user_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(sticker_unavailable)?;
+    serve_stored_file(&state, &hash, "sticker.webp", "image/webp", byte_size).await
+}
+
+pub(super) async fn remove(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(sticker_id): Path<Uuid>,
+) -> Result<StandardResponse, ErrorResponse> {
+    let hash = sqlx::query_scalar::<_, Option<String>>(
+        "DELETE FROM saved_stickers WHERE id = $1 AND user_id = $2 RETURNING content_hash",
+    )
+    .bind(sticker_id)
+    .bind(user.user_id)
+    .fetch_optional(&state.pool)
+    .await?;
+    if let Some(hash) = hash.flatten() {
+        delete_unreferenced_files(&state, vec![hash]).await?;
+    }
+    Ok(StandardResponse::success(
+        StatusCode::OK,
+        "Sticker removed.".to_string(),
+        json!(null),
+    ))
+}
+
+pub(super) async fn send(
+    State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
+    Path(room_id): Path<Uuid>,
+    JsonBody(request): JsonBody<SendSticker>,
+) -> Result<StandardResponse, ErrorResponse> {
+    let direct_emoji =
+        match (request.sticker_id, request.emoji.as_deref()) {
+            (Some(_), None) => None,
+            (None, Some(emoji)) => Some(super::emoji::canonical(emoji).ok_or_else(|| {
+                ErrorResponse::Validation("Unsupported sticker emoji.".to_string())
+            })?),
+            _ => {
+                return Err(ErrorResponse::Validation(
+                    "Supply either a saved sticker identifier or an emoji.".to_string(),
+                ));
+            }
+        };
+    match (&request.kind, request.target_message_id, &request.position) {
+        (StickerKind::Sticker, Some(_), Some(position))
+            if (0.0..=1.0).contains(&position.x)
+                && (0.0..=1.0).contains(&position.y)
+                && (0.1..=2.0).contains(&position.scale)
+                && (-180.0..=180.0).contains(&position.rotation) => {}
+        (_, None, None) => {}
+        _ => {
+            return Err(ErrorResponse::Validation(
+                "Sticker placement is invalid.".to_string(),
+            ));
+        }
+    }
+
+    let mut transaction = state.pool.begin().await?;
+    super::lock_plaintext_room_member(&mut transaction, room_id, user.user_id).await?;
+    if let Some(target) = request.target_message_id
+        && super::require_visible_message(&mut transaction, room_id, user.user_id, target).await?
+    {
+        return Err(ErrorResponse::Validation(
+            "A sticker cannot be placed on another placed sticker.".to_string(),
+        ));
+    }
+    validate_message_quote(
+        &mut transaction,
+        room_id,
+        user.user_id,
+        request.quote.as_ref(),
+    )
+    .await?;
+    let (image, saved_emoji) = if let Some(sticker_id) = request.sticker_id {
+        let (content_hash, byte_size, emoji): (Option<String>, Option<i64>, Option<String>) =
+            sqlx::query_as(
+                "SELECT saved_stickers.content_hash, stored_files.byte_size, saved_stickers.emoji
+             FROM saved_stickers LEFT JOIN stored_files USING (content_hash)
+             WHERE saved_stickers.id = $1 AND user_id = $2 FOR KEY SHARE OF saved_stickers",
+            )
+            .bind(sticker_id)
+            .bind(user.user_id)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or_else(sticker_unavailable)?;
+        (content_hash.zip(byte_size), emoji)
+    } else {
+        (None, None)
+    };
+    let emoji = direct_emoji.or(saved_emoji.as_deref());
+    if emoji.is_some() && !matches!(request.kind, StickerKind::Sticker) {
+        return Err(ErrorResponse::Validation(
+            "Unicode emoji require sticker kind.".to_string(),
+        ));
+    }
+
+    let message_id = Uuid::now_v7();
+    let created_at = Utc::now();
+    let kind = match request.kind {
+        StickerKind::Sticker => "sticker",
+        StickerKind::Emoticon => "emoticon",
+    };
+    sqlx::query(
+        "INSERT INTO messages (id, room_id, sender_id, created_at, quote, sticker_kind, sticker_target_id, sticker_position, sticker_emoji)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+    )
+    .bind(message_id)
+    .bind(room_id)
+    .bind(user.user_id)
+    .bind(created_at)
+    .bind(request.quote.map(sqlx::types::Json))
+    .bind(kind)
+    .bind(request.target_message_id)
+    .bind(request.position.map(sqlx::types::Json))
+    .bind(emoji)
+    .execute(&mut *transaction)
+    .await?;
+    if let Some((content_hash, byte_size)) = image {
+        sqlx::query(
+        "INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted)
+         VALUES ($1, $2, 'sticker.webp', 'image/webp', $3, false)",
+    )
+    .bind(message_id)
+    .bind(content_hash)
+    .bind(byte_size)
+    .execute(&mut *transaction)
+    .await?;
+    }
+    transaction.commit().await?;
+    state.connection_manager.broadcast(
+        room_id,
+        &json!({"type": "room_stickers_changed", "data": {"room_id": room_id}}).to_string(),
+    );
+    Ok(StandardResponse::success(
+        StatusCode::CREATED,
+        "Sticker message sent.".to_string(),
+        json!({"id": message_id, "room_id": room_id, "created_at": created_at.to_rfc3339()}),
+    ))
+}
+
+fn sticker_unavailable() -> ErrorResponse {
+    ErrorResponse::NotFound("Sticker is unavailable.".to_string())
+}

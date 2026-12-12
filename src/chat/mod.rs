@@ -1,10 +1,13 @@
+mod emoji;
 pub(crate) mod encrypted;
 pub(crate) mod file;
 mod invitation;
 pub(crate) mod member;
 pub(crate) mod message;
+mod reaction;
 mod request;
 mod room;
+mod sticker;
 
 use crate::ServerState;
 use crate::common::error::ErrorResponse;
@@ -94,6 +97,69 @@ pub(crate) async fn lock_room(
         .fetch_optional(&mut **transaction)
         .await?
         .ok_or_else(|| ErrorResponse::NotFound("Room not found.".to_string()))
+}
+
+async fn lock_plaintext_room_member(
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), ErrorResponse> {
+    lock_active_user(transaction, user_id).await?;
+    let encrypted = lock_room(transaction, room_id).await?;
+    if !is_room_member(&mut **transaction, room_id, user_id).await? {
+        return Err(ErrorResponse::Forbidden(
+            "You are not a member of this room.".to_string(),
+        ));
+    }
+    if encrypted {
+        return Err(ErrorResponse::Conflict(
+            "This operation requires an unencrypted room.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn require_sticker_library_capacity(
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+) -> Result<(), ErrorResponse> {
+    let saved_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM saved_stickers WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+    if saved_count >= 250 {
+        return Err(ErrorResponse::PayloadTooLarge(
+            "Sticker library is full.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn require_visible_message(
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    user_id: Uuid,
+    message_id: Uuid,
+) -> Result<bool, ErrorResponse> {
+    sqlx::query_scalar(
+        "SELECT messages.sticker_target_id IS NOT NULL
+         FROM messages
+         JOIN rooms ON rooms.id = messages.room_id
+         JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
+         LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
+         WHERE messages.id = $1 AND messages.room_id = $2
+           AND (rooms.history_visibility = 'all' OR
+                (messages.created_at >= room_members.joined_at AND
+                 (target.id IS NULL OR target.created_at >= room_members.joined_at)))
+         FOR KEY SHARE OF messages",
+    )
+    .bind(message_id)
+    .bind(room_id)
+    .bind(user_id)
+    .fetch_optional(&mut **transaction)
+    .await?
+    .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))
 }
 
 pub(crate) async fn require_room_administrator(
@@ -190,6 +256,44 @@ pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
             axum::routing::delete(member::remove_member).patch(member::appoint_administrator),
         )
         .route("/rooms/{room_id}/messages", get(message::get_messages))
+        .route("/reaction-emoji", get(reaction::catalogue))
+        .route(
+            "/rooms/{room_id}/messages/{message_id}/reactions",
+            axum::routing::put(reaction::add)
+                .delete(reaction::remove)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/stickers",
+            get(sticker::list)
+                .post(sticker::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    sticker::MAXIMUM_INPUT_BYTES,
+                )),
+        )
+        .route(
+            "/stickers/{sticker_id}",
+            axum::routing::delete(sticker::remove)
+                .patch(sticker::move_to_pack)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/sticker-packs",
+            post(sticker::create_pack).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/sticker-packs/{pack_id}",
+            axum::routing::delete(sticker::remove_pack),
+        )
+        .route("/stickers/{sticker_id}/image", get(sticker::download))
+        .route(
+            "/rooms/{room_id}/messages/{message_id}/save-sticker",
+            post(sticker::save_from_message),
+        )
+        .route(
+            "/rooms/{room_id}/stickers",
+            post(sticker::send).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/rooms/{room_id}/files",
             post(file::upload_file).layer(file::upload_body_limit_layer(&state)),

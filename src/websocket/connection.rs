@@ -21,7 +21,8 @@ pub struct ConnectionManager {
 
     // Encrypted session state
     active_sessions: RwLock<HashMap<Uuid, Instant>>,
-    pending_states: RwLock<HashSet<Uuid>>,
+    pending_states: RwLock<HashMap<Uuid, Uuid>>,
+    accepted_states: RwLock<HashSet<Uuid>>,
     ready_states: RwLock<HashMap<Uuid, (bool, bool)>>,
     grace_periods: RwLock<HashMap<Uuid, (Uuid, Instant)>>,
 
@@ -40,7 +41,8 @@ impl ConnectionManager {
             user_connections: RwLock::new(HashMap::new()),
             subs: RwLock::new(HashMap::new()),
             active_sessions: RwLock::new(HashMap::new()),
-            pending_states: RwLock::new(HashSet::new()),
+            pending_states: RwLock::new(HashMap::new()),
+            accepted_states: RwLock::new(HashSet::new()),
             ready_states: RwLock::new(HashMap::new()),
             grace_periods: RwLock::new(HashMap::new()),
             shutdown,
@@ -228,12 +230,16 @@ impl ConnectionManager {
     }
 
     // Mark a room as pending (encrypt_request sent, awaiting accept).
-    pub fn mark_pending(&self, room_id: Uuid) -> bool {
+    pub fn mark_pending(&self, room_id: Uuid, inviter_id: Uuid) -> bool {
         let mut map = self
             .pending_states
             .write()
             .expect("ConnectionManager pending_states lock poisoned");
-        map.insert(room_id)
+        if map.contains_key(&room_id) {
+            return false;
+        }
+        map.insert(room_id, inviter_id);
+        true
     }
 
     // Check whether a room has a pending encrypt_request.
@@ -242,7 +248,15 @@ impl ConnectionManager {
             .pending_states
             .read()
             .expect("ConnectionManager pending_states lock poisoned");
-        map.contains(&room_id)
+        map.contains_key(&room_id)
+    }
+
+    pub fn pending_inviter(&self, room_id: Uuid) -> Option<Uuid> {
+        self.pending_states
+            .read()
+            .expect("ConnectionManager pending_states lock poisoned")
+            .get(&room_id)
+            .copied()
     }
 
     // Clear pending state (after accept received or on cleanup).
@@ -252,6 +266,24 @@ impl ConnectionManager {
             .write()
             .expect("ConnectionManager pending_states lock poisoned");
         map.remove(&room_id);
+        self.accepted_states
+            .write()
+            .expect("ConnectionManager accepted_states lock poisoned")
+            .remove(&room_id);
+    }
+
+    pub fn mark_accepted(&self, room_id: Uuid) {
+        self.accepted_states
+            .write()
+            .expect("ConnectionManager accepted_states lock poisoned")
+            .insert(room_id);
+    }
+
+    pub fn is_accepted(&self, room_id: Uuid) -> bool {
+        self.accepted_states
+            .read()
+            .expect("ConnectionManager accepted_states lock poisoned")
+            .contains(&room_id)
     }
 
     // Remove a room from the active sessions set.
@@ -343,7 +375,7 @@ impl ConnectionManager {
             .pending_states
             .read()
             .expect("ConnectionManager pending_states lock poisoned");
-        map.iter().copied().collect()
+        map.keys().copied().collect()
     }
 
     // Return every room inside the reconnect grace period together with the

@@ -565,7 +565,12 @@ async fn handle_incoming(
             // Order message writes with room membership changes and account deletion.
             let mut transaction = state.pool.begin().await?;
             crate::chat::lock_active_user(&mut transaction, user.id).await?;
-            crate::chat::lock_room(&mut transaction, room_id).await?;
+            let room_is_encrypted = crate::chat::lock_room(&mut transaction, room_id).await?;
+            if room_is_encrypted {
+                return Err(ErrorResponse::Conflict(
+                    "Plaintext messages cannot be sent to an encrypted room.".to_string(),
+                ));
+            }
             if !is_room_member(&mut *transaction, room_id, user.id).await? {
                 return Err(ErrorResponse::Forbidden(
                     "You are not a member of this room.".to_string(),

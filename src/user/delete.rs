@@ -83,6 +83,12 @@ pub async fn delete_account(
         departures.push(departure);
     }
 
+    let sticker_hashes = sqlx::query_scalar(
+        "SELECT content_hash FROM saved_stickers WHERE user_id = $1 AND content_hash IS NOT NULL",
+    )
+    .bind(auth_user.user_id)
+    .fetch_all(&mut *transaction)
+    .await?;
     sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(auth_user.user_id)
         .execute(&mut *transaction)
@@ -93,6 +99,9 @@ pub async fn delete_account(
         .revoke_user_connections(auth_user.user_id);
     for departure in departures {
         departure.publish(&state).await;
+    }
+    if let Err(error) = crate::chat::file::delete_unreferenced_files(&state, sticker_hashes).await {
+        warn!("Failed to clean up stickers for deleted account: {error}");
     }
     if let Some(old_filename) = old_filename
         && let Err(err) = tokio::fs::remove_file(state.avatars_directory.join(&old_filename)).await
