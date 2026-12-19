@@ -156,9 +156,12 @@ fn extract_client_ip(
     Ok(peer_address)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ClientAddress(pub(crate) IpAddr);
+
 pub async fn rate_limit_login(
     state: State<Arc<ServerState>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let client_address = match extract_client_ip(
@@ -170,12 +173,16 @@ pub async fn rate_limit_login(
         Err(error) => return error.into_response(),
     };
     if !state.login_rate_limiter.allow(client_address).await {
+        tracing::warn!(%client_address, "Login address rate limit reached.");
         return ErrorResponse::TooManyRequests(
             "Too many login attempts. Please try again later.".to_string(),
         )
         .into_response();
     }
 
+    request
+        .extensions_mut()
+        .insert(ClientAddress(client_address));
     next.run(request).await
 }
 

@@ -44,7 +44,7 @@ class MailCapture:
     def __init__(self, directory):
         self.directory = directory
 
-    def links_for(self, email_address):
+    def links_for(self, email_address, endpoint="verify-email"):
         links = []
         for message_path in sorted(self.directory.glob("*.eml")):
             message = BytesParser(policy=policy.default).parsebytes(
@@ -55,21 +55,31 @@ class MailCapture:
             content = message.get_body(preferencelist=("plain",))
             body = content.get_content() if content is not None else message.get_content()
             match = re.search(
-                r"https://[^\s]+/api/v1/user/verify-email\?token=[A-Za-z0-9_-]+",
+                rf"https://[^\s]+/api/v1/user/{re.escape(endpoint)}\?token=[A-Za-z0-9_-]+",
                 body,
             )
             if match:
                 links.append(match.group(0))
         return links
 
-    def wait_for_link(self, email_address, count=1):
+    def wait_for_link(self, email_address, count=1, endpoint="verify-email"):
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
-            links = self.links_for(email_address)
+            links = self.links_for(email_address, endpoint)
             if len(links) >= count:
                 return links[-1]
             time.sleep(0.05)
         pytest.fail(f"No verification message reached {email_address}.")
+
+
+def confirm_password_change(client, base_url, mail_capture, email_address):
+    from urllib.parse import parse_qs
+
+    link = mail_capture.wait_for_link(email_address, endpoint="confirm-password-change")
+    inspection = open_verification_link(client, base_url, link)
+    assert inspection.status_code == 200, inspection.text
+    token = parse_qs(urlsplit(link).query)["token"][0]
+    return client.post(f"{base_url}/api/v1/user/confirm-password-change", json={"token": token})
 
 
 def open_verification_link(client, base_url, link):

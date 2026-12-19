@@ -17,7 +17,7 @@ CREATE TABLE users (
     CONSTRAINT users_username_format CHECK (
         username ~ '^[a-z0-9]+(-[a-z0-9]+)*$'
         AND length(username) BETWEEN 1 AND 39
-        AND username NOT IN ('admin', 'administrator', 'system', 'support', 'root', 'baihua', 'me', 'search', 'register', 'login', 'logout', 'verify-email', 'resend-verification')
+        AND username NOT IN ('admin', 'administrator', 'system', 'support', 'root', 'baihua', 'me', 'search', 'register', 'login', 'logout', 'verify-email', 'resend-verification', 'confirm-password-change')
     )
 );
 
@@ -61,11 +61,51 @@ CREATE TABLE email_verification_tokens (
 CREATE TABLE email_verification_sends (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    sent_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    sent_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at TIMESTAMPTZ,
+    delivered BOOLEAN,
+    CHECK ((completed_at IS NULL) = (delivered IS NULL))
 );
 
 CREATE INDEX email_verification_sends_recent
     ON email_verification_sends (user_id, sent_at DESC);
+
+CREATE INDEX email_verification_sends_expiration ON email_verification_sends (sent_at);
+
+CREATE TABLE user_sessions (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_name TEXT CHECK (device_name IS NULL OR char_length(device_name) BETWEEN 1 AND 100),
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    CHECK (expires_at > created_at)
+);
+
+CREATE INDEX user_sessions_account ON user_sessions (user_id, created_at DESC, id DESC);
+CREATE INDEX user_sessions_expiration ON user_sessions (expires_at);
+
+CREATE TABLE password_change_requests (
+    user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token_hash BYTEA NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
+    new_password_hash TEXT NOT NULL,
+    session_id UUID NOT NULL REFERENCES user_sessions(id) ON DELETE CASCADE,
+    token_version BIGINT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX password_change_requests_expiration ON password_change_requests (expires_at);
+
+CREATE FUNCTION invalidate_account_sessions() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    DELETE FROM user_sessions WHERE user_id = NEW.id;
+    DELETE FROM password_change_requests WHERE user_id = NEW.id;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER invalidate_account_sessions AFTER UPDATE OF token_version ON users
+    FOR EACH ROW WHEN (OLD.token_version IS DISTINCT FROM NEW.token_version)
+    EXECUTE FUNCTION invalidate_account_sessions();
 
 CREATE SEQUENCE encryption_device_directory_version;
 

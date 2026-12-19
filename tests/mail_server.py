@@ -31,7 +31,17 @@ class MailHandler(socketserver.StreamRequestHandler):
                 self.rfile = self.connection.makefile("rb", self.rbufsize)
                 self.wfile = self.connection.makefile("wb", self.wbufsize)
                 encrypted = True
-            elif command.startswith("MAIL FROM:") or command.startswith("RCPT TO:"):
+            elif command.startswith("RCPT TO:"):
+                recipient = command.split(":", 1)[1].strip().strip("<>").lower()
+                if (self.server.message_directory / f"{recipient}.reject").exists():
+                    self.wfile.write(b"550 Test delivery rejected\r\n")
+                else:
+                    delay = self.server.message_directory / f"{recipient}.delay"
+                    if delay.exists():
+                        (self.server.message_directory / f"{recipient}.sending").touch()
+                        time.sleep(float(delay.read_text()))
+                    self.wfile.write(b"250 Accepted\r\n")
+            elif command.startswith("MAIL FROM:"):
                 self.wfile.write(b"250 Accepted\r\n")
             elif command == "DATA":
                 self.wfile.write(b"354 Send message\r\n")

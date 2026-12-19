@@ -1,0 +1,141 @@
+"""Exercise independently revocable account sessions across HTTP and WebSocket."""
+
+import json
+import uuid
+from contextlib import closing
+from urllib.parse import parse_qs, urlsplit
+
+import websocket
+
+from conftest import open_verification_link
+from test_chat import _recv_until, _ws_connect
+from test_email_verification import database_connection
+
+
+PASSWORD = "Baihua-session-test-password!"
+
+
+def register(session, base_url):
+    username = f"session-{uuid.uuid4().hex[:12]}"
+    response = session.post(f"{base_url}/api/v1/user/register", json={
+        "username": username, "email": f"{username}@example.test", "password": PASSWORD,
+    })
+    assert response.status_code == 201, response.text
+    return username
+
+
+def login(session, base_url, username, device_name=None):
+    request = {"username": username, "password": PASSWORD}
+    if device_name is not None:
+        request["device_name"] = device_name
+    response = session.post(f"{base_url}/api/v1/user/login", json=request)
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+def authorization(login_result):
+    return {"Authorization": f"Bearer {login_result['token']}"}
+
+
+def session_url(base_url, identifier=None):
+    base = f"{base_url}/api/v1/user/me/sessions"
+    return f"{base}/{identifier}" if identifier else base
+
+
+def sessions(client, base_url, login_result):
+    result = client.get(session_url(base_url), headers=authorization(login_result))
+    assert result.status_code == 200, result.text
+    return {item["id"]: item for item in result.json()["data"]["sessions"]}
+
+
+class TestIndependentSessions:
+    def test_independent_session_and_websocket_revocation(self, session, base_url):
+        username = register(session, base_url)
+        laptop = login(session, base_url, username, "Laptop")
+        phone = login(session, base_url, username, "Phone")
+        assert laptop["token"] != phone["token"]
+        laptop_identifier = laptop["session"]["id"]
+        phone_identifier = phone["session"]["id"]
+        assert uuid.UUID(laptop_identifier).version == 7
+        assert uuid.UUID(phone_identifier).version == 7
+        assert laptop_identifier != phone_identifier
+        assert "token_version" not in laptop["user"]
+        assert "id" not in laptop["user"]
+        from_phone = sessions(session, base_url, phone)
+        assert from_phone[laptop_identifier]["device_name"] == "Laptop"
+        assert not from_phone[laptop_identifier]["current"]
+        assert from_phone[phone_identifier]["current"]
+        assert sessions(session, base_url, laptop)[laptop_identifier]["current"]
+
+        with closing(_ws_connect(base_url.replace("http", "ws"), laptop["token"])) as laptop_socket, closing(_ws_connect(base_url.replace("http", "ws"), phone["token"])) as phone_socket:
+            _recv_until(laptop_socket, "connected")
+            _recv_until(phone_socket, "connected")
+            response = session.delete(session_url(base_url, laptop_identifier), headers=authorization(phone))
+            assert response.status_code == 200, response.text
+            laptop_socket.settimeout(3)
+            assert laptop_socket.recv() == ""
+            phone_socket.send(json.dumps({"type": "session_test_unknown_message"}))
+            assert "Unknown WS message type" in _recv_until(phone_socket, "error")["data"]["message"]
+            assert session.get(session_url(base_url), headers=authorization(laptop)).status_code == 401
+            assert set(sessions(session, base_url, phone)) == {phone_identifier}
+            try:
+                reconnected = _ws_connect(base_url.replace("http", "ws"), laptop["token"])
+            except websocket.WebSocketBadStatusException as error:
+                assert error.status_code == 401
+            else:
+                reconnected.close()
+                raise AssertionError("Revoked session was able to reconnect")
+
+    def test_session_ownership_and_current_session_logout(self, session, base_url):
+        first = login(session, base_url, register(session, base_url))
+        second = login(session, base_url, register(session, base_url))
+        foreign_identifier = second["session"]["id"]
+        assert first["session"]["device_name"] is None
+        response = session.delete(session_url(base_url, foreign_identifier), headers=authorization(first))
+        assert response.status_code == 404, response.text
+        response = session.delete(session_url(base_url, "invalid-identifier"), headers=authorization(first))
+        assert response.status_code == 400, response.text
+        assert foreign_identifier in sessions(session, base_url, second)
+        response = session.delete(session_url(base_url, first["session"]["id"]), headers=authorization(first))
+        assert response.status_code == 200, response.text
+        assert session.get(session_url(base_url), headers=authorization(first)).status_code == 401
+        assert foreign_identifier in sessions(session, base_url, second)
+
+    def test_global_revocation_and_expiration(self, session, base_url):
+        username = register(session, base_url)
+        first = login(session, base_url, username, "First")
+        second = login(session, base_url, username, "Second")
+        third = login(session, base_url, username, "Third")
+        with database_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("UPDATE user_sessions SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 second' WHERE id = %s", (first["session"]["id"],))
+        assert session.get(session_url(base_url), headers=authorization(first)).status_code == 401
+        assert first["session"]["id"] not in sessions(session, base_url, second)
+        response = session.post(f"{base_url}/api/v1/user/me/logout", headers=authorization(second))
+        assert response.status_code == 200, response.text
+        assert session.get(session_url(base_url), headers=authorization(second)).status_code == 401
+        assert session.get(session_url(base_url), headers=authorization(third)).status_code == 401
+        replacement = login(session, base_url, username)
+        assert set(sessions(session, base_url, replacement)) == {replacement["session"]["id"]}
+
+    def test_revocation_cancels_pending_password_change_from_that_session(self, session, base_url, mail_capture):
+        username = register(session, base_url)
+        first = login(session, base_url, username, "First")
+        second = login(session, base_url, username, "Second")
+        request = session.patch(f"{base_url}/api/v1/user/me/password", headers=authorization(first), json={"old_password": PASSWORD, "new_password": "Baihua-session-new-password!"})
+        assert request.status_code == 202, request.text
+        link = mail_capture.wait_for_link(f"{username}@example.test", endpoint="confirm-password-change")
+        assert open_verification_link(session, base_url, link).status_code == 200
+        assert session.delete(session_url(base_url, first["session"]["id"]), headers=authorization(second)).status_code == 200
+        assert open_verification_link(session, base_url, link).status_code == 400
+        token = parse_qs(urlsplit(link).query)["token"][0]
+        confirmation = session.post(f"{base_url}/api/v1/user/confirm-password-change", json={"token": token})
+        assert confirmation.status_code == 400, confirmation.text
+        assert second["session"]["id"] in sessions(session, base_url, second)
+        assert login(session, base_url, username)["session"]["current"]
+
+    def test_invalid_device_name(self, session, base_url):
+        username = register(session, base_url)
+        for name in (" ", "x" * 101, "phone\nname"):
+            response = session.post(f"{base_url}/api/v1/user/login", json={"username": username, "password": PASSWORD, "device_name": name})
+            assert response.status_code == 400, response.text

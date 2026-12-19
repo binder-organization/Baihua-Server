@@ -1,8 +1,8 @@
 use crate::ServerState;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
-use crate::common::extractor::JsonBody;
 use crate::middleware::authenticate::AuthenticatedUser;
+use crate::middleware::validate::SensitiveJson;
 use crate::user::verify_password;
 use axum::Extension;
 use axum::extract::State;
@@ -15,9 +15,9 @@ use std::sync::Arc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct DeleteAccountRequest {
-    pub password: String,
+    pub password: crate::user::Password,
     #[serde(default)]
     room_successors: HashMap<Uuid, String>,
 }
@@ -25,7 +25,7 @@ pub struct DeleteAccountRequest {
 pub async fn delete_account(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    JsonBody(request): JsonBody<DeleteAccountRequest>,
+    SensitiveJson(request): SensitiveJson<DeleteAccountRequest>,
 ) -> Result<StandardResponse, ErrorResponse> {
     if request.password.is_empty() {
         return Err(ErrorResponse::Validation(
@@ -40,23 +40,34 @@ pub async fn delete_account(
         .ok_or(ErrorResponse::NotFound("User not found.".to_string()))?
         .get::<String, _>("password");
 
-    if !verify_password(request.password, stored_hash.clone()).await? {
+    let attempt = state
+        .password_attempts
+        .begin(auth_user.user_id.to_string())?;
+    let verified = verify_password(request.password, stored_hash.clone()).await?;
+    attempt.complete(verified);
+    if !verified {
         return Err(ErrorResponse::Authentication(
             "Password is incorrect.".to_string(),
         ));
     }
 
     let mut transaction = state.pool.begin().await?;
-    let account = sqlx::query("SELECT avatar, password FROM users WHERE id = $1 FOR UPDATE")
-        .bind(auth_user.user_id)
-        .fetch_optional(&mut *transaction)
-        .await?
-        .ok_or_else(|| ErrorResponse::NotFound("User not found.".to_string()))?;
-    if account.get::<String, _>("password") != stored_hash {
+    let account = sqlx::query(
+        "SELECT avatar, password, token_version, is_enabled FROM users WHERE id = $1 FOR UPDATE",
+    )
+    .bind(auth_user.user_id)
+    .fetch_optional(&mut *transaction)
+    .await?
+    .ok_or_else(|| ErrorResponse::NotFound("User not found.".to_string()))?;
+    if account.get::<String, _>("password") != stored_hash
+        || account.get::<i64, _>("token_version") != auth_user.token_version
+        || !account.get::<bool, _>("is_enabled")
+    {
         return Err(ErrorResponse::Authentication(
-            "Password changed. Reauthenticate and retry.".to_string(),
+            "Credentials changed. Reauthenticate and retry.".to_string(),
         ));
     }
+    auth_user.require_active_session(&mut *transaction).await?;
     let previous_avatar: Option<String> = account.get("avatar");
     let old_filename = previous_avatar
         .as_deref()

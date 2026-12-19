@@ -68,7 +68,7 @@ async fn lock_accounts(
             "Account session is unavailable.".to_string(),
         ));
     }
-    Ok(())
+    user.require_active_session(&mut **transaction).await
 }
 
 async fn verify_device(

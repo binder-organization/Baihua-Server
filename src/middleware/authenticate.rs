@@ -13,8 +13,24 @@ use uuid::Uuid;
 pub struct AuthenticatedUser {
     pub user_id: Uuid,
     pub token_version: i64,
+    pub session_id: Uuid,
     #[allow(dead_code)]
     pub access_token: String,
+}
+
+impl AuthenticatedUser {
+    pub(crate) async fn require_active_session<'executor>(
+        &self,
+        executor: impl sqlx::Executor<'executor, Database = sqlx::Postgres>,
+    ) -> Result<(), ErrorResponse> {
+        crate::user::session::require_active_session(
+            executor,
+            self.user_id,
+            self.session_id,
+            self.token_version,
+        )
+        .await
+    }
 }
 
 pub async fn authenticate(
@@ -59,12 +75,17 @@ pub async fn authenticate(
         ));
     }
 
-    let mut request = request;
-    request.extensions_mut().insert(AuthenticatedUser {
+    let authenticated_user = AuthenticatedUser {
         user_id,
         token_version: claims.token_version,
+        session_id: claims.session_id,
         access_token: token.to_string(),
-    });
+    };
+    authenticated_user
+        .require_active_session(&state.pool)
+        .await?;
+    let mut request = request;
+    request.extensions_mut().insert(authenticated_user);
 
     Ok(next.run(request).await)
 }

@@ -174,3 +174,64 @@ class TestEmailVerification:
         assert targeted.status_code == 200, targeted.text
         assert len(mail_capture.links_for(email_address)) == 3
         assert second_username != first_username
+
+
+    def test_unverified_duplicate_cannot_disable_verified_email_login(self, raw_session, base_url, mail_capture):
+        username, email_address, _ = register_unverified(raw_session, base_url)
+        assert open_verification_link(raw_session, base_url, mail_capture.wait_for_link(email_address)).status_code == 200
+        register_unverified(raw_session, base_url, email_address=email_address)
+        login = raw_session.post(f"{base_url}/api/v1/user/login", json={"email": email_address.upper(), "password": "Baihua-test-password!"})
+        assert login.status_code == 200, login.text
+        assert login.json()["data"]["user"]["username"] == username
+        assert open_verification_link(raw_session, base_url, mail_capture.wait_for_link(email_address, count=2)).status_code == 200
+        ambiguous = raw_session.post(f"{base_url}/api/v1/user/login", json={"email": email_address, "password": "Baihua-test-password!"})
+        assert ambiguous.status_code == 401, ambiguous.text
+
+
+    def test_failed_delivery_counts_toward_limit_and_preserves_previous_link(self, raw_session, base_url, mail_capture):
+        username, email_address, user_identifier = register_unverified(raw_session, base_url)
+        previous_link = mail_capture.wait_for_link(email_address)
+        rejection = mail_capture.directory / f"{email_address}.reject"
+        rejection.touch()
+        try:
+            result = raw_session.post(f"{base_url}/api/v1/user/resend-verification", json={"email": email_address, "username": username})
+            assert result.status_code == 200, result.text
+            with database_connection() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT delivered FROM email_verification_sends WHERE user_id = %s ORDER BY id", (user_identifier,))
+                    assert cursor.fetchall() == [(True,), (False,)]
+        finally:
+            rejection.unlink()
+        result = raw_session.post(f"{base_url}/api/v1/user/resend-verification", json={"email": email_address, "username": username})
+        assert result.status_code == 200, result.text
+        assert len(mail_capture.links_for(email_address)) == 1
+        assert open_verification_link(raw_session, base_url, previous_link).status_code == 200
+
+    def test_slow_delivery_releases_account_lock_and_reserves_send_slot(self, raw_session, base_url, mail_capture):
+        from concurrent.futures import ThreadPoolExecutor
+        import time
+
+        username, email_address, user_identifier = register_unverified(raw_session, base_url)
+        original_link = mail_capture.wait_for_link(email_address)
+        delay = mail_capture.directory / f"{email_address}.delay"
+        sending = mail_capture.directory / f"{email_address}.sending"
+        delay.write_text("1.0")
+        try:
+            with ThreadPoolExecutor() as executor:
+                future = executor.submit(requests.post, f"{base_url}/api/v1/user/resend-verification", json={"email": email_address, "username": username})
+                deadline = time.monotonic() + 3
+                while not sending.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert sending.exists()
+                with database_connection() as connection:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT id FROM users WHERE id = %s FOR UPDATE NOWAIT", (user_identifier,))
+                        assert cursor.fetchone()
+                second = raw_session.post(f"{base_url}/api/v1/user/resend-verification", json={"email": email_address, "username": username})
+                assert second.status_code == 200, second.text
+                assert future.result().status_code == 200
+        finally:
+            delay.unlink(missing_ok=True)
+            sending.unlink(missing_ok=True)
+        assert len(mail_capture.links_for(email_address)) == 2
+        assert open_verification_link(raw_session, base_url, original_link).status_code == 400

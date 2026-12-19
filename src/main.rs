@@ -38,6 +38,8 @@ pub struct ServerState {
     pub pool: PgPool,
     pub jwt_secret: String,
     pub(crate) invalid_account_password_hash: String,
+    pub(crate) password_attempts: Arc<user::PasswordAttempts>,
+    pub(crate) password_blocklist: Arc<HashSet<String>>,
     pub(crate) trusted_proxy_secret_digest: Option<[u8; 32]>,
     pub(crate) trusted_proxy_addresses: HashSet<IpAddr>,
     pub(crate) proxy_socket: Option<PathBuf>,
@@ -135,6 +137,10 @@ async fn main() -> Result<()> {
         tokio::spawn(server::server(None, shutdown_rx, state.clone()))
     };
 
+    let authentication_cleanup = tokio::spawn(user::cleanup_expired_authentication_records(
+        state.pool.clone(),
+    ));
+
     let (shutdown_reason, exit_code) = tokio::select! {
         _ = shutdown_signal() => {
             state.shutting_down.store(true, Ordering::SeqCst);
@@ -162,6 +168,7 @@ async fn main() -> Result<()> {
         let _ = server_handle.await;
     }
 
+    authentication_cleanup.abort();
     info!("Shutting down: {shutdown_reason}");
 
     info!("Saving log.");

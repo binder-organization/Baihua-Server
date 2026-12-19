@@ -10,6 +10,8 @@ import pytest
 import requests
 import websocket
 
+from conftest import confirm_password_change
+
 
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
@@ -736,7 +738,7 @@ class TestChangePassword:
         assert login.status_code == 200, login.text
 
     def test_change_password_rotates_login(
-        self, session: requests.Session, base_url: str
+        self, session: requests.Session, base_url: str, mail_capture
     ) -> None:
         token, user = self._register_and_login(
             session, base_url, prefix="chgpw"
@@ -746,9 +748,13 @@ class TestChangePassword:
             json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
             headers=_auth(token),
         )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["code"] == "SUCCESS"
-        assert resp.json()["data"] is None
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["data"]["expires_at"]
+        before = session.post(f"{base_url}/api/v1/user/login", json={"username": user["username"], "password": "Baihua-test-password!"})
+        assert before.status_code == 200, before.text
+        confirmation = confirm_password_change(session, base_url, mail_capture, user["email"])
+        assert confirmation.status_code == 200, confirmation.text
+        assert confirmation.json()["data"] is None
 
         old_login = session.post(
             f"{base_url}/api/v1/user/login",
@@ -763,9 +769,9 @@ class TestChangePassword:
         assert new_login.status_code == 200, new_login.text
 
     def test_change_password_closes_existing_socket(
-        self, session: requests.Session, base_url: str
+        self, session: requests.Session, base_url: str, mail_capture
     ) -> None:
-        token, _ = self._register_and_login(session, base_url, prefix="chgpwsocket")
+        token, user = self._register_and_login(session, base_url, prefix="chgpwsocket")
         socket = websocket.create_connection(
             f"{base_url.replace('http', 'ws')}/websocket",
             header={"authorization": f"Bearer {token}"},
@@ -778,7 +784,9 @@ class TestChangePassword:
                 json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
                 headers=_auth(token),
             )
-            assert response.status_code == 200, response.text
+            assert response.status_code == 202, response.text
+            confirmation = confirm_password_change(session, base_url, mail_capture, user["email"])
+            assert confirmation.status_code == 200, confirmation.text
             socket.settimeout(3)
             assert socket.recv() == ""
         finally:

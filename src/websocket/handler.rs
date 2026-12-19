@@ -1,8 +1,9 @@
 use crate::ServerState;
-use crate::authenticate::jsonwebtoken::{extract_token_from_header, validate_token};
+use crate::authenticate::jsonwebtoken::{Claims, extract_token_from_header, validate_token};
 use crate::chat::is_room_member;
 use crate::common::error::ErrorResponse;
 use crate::user::find_user_by_id;
+use crate::user::session::require_active_session;
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
@@ -111,11 +112,15 @@ pub async fn ws_handler(
         ));
     }
 
-    // Snapshot the version before the user is moved into the socket task;
-    // every later check compares live data against this frozen value.
-    let token_version = user.token_version;
+    require_active_session(
+        &state.pool,
+        user.id,
+        claims.session_id,
+        claims.token_version,
+    )
+    .await?;
 
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user, token, token_version)))
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user, token, claims)))
 }
 
 // Main WebSocket lifecycle handler.
@@ -124,7 +129,7 @@ async fn handle_socket(
     state: Arc<ServerState>,
     user: crate::user::User,
     token: String,
-    token_version: i64,
+    claims: Claims,
 ) {
     let manager = &state.connection_manager;
 
@@ -138,12 +143,19 @@ async fn handle_socket(
 
     let mut shutdown_rx = manager.shutdown_notification();
     let mut user_revocation_rx = manager.user_revocation_notification();
+    let mut session_revocations = manager.session_revocation_notification();
 
     // Close the gap between upgrade authentication and revocation subscription.
-    match find_user_by_id(user.id, &state.pool).await {
-        Ok(Some(current_user))
-            if current_user.is_enabled && current_user.token_version == token_version => {}
-        _ => return,
+    if require_active_session(
+        &state.pool,
+        user.id,
+        claims.session_id,
+        claims.token_version,
+    )
+    .await
+    .is_err()
+    {
+        return;
     }
 
     // Split the WebSocket into sender + receiver halves.
@@ -226,10 +238,20 @@ async fn handle_socket(
     ));
     re_validate.tick().await; // skip the immediate first tick
 
+    // The token deadline also applies when a connection receives messages without sending any.
+    let remaining_seconds =
+        u64::try_from(claims.exp.saturating_sub(Utc::now().timestamp())).unwrap_or_default();
+    let expiration = tokio::time::sleep(Duration::from_secs(remaining_seconds));
+    tokio::pin!(expiration);
+
     // Main event loop
     loop {
         tokio::select! {
             _ = outgoing.overflow.notified() => break,
+            _ = &mut expiration => {
+                let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
+                break;
+            }
 
             queued = message_receiver.recv() => {
                 let Some(queued) = queued else { break; };
@@ -341,9 +363,9 @@ async fn handle_socket(
                         break;
                     }
                 };
-                match find_user_by_id(user.id, &state.pool).await {
-                    Ok(Some(u)) if u.is_enabled && u.email_verified_at.is_some() && u.token_version == claims.token_version => {}
-                    Ok(_) => {
+                match require_active_session(&state.pool, user.id, claims.session_id, claims.token_version).await {
+                    Ok(()) => {}
+                    Err(ErrorResponse::Authentication(_)) => {
                         let err_msg = json!({
                             "type": WS_ERROR,
                             "data": { "message": "Session expired. Please reconnect." }
@@ -368,7 +390,18 @@ async fn handle_socket(
                 break;
             }
             revoked = user_revocation_rx.recv() => {
-                if !matches!(revoked, Ok(revoked_user_id) if revoked_user_id != user.id) {
+                if !matches!(revoked, Ok(revoked_user_id) if revoked_user_id != user.id)
+                    && require_active_session(&state.pool, user.id, claims.session_id, claims.token_version).await.is_err() {
+                    let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
+                    break;
+                }
+            }
+            revoked = session_revocations.recv() => {
+                let close = match revoked {
+                    Ok(session_identifier) => session_identifier == claims.session_id,
+                    Err(_) => require_active_session(&state.pool, user.id, claims.session_id, claims.token_version).await.is_err(),
+                };
+                if close {
                     let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
                     break;
                 }
@@ -485,7 +518,7 @@ async fn handle_incoming(
     token: &str,
     text: &str,
 ) -> Result<Option<String>, ErrorResponse> {
-    validate_socket_session(state, user, token).await?;
+    let claims = validate_socket_session(state, user, token).await?;
 
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| ErrorResponse::Json(format!("Invalid WS message JSON: {}", error)))?;
@@ -554,6 +587,13 @@ async fn handle_incoming(
             // Order message writes with room membership changes and account deletion.
             let mut transaction = state.pool.begin().await?;
             crate::chat::lock_active_user(&mut transaction, user.id).await?;
+            require_active_session(
+                &mut *transaction,
+                user.id,
+                claims.session_id,
+                claims.token_version,
+            )
+            .await?;
             let room_is_encrypted = crate::chat::lock_room(&mut transaction, room_id).await?;
             if room_is_encrypted {
                 return Err(ErrorResponse::Conflict(
@@ -622,27 +662,19 @@ async fn validate_socket_session(
     state: &Arc<ServerState>,
     user: &crate::user::User,
     token: &str,
-) -> Result<(), ErrorResponse> {
+) -> Result<Claims, ErrorResponse> {
     let claims = validate_token(token, &state.jwt_secret)?;
     if claims.sub != user.id.to_string() {
         return Err(ErrorResponse::Authentication("Invalid token.".to_string()));
     }
-
-    let current_user = find_user_by_id(user.id, &state.pool)
-        .await?
-        .ok_or_else(|| ErrorResponse::Authentication("User not found.".to_string()))?;
-    if !current_user.is_enabled || current_user.email_verified_at.is_none() {
-        return Err(ErrorResponse::Authentication(
-            "User account is disabled.".to_string(),
-        ));
-    }
-    if current_user.token_version != claims.token_version {
-        return Err(ErrorResponse::Authentication(
-            "Session expired. Please reconnect.".to_string(),
-        ));
-    }
-
-    Ok(())
+    require_active_session(
+        &state.pool,
+        user.id,
+        claims.session_id,
+        claims.token_version,
+    )
+    .await?;
+    Ok(claims)
 }
 
 // Query all room IDs the user is a member of.

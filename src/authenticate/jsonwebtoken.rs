@@ -1,8 +1,9 @@
 use crate::common::error::ErrorResponse;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Utc};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -10,27 +11,23 @@ pub struct Claims {
     pub iat: i64,
     pub exp: i64,
     pub token_version: i64,
+    pub session_id: Uuid,
 }
 
-pub async fn generate_token(
+pub(crate) fn generate_token(
     secret: &str,
-    expiration_hours: u32,
-    user_id: &str,
+    user_identifier: Uuid,
     token_version: i64,
+    session_identifier: Uuid,
+    created_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
 ) -> Result<String, ErrorResponse> {
-    let expiration = Utc::now()
-        .checked_add_signed(Duration::hours(expiration_hours as i64))
-        .ok_or_else(|| {
-            warn!("Error calculating token expiration time.");
-            ErrorResponse::InternalError("Failed to calculate token expiration time.".to_string())
-        })?
-        .timestamp();
-
     let claims = Claims {
-        sub: user_id.to_string(),
-        iat: Utc::now().timestamp(),
-        exp: expiration,
+        sub: user_identifier.to_string(),
+        iat: created_at.timestamp(),
+        exp: expires_at.timestamp(),
         token_version,
+        session_id: session_identifier,
     };
 
     encode(

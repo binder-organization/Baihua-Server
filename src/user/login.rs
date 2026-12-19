@@ -1,21 +1,28 @@
+use super::session::{UserSession, validate_device_name};
 use crate::ServerState;
 use crate::authenticate::jsonwebtoken::generate_token;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
-use crate::common::extractor::JsonBody;
+use crate::middleware::rate_limit::ClientAddress;
+use crate::middleware::validate::SensitiveJson;
 use crate::user::{
-    LoginIdentifier, UserLogin, find_user_with_password, hash_password, validate_password_length,
-    verify_password,
+    LoginIdentifier, UserLogin, find_user_with_password, hash_password_with_parameters,
+    password_upgrade_parameters, validate_password_length, verify_password,
 };
+use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
+use chrono::{Duration, Utc};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use tracing::info;
+use tracing::{info, warn};
+use uuid::Uuid;
 
 pub async fn login(
     State(state): State<Arc<ServerState>>,
-    JsonBody(user_login): JsonBody<UserLogin>,
+    Extension(source): Extension<ClientAddress>,
+    SensitiveJson(user_login): SensitiveJson<UserLogin>,
 ) -> Result<StandardResponse, ErrorResponse> {
     let identifier = match (
         user_login
@@ -40,20 +47,40 @@ pub async fn login(
             ));
         }
     };
+    if user_login.password.is_empty() {
+        return Err(ErrorResponse::Validation(
+            "password is required.".to_string(),
+        ));
+    }
     validate_password_length(&user_login.password)?;
+    let device_name = validate_device_name(user_login.device_name)?;
     let Some((user, password_hash)) = find_user_with_password(identifier, &state.pool).await?
     else {
+        let normalized = match identifier {
+            LoginIdentifier::Username(username) => {
+                format!("username:{}", username.to_ascii_lowercase())
+            }
+            LoginIdentifier::Email(email) => format!("email:{}", email.to_lowercase()),
+        };
+        let identifier = format!("unknown:{:x}", Sha256::digest(normalized));
+        let attempt = state.password_attempts.begin_unknown(identifier.clone())?;
         verify_password(
             user_login.password,
             state.invalid_account_password_hash.clone(),
         )
         .await?;
+        attempt.complete(false);
+        warn!(client_address = %source.0, identifier_digest = %identifier, "Login failed for an unknown account.");
         return Err(ErrorResponse::Authentication(
             "Invalid login credentials.".to_string(),
         ));
     };
 
-    if !verify_password(user_login.password.clone(), password_hash.clone()).await? {
+    let attempt = state.password_attempts.begin(user.id.to_string())?;
+    let verified = verify_password(user_login.password.clone(), password_hash.clone()).await?;
+    attempt.complete(verified);
+    if !verified {
+        warn!(client_address = %source.0, user_identifier = %user.id, "Login password verification failed.");
         return Err(ErrorResponse::Authentication(
             "Invalid login credentials.".to_string(),
         ));
@@ -71,8 +98,17 @@ pub async fn login(
         ));
     }
 
-    if !password_hash.starts_with("$argon2id$") {
-        let upgraded_hash = hash_password(user_login.password).await?;
+    let upgraded_hash = if let Some(parameters) = password_upgrade_parameters(&password_hash)? {
+        Some(hash_password_with_parameters(user_login.password, parameters).await?)
+    } else {
+        None
+    };
+    let mut transaction = state.pool.begin().await?;
+    // Serialize new sessions with account-wide revocation.
+    sqlx::query("SELECT id FROM users WHERE id = $1 AND token_version = $2 AND is_enabled AND email_verified_at IS NOT NULL FOR UPDATE")
+        .bind(user.id).bind(user.token_version).fetch_optional(&mut *transaction).await?
+        .ok_or_else(|| ErrorResponse::Authentication("Credentials changed. Log in again.".to_string()))?;
+    if let Some(upgraded_hash) = upgraded_hash {
         // A concurrent password change must never be overwritten by a hash upgrade.
         sqlx::query(
             "UPDATE users SET password = $1 WHERE id = $2 AND password = $3 AND token_version = $4",
@@ -81,17 +117,36 @@ pub async fn login(
         .bind(user.id)
         .bind(password_hash)
         .bind(user.token_version)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await?;
     }
-
+    let created_at = Utc::now();
+    let expires_at = created_at
+        .checked_add_signed(Duration::hours(i64::from(
+            state.configuration.user.jsonwebtoken_expiration_hours,
+        )))
+        .ok_or_else(|| {
+            ErrorResponse::InternalError("Failed to calculate session expiration time.".to_string())
+        })?;
+    let session_identifier = Uuid::now_v7();
     let token = generate_token(
         &state.jwt_secret,
-        state.configuration.user.jsonwebtoken_expiration_hours,
-        &user.id.to_string(),
+        user.id,
         user.token_version,
-    )
-    .await?;
+        session_identifier,
+        created_at,
+        expires_at,
+    )?;
+    sqlx::query("INSERT INTO user_sessions (id, user_id, device_name, created_at, expires_at) VALUES ($1, $2, $3, $4, $5)")
+        .bind(session_identifier).bind(user.id).bind(&device_name).bind(created_at).bind(expires_at).execute(&mut *transaction).await?;
+    transaction.commit().await?;
+    let session = UserSession {
+        id: session_identifier,
+        device_name,
+        created_at,
+        expires_at,
+        current: true,
+    };
 
     info!(
         "User logged in: {}, id: {}.",
@@ -105,6 +160,7 @@ pub async fn login(
         json!({
             "token": token,
             "user": user,
+            "session": session,
         }),
     ))
 }

@@ -22,10 +22,14 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration as StandardDuration;
+use tokio::sync::Semaphore;
 use tracing::warn;
 use uuid::Uuid;
+
+static MAIL_DELIVERY_LIMIT: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(16)));
 
 #[derive(Deserialize)]
 pub struct VerificationRequest {
@@ -190,8 +194,21 @@ pub(crate) fn mail_transport_parameters(
         .context("Failed to configure mail transport.")
 }
 
-pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(), ErrorResponse> {
+pub async fn send_verification(
+    state: &Arc<ServerState>,
+    user_id: Uuid,
+) -> Result<(), ErrorResponse> {
     let configuration = &state.configuration.email_verification;
+    let content = if configuration.template_path.is_empty() {
+        "Hello {{username}},\n\nVerify your email address: {{verification_url}}\n\nThis link expires in {{expires_minutes}} minutes.\n"
+            .to_string()
+    } else {
+        tokio::fs::read_to_string(&configuration.template_path)
+            .await
+            .map_err(|error| {
+                ErrorResponse::InternalError(format!("Cannot read mail template: {error}"))
+            })?
+    };
     let mut transaction = state.pool.begin().await?;
     let row = sqlx::query(
         "SELECT username, email, email_verified_at FROM users WHERE id = $1 FOR UPDATE",
@@ -208,27 +225,7 @@ pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(),
     }
     let username: String = row.get("username");
     let email: String = row.get("email");
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(lower($1::text), 0))")
-        .bind(&email)
-        .execute(&mut *transaction)
-        .await?;
-    sqlx::query(
-        "DELETE FROM email_verification_sends WHERE user_id = $1 AND sent_at <= now() - interval '1 minute'",
-    )
-    .bind(user_id)
-    .execute(&mut *transaction)
-    .await?;
-    let sends: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM email_verification_sends AS sends JOIN users ON users.id = sends.user_id WHERE lower(users.email) = lower($1) AND sends.sent_at > now() - interval '1 minute'",
-    )
-    .bind(&email)
-    .fetch_one(&mut *transaction)
-    .await?;
-    if sends >= i64::from(configuration.sends_per_email_per_minute) {
-        return Err(ErrorResponse::TooManyRequests(
-            "Email verification send limit reached. Try again in one minute.".to_string(),
-        ));
-    }
+    let delivery = reserve_delivery(state, &mut transaction, user_id, &email).await?;
 
     let mut token = [0_u8; 32];
     OsRng.try_fill_bytes(&mut token).map_err(|_| {
@@ -241,16 +238,6 @@ pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(),
         configuration.verification_url.trim_end_matches('/'),
         encoded_token
     );
-    let content = if configuration.template_path.is_empty() {
-        "Hello {{username}},\n\nVerify your email address: {{verification_url}}\n\nThis link expires in {{expires_minutes}} minutes.\n"
-            .to_string()
-    } else {
-        tokio::fs::read_to_string(&configuration.template_path)
-            .await
-            .map_err(|error| {
-                ErrorResponse::InternalError(format!("Cannot read mail template: {error}"))
-            })?
-    };
     let content = content
         .replace("{{username}}", &username)
         .replace("{{verification_url}}", &verification_url)
@@ -258,6 +245,107 @@ pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(),
             "{{expires_minutes}}",
             &configuration.token_lifetime_minutes.to_string(),
         );
+    let message = build_message(configuration, &email, &configuration.subject, content)?;
+    let previous: Option<(Vec<u8>, chrono::DateTime<Utc>)> = sqlx::query_as(
+        "SELECT token_hash, expires_at FROM email_verification_tokens WHERE user_id = $1 AND expires_at > now()",
+    ).bind(user_id).fetch_optional(&mut *transaction).await?;
+    sqlx::query(
+        "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET token_hash = excluded.token_hash, expires_at = excluded.expires_at",
+    )
+    .bind(user_id)
+    .bind(token_hash.as_slice())
+    .bind(Utc::now() + Duration::minutes(i64::from(configuration.token_lifetime_minutes)))
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+
+    let state = Arc::clone(state);
+    // Finish delivery even if the caller disconnects while mail is in transit.
+    tokio::spawn(async move {
+        let result = send_mail(&state, message).await;
+        let mut transaction = state.pool.begin().await?;
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE").bind(user_id).fetch_optional(&mut *transaction).await?;
+        if result.is_err() {
+            if let Some((previous_hash, previous_expiration)) = previous {
+                sqlx::query("UPDATE email_verification_tokens SET token_hash = $1, expires_at = $2 WHERE user_id = $3 AND token_hash = $4")
+                    .bind(previous_hash).bind(previous_expiration).bind(user_id).bind(token_hash.as_slice())
+                    .execute(&mut *transaction).await?;
+            } else {
+                sqlx::query("DELETE FROM email_verification_tokens WHERE user_id = $1 AND token_hash = $2")
+                    .bind(user_id).bind(token_hash.as_slice()).execute(&mut *transaction).await?;
+            }
+        }
+        finish_delivery(&mut transaction, delivery, result.is_ok()).await?;
+        transaction.commit().await?;
+        result
+    }).await.map_err(|_| ErrorResponse::ServiceUnavailable("Email delivery is temporarily unavailable.".to_string()))?
+}
+
+pub(crate) async fn reserve_delivery(
+    state: &ServerState,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    user_id: Uuid,
+    email: &str,
+) -> Result<i64, ErrorResponse> {
+    let configuration = &state.configuration.email_verification;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended(lower($1::text), 0))")
+        .bind(email)
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query(
+        "DELETE FROM email_verification_sends WHERE user_id = $1 AND sent_at <= now() - interval '2 minutes'",
+    )
+    .bind(user_id)
+    .execute(&mut **transaction)
+    .await?;
+    let sends: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM email_verification_sends AS sends JOIN users ON users.id = sends.user_id WHERE lower(users.email) = lower($1) AND sends.sent_at > now() - interval '1 minute'",
+    )
+    .bind(email)
+    .fetch_one(&mut **transaction)
+    .await?;
+    if sends >= i64::from(configuration.sends_per_email_per_minute) {
+        return Err(ErrorResponse::TooManyRequests(
+            "Email verification send limit reached. Try again in one minute.".to_string(),
+        ));
+    }
+
+    let active: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM email_verification_sends WHERE user_id = $1 AND completed_at IS NULL AND sent_at > now() - interval '2 minutes')")
+        .bind(user_id).fetch_one(&mut **transaction).await?;
+    if active {
+        return Err(ErrorResponse::TooManyRequests(
+            "Email verification send limit reached. Try again in one minute.".to_string(),
+        ));
+    }
+    Ok(sqlx::query_scalar(
+        "INSERT INTO email_verification_sends (user_id) VALUES ($1) RETURNING id",
+    )
+    .bind(user_id)
+    .fetch_one(&mut **transaction)
+    .await?)
+}
+
+pub(crate) async fn finish_delivery(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    delivery: i64,
+    delivered: bool,
+) -> Result<(), ErrorResponse> {
+    sqlx::query(
+        "UPDATE email_verification_sends SET completed_at = now(), delivered = $1 WHERE id = $2",
+    )
+    .bind(delivered)
+    .bind(delivery)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+pub(crate) fn build_message(
+    configuration: &EmailVerificationConfiguration,
+    email: &str,
+    subject: &str,
+    content: String,
+) -> Result<Message, ErrorResponse> {
     let sender: Mailbox = format!(
         "{} <{}>",
         configuration.sender_name, configuration.sender_address
@@ -267,18 +355,32 @@ pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(),
     let recipient: Mailbox = email.parse().map_err(|error| {
         ErrorResponse::InternalError(format!("Invalid recipient address: {error}"))
     })?;
-    let message = Message::builder()
+    Message::builder()
         .from(sender)
         .to(recipient)
-        .subject(&configuration.subject)
+        .subject(subject)
         .body(content)
         .map_err(|error| {
             ErrorResponse::InternalError(format!("Cannot build verification message: {error}"))
+        })
+}
+
+pub(crate) async fn send_mail(state: &ServerState, message: Message) -> Result<(), ErrorResponse> {
+    let permit = MAIL_DELIVERY_LIMIT
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            warn!("Too many concurrent mail deliveries.");
+            ErrorResponse::ServiceUnavailable(
+                "Email delivery is temporarily unavailable.".to_string(),
+            )
         })?;
+    let configuration = &state.configuration.email_verification;
     let transport_configuration = configuration.clone();
     let require_post_quantum_mail = state.require_post_quantum_mail;
     let mail_access_token_path = state.mail_access_token_path.clone();
     tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let _permit = permit;
         let parameters =
             mail_transport_parameters(&transport_configuration, require_post_quantum_mail)?;
         let transport = if transport_configuration.security == "implicit" {
@@ -320,18 +422,5 @@ pub async fn send_verification(state: &ServerState, user_id: Uuid) -> Result<(),
         ErrorResponse::ServiceUnavailable("Email delivery is temporarily unavailable.".to_string())
     })?;
 
-    sqlx::query(
-        "INSERT INTO email_verification_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3) ON CONFLICT (user_id) DO UPDATE SET token_hash = excluded.token_hash, expires_at = excluded.expires_at",
-    )
-    .bind(user_id)
-    .bind(token_hash.as_slice())
-    .bind(Utc::now() + Duration::minutes(i64::from(configuration.token_lifetime_minutes)))
-    .execute(&mut *transaction)
-    .await?;
-    sqlx::query("INSERT INTO email_verification_sends (user_id) VALUES ($1)")
-        .bind(user_id)
-        .execute(&mut *transaction)
-        .await?;
-    transaction.commit().await?;
     Ok(())
 }

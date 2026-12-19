@@ -17,7 +17,7 @@ def authorization(token):
 
 
 class TestUsername:
-    @pytest.mark.parametrize("username", ["-alice", "alice-", "alice--smith", "alice_smith", "alice.smith", "张三", " alice", "alice ", "a" * 40, "admin", "ME", "verify-email"])
+    @pytest.mark.parametrize("username", ["-alice", "alice-", "alice--smith", "alice_smith", "alice.smith", "张三", " alice", "alice ", "a" * 40, "admin", "ME", "verify-email", "confirm-password-change"])
     def test_reject_invalid_or_reserved_names(self, session, base_url, username):
         response = session.post(
             f"{base_url}/api/v1/user/register",

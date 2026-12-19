@@ -1,8 +1,8 @@
 use crate::ServerState;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
-use crate::common::extractor::JsonBody;
 use crate::middleware::authenticate::AuthenticatedUser;
+use crate::middleware::validate::SensitiveJson;
 use crate::user::{normalize_username, username_write_error, verify_password};
 use axum::Extension;
 use axum::extract::State;
@@ -16,13 +16,13 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 pub struct ChangeUsernameRequest {
     pub username: String,
-    pub password: String,
+    pub password: crate::user::Password,
 }
 
 pub async fn change_username(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-    JsonBody(request): JsonBody<ChangeUsernameRequest>,
+    SensitiveJson(request): SensitiveJson<ChangeUsernameRequest>,
 ) -> Result<StandardResponse, ErrorResponse> {
     let username = normalize_username(&request.username)?;
     let row = sqlx::query("SELECT password FROM users WHERE id = $1")
@@ -30,7 +30,12 @@ pub async fn change_username(
         .fetch_one(&state.pool)
         .await?;
     let stored_hash: String = row.get("password");
-    if !verify_password(request.password, stored_hash.clone()).await? {
+    let attempt = state
+        .password_attempts
+        .begin(auth_user.user_id.to_string())?;
+    let verified = verify_password(request.password, stored_hash.clone()).await?;
+    attempt.complete(verified);
+    if !verified {
         return Err(ErrorResponse::Authentication(
             "Password is incorrect.".to_string(),
         ));
@@ -47,6 +52,7 @@ pub async fn change_username(
             "Credentials changed. Log in again.".to_string(),
         ));
     }
+    auth_user.require_active_session(&mut *transaction).await?;
     if current.get::<String, _>("username") == username {
         return Err(ErrorResponse::Validation(
             "New username must differ from the current username.".to_string(),

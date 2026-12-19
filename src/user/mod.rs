@@ -4,9 +4,12 @@ pub(crate) mod email_verification;
 mod login;
 mod logout;
 mod password;
+mod password_attempts;
+pub(crate) use password_attempts::PasswordAttempts;
 mod profile;
 mod register;
 mod search;
+pub(crate) mod session;
 mod username;
 
 use crate::common::error::ErrorResponse;
@@ -19,11 +22,15 @@ use rand::TryRngCore;
 use rand::rngs::OsRng;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{self, Row};
+use std::collections::HashSet;
+use std::ops::Deref;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
 use tracing::{error, info};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 static PASSWORD_COMPUTATION_LIMIT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     let parallelism = std::thread::available_parallelism()
@@ -33,8 +40,16 @@ static PASSWORD_COMPUTATION_LIMIT: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
     Arc::new(Semaphore::new(parallelism))
 });
 
+static PASSWORD_ADMISSION_LIMIT: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(64)));
+
 const MINIMUM_PASSWORD_CHARACTERS: usize = 15;
 const MAXIMUM_PASSWORD_BYTES: usize = 1024;
+const PASSWORD_MEMORY_COST: u32 = 19456;
+const PASSWORD_ITERATIONS: u32 = 2;
+const PASSWORD_PARALLELISM: u32 = 1;
+const PASSWORD_OUTPUT_LENGTH: usize = 32;
+const PASSWORD_SALT_LENGTH: usize = 16;
 
 pub(crate) fn validate_password_length(password: &str) -> Result<(), ErrorResponse> {
     if password.len() > MAXIMUM_PASSWORD_BYTES {
@@ -62,6 +77,14 @@ where
     ResultType: Send + 'static,
     Operation: FnOnce() -> Result<ResultType, ErrorResponse> + Send + 'static,
 {
+    let admission = PASSWORD_ADMISSION_LIMIT
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ErrorResponse::TooManyRequests(
+                "Too many password attempts. Please try again later.".to_string(),
+            )
+        })?;
     // Bound memory and computation before entering the blocking thread pool.
     let permit = PASSWORD_COMPUTATION_LIMIT
         .clone()
@@ -70,29 +93,45 @@ where
         .map_err(|error| ErrorResponse::InternalError(error.to_string()))?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let _admission = admission;
         operation()
     })
     .await
     .map_err(|error| ErrorResponse::InternalError(format!("Password task failed: {error}.")))?
 }
 
-fn password_hasher() -> Argon2<'static> {
-    let parameters = Params::new(19456, 2, 1, Some(32))
-        .expect("The password hashing parameters are fixed valid values.");
+fn password_parameters() -> Params {
+    Params::new(
+        PASSWORD_MEMORY_COST,
+        PASSWORD_ITERATIONS,
+        PASSWORD_PARALLELISM,
+        Some(PASSWORD_OUTPUT_LENGTH),
+    )
+    .expect("The password hashing parameters are fixed valid values.")
+}
+
+fn password_hasher(parameters: Params) -> Argon2<'static> {
     Argon2::new(Algorithm::Argon2id, Version::V0x13, parameters)
 }
 
-pub(crate) async fn hash_password(password: String) -> Result<String, ErrorResponse> {
+pub(crate) async fn hash_password(password: Password) -> Result<String, ErrorResponse> {
+    hash_password_with_parameters(password, password_parameters()).await
+}
+
+pub(crate) async fn hash_password_with_parameters(
+    password: Password,
+    parameters: Params,
+) -> Result<String, ErrorResponse> {
     validate_password_length(&password)?;
     run_password_computation(move || {
-        let mut random_salt = [0_u8; 16];
+        let mut random_salt = [0_u8; PASSWORD_SALT_LENGTH];
         OsRng.try_fill_bytes(&mut random_salt).map_err(|error| {
             ErrorResponse::InternalError(format!("Password salt generation failed: {error}."))
         })?;
         let salt = SaltString::encode_b64(&random_salt).map_err(|error| {
             ErrorResponse::InternalError(format!("Password salt encoding failed: {error}."))
         })?;
-        password_hasher()
+        password_hasher(parameters)
             .hash_password(password.as_bytes(), &salt)
             .map(|hash| hash.to_string())
             .map_err(|error| {
@@ -103,7 +142,7 @@ pub(crate) async fn hash_password(password: String) -> Result<String, ErrorRespo
 }
 
 pub(crate) async fn verify_password(
-    password: String,
+    password: Password,
     stored_hash: String,
 ) -> Result<bool, ErrorResponse> {
     if password.len() > MAXIMUM_PASSWORD_BYTES {
@@ -113,9 +152,17 @@ pub(crate) async fn verify_password(
         if !stored_hash.starts_with("$argon2id$") {
             // Legacy hashes must retain their original byte limit during migration.
             if password.len() > 72 {
+                let mut dummy_output = Zeroizing::new([0_u8; PASSWORD_OUTPUT_LENGTH]);
+                password_hasher(password_parameters())
+                    .hash_password_into(
+                        password.as_bytes(),
+                        b"invalid-legacy-password",
+                        dummy_output.as_mut(),
+                    )
+                    .map_err(|error| ErrorResponse::InternalError(error.to_string()))?;
                 return Ok(false);
             }
-            return bcrypt::verify(password, &stored_hash).map_err(|error| {
+            return bcrypt::verify(password.as_bytes(), &stored_hash).map_err(|error| {
                 ErrorResponse::InternalError(format!(
                     "Legacy password verification failed: {error}."
                 ))
@@ -124,7 +171,9 @@ pub(crate) async fn verify_password(
         let parsed_hash = PasswordHash::new(&stored_hash).map_err(|error| {
             ErrorResponse::InternalError(format!("Stored password hash is invalid: {error}."))
         })?;
-        match password_hasher().verify_password(password.as_bytes(), &parsed_hash) {
+        match password_hasher(password_parameters())
+            .verify_password(password.as_bytes(), &parsed_hash)
+        {
             Ok(()) => Ok(true),
             Err(argon2::password_hash::Error::Password) => Ok(false),
             Err(error) => Err(ErrorResponse::InternalError(format!(
@@ -163,6 +212,7 @@ pub(crate) fn normalize_username(username: &str) -> Result<String, ErrorResponse
             | "logout"
             | "verify-email"
             | "resend-verification"
+            | "confirm-password-change"
     ) {
         return Err(ErrorResponse::Validation(
             "This username is reserved.".to_string(),
@@ -225,26 +275,126 @@ pub struct User {
     pub created_at: DateTime<Utc>,
     pub is_enabled: bool,
     pub email_verified_at: Option<DateTime<Utc>>,
-    // Monotonic counter bumped on logout, password change, and account disable; used to
-    // invalidate previously issued JWTs. Never exposed to clients.
+    // Account-wide authentication generation; changes revoke every login session.
+    // Individual session revocation preserves this generation.
     #[serde(skip_serializing)]
     pub token_version: i64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct UserRegister {
-    pub username: String,
-    pub email: String,
-    pub password: String,
+#[derive(Clone, Default)]
+pub struct Password(Arc<Zeroizing<String>>);
+
+impl From<String> for Password {
+    fn from(value: String) -> Self {
+        Self(Arc::new(Zeroizing::new(value)))
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+impl Deref for Password {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl<'de> Deserialize<'de> for Password {
+    fn deserialize<DeserializerType: serde::Deserializer<'de>>(
+        deserializer: DeserializerType,
+    ) -> Result<Self, DeserializerType::Error> {
+        String::deserialize(deserializer).map(Self::from)
+    }
+}
+
+pub(crate) fn load_password_blocklist() -> anyhow::Result<HashSet<String>> {
+    let mut passwords: HashSet<String> = include_str!("common_password_digests.txt")
+        .lines()
+        .filter(|line| !line.starts_with("// "))
+        .map(str::to_string)
+        .collect();
+    if let Some(path) =
+        std::env::var_os("BAIHUA_PASSWORD_BLOCKLIST_PATH").filter(|path| !path.is_empty())
+    {
+        use std::io::{BufRead, BufReader};
+        for line in BufReader::new(std::fs::File::open(path)?).lines() {
+            let line = Zeroizing::new(line?);
+            if line.chars().count() >= MINIMUM_PASSWORD_CHARACTERS
+                && line.len() <= MAXIMUM_PASSWORD_BYTES
+            {
+                passwords.insert(format!("{:x}", Sha256::digest(line.as_bytes())));
+            }
+        }
+    }
+    Ok(passwords)
+}
+
+pub(crate) fn reject_blocklisted_password(
+    password: &str,
+    blocklist: &HashSet<String>,
+) -> Result<(), ErrorResponse> {
+    if blocklist.contains(&format!("{:x}", Sha256::digest(password.as_bytes()))) {
+        return Err(ErrorResponse::Validation(
+            "Choose a password that is not commonly used or compromised.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn password_upgrade_parameters(
+    stored_hash: &str,
+) -> Result<Option<Params>, ErrorResponse> {
+    if !stored_hash.starts_with("$argon2id$") {
+        return Ok(Some(password_parameters()));
+    }
+    let hash = PasswordHash::new(stored_hash)
+        .map_err(|error| ErrorResponse::InternalError(error.to_string()))?;
+    let parameters =
+        Params::try_from(&hash).map_err(|error| ErrorResponse::InternalError(error.to_string()))?;
+    let output_length = hash.hash.map_or(0, |output| output.len());
+    let mut salt_buffer = [0_u8; 64];
+    let salt_length = hash
+        .salt
+        .and_then(|salt| salt.decode_b64(&mut salt_buffer).ok())
+        .map_or(0, |salt| salt.len());
+    if hash.version == Some(19)
+        && parameters.m_cost() >= PASSWORD_MEMORY_COST
+        && parameters.t_cost() >= PASSWORD_ITERATIONS
+        && parameters.p_cost() >= PASSWORD_PARALLELISM
+        && output_length >= PASSWORD_OUTPUT_LENGTH
+        && salt_length >= PASSWORD_SALT_LENGTH
+    {
+        return Ok(None);
+    }
+    let upgraded = Params::new(
+        parameters.m_cost().max(PASSWORD_MEMORY_COST),
+        parameters.t_cost().max(PASSWORD_ITERATIONS),
+        parameters.p_cost().max(PASSWORD_PARALLELISM),
+        Some(output_length.max(PASSWORD_OUTPUT_LENGTH)),
+    )
+    .map_err(|error| ErrorResponse::InternalError(error.to_string()))?;
+    Ok(Some(upgraded))
+}
+
+#[derive(Clone, Deserialize)]
+pub struct UserRegister {
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub password: Password,
+}
+
+#[derive(Clone, Deserialize)]
 pub struct UserLogin {
     pub username: Option<String>,
     pub email: Option<String>,
-    pub password: String,
+    #[serde(default)]
+    pub password: Password,
+    pub device_name: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum LoginIdentifier<'a> {
     Username(&'a str),
     Email(&'a str),
@@ -259,11 +409,14 @@ impl UserRegister {
             ).map_err(|error| error.to_string());
         }
 
-        // Validate username, email, and password.
-        if self.username.is_empty() || self.email.is_empty() || self.password.is_empty() {
-            return Err(ErrorResponse::Validation(
-                "Username, email, and password cannot be empty.".to_string(),
-            ));
+        for (field, value) in [
+            ("username", self.username.as_str()),
+            ("email", self.email.as_str()),
+            ("password", &*self.password),
+        ] {
+            if value.is_empty() {
+                return Err(ErrorResponse::Validation(format!("{field} is required.")));
+            }
         }
         validate_new_password(&self.password)?;
 
@@ -300,9 +453,11 @@ impl UserRegister {
 pub async fn new_user(
     mut new_user: UserRegister,
     pool: &sqlx::Pool<sqlx::Postgres>,
+    password_blocklist: &HashSet<String>,
 ) -> Result<User, ErrorResponse> {
     // Validate the user.
     new_user.validate().await?;
+    reject_blocklisted_password(&new_user.password, password_blocklist)?;
     new_user.email = new_user.email.to_lowercase();
     new_user.username = normalize_username(&new_user.username)?;
 
@@ -432,11 +587,13 @@ pub async fn find_user_with_password(
     let row = sqlx::query(
         r#"SELECT id, username, email, password, nickname, phone_number, bio, avatar, created_at, is_enabled, email_verified_at, token_version
            FROM users WHERE ($1::text IS NOT NULL AND username = $1)
-              OR ($2::text IS NOT NULL AND lower(email) = lower($2)
+              OR ($2::text IS NOT NULL AND lower(email) = lower($2) AND email_verified_at IS NOT NULL
                   AND (
                       SELECT count(*) FROM users AS matching_users
-                      WHERE lower(matching_users.email) = lower($2)
-                  ) = 1)"#,
+                      WHERE lower(matching_users.email) = lower($2) AND matching_users.email_verified_at IS NOT NULL
+                  ) = 1)
+              OR ($2::text IS NOT NULL AND lower(email) = lower($2) AND email_verified_at IS NULL
+                  AND (SELECT count(*) FROM users AS matching_users WHERE lower(matching_users.email) = lower($2)) = 1)"#,
     )
     .bind(username)
     .bind(email)
@@ -468,6 +625,15 @@ pub async fn find_user_with_password(
 pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
     let public = axum::Router::new()
         .route(
+            "/confirm-password-change",
+            axum::routing::get(password::inspect_password_change)
+                .post(password::confirm_password_change)
+                .route_layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    middleware::rate_limit::rate_limit_login,
+                )),
+        )
+        .route(
             "/verify-email",
             axum::routing::get(email_verification::verify_email),
         )
@@ -482,27 +648,19 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
         )
         .route(
             "/register",
-            axum::routing::post(register::register)
-                .route_layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    middleware::validate::validate_register,
-                ))
-                .route_layer(axum::middleware::from_fn_with_state(
+            axum::routing::post(register::register).route_layer(
+                axum::middleware::from_fn_with_state(
                     state.clone(),
                     middleware::rate_limit::rate_limit_register,
-                )),
+                ),
+            ),
         )
         .route(
             "/login",
-            axum::routing::post(login::login)
-                .route_layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    middleware::validate::validate_login,
-                ))
-                .route_layer(axum::middleware::from_fn_with_state(
-                    state.clone(),
-                    middleware::rate_limit::rate_limit_login,
-                )),
+            axum::routing::post(login::login).route_layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                middleware::rate_limit::rate_limit_login,
+            )),
         );
 
     let authenticated = axum::Router::new()
@@ -513,6 +671,11 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
             axum::routing::patch(profile::update_profile).delete(delete::delete_account),
         )
         .route("/me/logout", axum::routing::post(logout::logout))
+        .route("/me/sessions", axum::routing::get(session::list_sessions))
+        .route(
+            "/me/sessions/{session}",
+            axum::routing::delete(session::revoke_session),
+        )
         .route(
             "/me/password",
             axum::routing::patch(password::change_password),
@@ -528,4 +691,32 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
         ));
 
     axum::Router::new().merge(public).merge(authenticated)
+}
+
+pub(crate) async fn cleanup_expired_authentication_records(pool: sqlx::PgPool) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+    loop {
+        interval.tick().await;
+        if let Err(error) = sqlx::query("DELETE FROM user_sessions WHERE expires_at <= now()")
+            .execute(&pool)
+            .await
+        {
+            tracing::warn!("Expired session cleanup failed: {error}.");
+        }
+        if let Err(error) =
+            sqlx::query("DELETE FROM password_change_requests WHERE expires_at <= now()")
+                .execute(&pool)
+                .await
+        {
+            tracing::warn!("Expired password change cleanup failed: {error}.");
+        }
+        if let Err(error) = sqlx::query(
+            "DELETE FROM email_verification_sends WHERE sent_at <= now() - interval '2 minutes'",
+        )
+        .execute(&pool)
+        .await
+        {
+            tracing::warn!("Expired email delivery attempt cleanup failed: {error}.");
+        }
+    }
 }

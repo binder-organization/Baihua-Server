@@ -387,7 +387,7 @@ pub async fn initialize(
         .expect("Failed to install the default crypto provider.");
 
     let invalid_account_password_hash =
-        crate::user::hash_password("invalid-account-password".to_string())
+        crate::user::hash_password("invalid-account-password".to_string().into())
             .await
             .context("Failed to prepare login password verification.")?;
 
@@ -408,6 +408,8 @@ pub async fn initialize(
         pool,
         jwt_secret,
         invalid_account_password_hash,
+        password_attempts: Arc::new(crate::user::PasswordAttempts::default()),
+        password_blocklist: Arc::new(crate::user::load_password_blocklist()?),
         trusted_proxy_secret_digest,
         trusted_proxy_addresses,
         proxy_socket,

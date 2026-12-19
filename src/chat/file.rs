@@ -320,6 +320,13 @@ pub async fn upload_file(
                 return Err(error);
             }
         };
+    if let Err(error) = authenticated_user
+        .require_active_session(&mut *transaction)
+        .await
+    {
+        remove_file_if_exists(&uploaded_file.path).await;
+        return Err(error);
+    }
     let room = match sqlx::query("SELECT encryption_mode FROM rooms WHERE id = $1 FOR UPDATE")
         .bind(room_id)
         .fetch_optional(&mut *transaction)
@@ -705,6 +712,7 @@ pub async fn download_file(
         room_id,
         user_id: authenticated_user.user_id,
         token_version: authenticated_user.token_version,
+        session_identifier: authenticated_user.session_id,
         message_id,
     });
     if let Some(metadata) = attachment_metadata(&state, room_id, message_id, &row).await? {
@@ -894,6 +902,7 @@ struct DownloadAuthorization {
     room_id: Uuid,
     user_id: Uuid,
     token_version: i64,
+    session_identifier: Uuid,
     message_id: Uuid,
 }
 
@@ -903,7 +912,8 @@ impl DownloadAuthorization {
             "SELECT EXISTS (SELECT 1 FROM messages
              JOIN rooms ON rooms.id = messages.room_id
              JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
-             JOIN users ON users.id = room_members.user_id AND users.is_enabled AND users.token_version = $4
+             JOIN users ON users.id = room_members.user_id AND users.is_enabled AND users.email_verified_at IS NOT NULL AND users.token_version = $4
+             JOIN user_sessions AS sessions ON sessions.user_id = users.id AND sessions.id = $5 AND sessions.expires_at > now()
              LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
              WHERE messages.id = $1 AND messages.room_id = $2
              AND (rooms.history_visibility = 'all' OR
@@ -914,6 +924,7 @@ impl DownloadAuthorization {
         .bind(self.room_id)
         .bind(self.user_id)
         .bind(self.token_version)
+        .bind(self.session_identifier)
         .fetch_one(&self.pool)
         .await
         .map_err(std::io::Error::other)?;
