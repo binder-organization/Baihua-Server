@@ -36,7 +36,8 @@ pub struct Directory {
 pub struct ServerState {
     pub configuration: ServerConfiguration,
     pub pool: PgPool,
-    pub jwt_secret: String,
+    pub(crate) session_retry_key: [u8; 32],
+    pub(crate) previous_session_retry_key: Option<[u8; 32]>,
     pub(crate) invalid_account_password_hash: String,
     pub(crate) password_attempts: Arc<user::PasswordAttempts>,
     pub(crate) password_blocklist: Arc<HashSet<String>>,
@@ -56,6 +57,8 @@ pub struct ServerState {
     pub(crate) upload_resource_budget: Arc<std::sync::Mutex<chat::file::UploadResourceBudget>>,
     pub(crate) download_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) download_bandwidth_schedule: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
+    pub(crate) session_refresh_rate_limiter: Arc<SlidingWindowRateLimiter<uuid::Uuid>>,
+    pub(crate) refresh_rate_limiter: Arc<SlidingWindowRateLimiter>,
     pub(crate) login_rate_limiter: Arc<SlidingWindowRateLimiter>,
     pub(crate) register_rate_limiter: Arc<SlidingWindowRateLimiter>,
     pub(crate) shutting_down: Arc<AtomicBool>,
@@ -137,9 +140,8 @@ async fn main() -> Result<()> {
         tokio::spawn(server::server(None, shutdown_rx, state.clone()))
     };
 
-    let authentication_cleanup = tokio::spawn(user::cleanup_expired_authentication_records(
-        state.pool.clone(),
-    ));
+    let authentication_cleanup =
+        tokio::spawn(user::cleanup_expired_authentication_records(state.clone()));
 
     let (shutdown_reason, exit_code) = tokio::select! {
         _ = shutdown_signal() => {

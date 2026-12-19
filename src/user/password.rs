@@ -175,7 +175,7 @@ pub async fn inspect_password_change(
 ) -> Result<StandardResponse, ErrorResponse> {
     let Query(request) = request.map_err(|_| invalid_confirmation())?;
     let token_hash = confirmation_hash(&request.token)?;
-    let expiration: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT requests.expires_at FROM password_change_requests AS requests JOIN users ON users.id = requests.user_id JOIN user_sessions AS sessions ON sessions.id = requests.session_id AND sessions.user_id = requests.user_id AND sessions.expires_at > now() WHERE requests.token_hash = $1 AND requests.expires_at > now() AND requests.token_version = users.token_version AND users.is_enabled AND users.email_verified_at IS NOT NULL")
+    let expiration: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT requests.expires_at FROM password_change_requests AS requests JOIN users ON users.id = requests.user_id JOIN user_sessions AS sessions ON sessions.id = requests.session_id AND sessions.user_id = requests.user_id AND sessions.expires_at > clock_timestamp() AND sessions.idle_expires_at > clock_timestamp() AND sessions.revoked_at IS NULL AND EXISTS(SELECT 1 FROM login_devices WHERE id = sessions.device_id AND revoked_at IS NULL) WHERE requests.token_hash = $1 AND requests.expires_at > now() AND requests.token_version = users.token_version AND users.is_enabled AND users.email_verified_at IS NOT NULL")
         .bind(token_hash.as_slice()).fetch_optional(&state.pool).await?.ok_or_else(invalid_confirmation)?;
     Ok(StandardResponse::success(
         StatusCode::OK,
@@ -201,7 +201,7 @@ pub async fn confirm_password_change(
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or_else(invalid_confirmation)?;
-    let pending = sqlx::query("SELECT requests.new_password_hash, requests.token_version FROM password_change_requests AS requests JOIN user_sessions AS sessions ON sessions.id = requests.session_id AND sessions.user_id = requests.user_id AND sessions.expires_at > now() WHERE requests.user_id = $1 AND requests.token_hash = $2 AND requests.expires_at > now() FOR UPDATE OF requests")
+    let pending = sqlx::query("SELECT requests.new_password_hash, requests.token_version FROM password_change_requests AS requests JOIN user_sessions AS sessions ON sessions.id = requests.session_id AND sessions.user_id = requests.user_id AND sessions.expires_at > clock_timestamp() AND sessions.idle_expires_at > clock_timestamp() AND sessions.revoked_at IS NULL AND EXISTS(SELECT 1 FROM login_devices WHERE id = sessions.device_id AND revoked_at IS NULL) WHERE requests.user_id = $1 AND requests.token_hash = $2 AND requests.expires_at > now() FOR UPDATE OF requests")
         .bind(user_identifier).bind(token_hash.as_slice()).fetch_optional(&mut *transaction).await?.ok_or_else(invalid_confirmation)?;
     let updated = sqlx::query("UPDATE users SET password = $1, token_version = token_version + 1 WHERE id = $2 AND token_version = $3 AND is_enabled AND email_verified_at IS NOT NULL")
         .bind(pending.get::<String, _>("new_password_hash")).bind(user_identifier).bind(pending.get::<i64, _>("token_version"))

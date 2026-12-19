@@ -146,10 +146,12 @@ pub async fn update_profile(
         ));
     }
 
+    let mut transaction = state.pool.begin().await?;
+    super::session::lock_account_session(&mut transaction, &auth_user).await?;
     let current =
         sqlx::query("SELECT nickname, phone_number, bio, avatar FROM users WHERE id = $1")
             .bind(auth_user.user_id)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *transaction)
             .await?;
 
     let nickname = match request.nickname {
@@ -196,8 +198,9 @@ pub async fn update_profile(
     .bind(bio)
     .bind(avatar)
     .bind(auth_user.user_id)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await?;
+    transaction.commit().await?;
 
     respond_with_full_user(
         &state,

@@ -75,6 +75,9 @@ pub(crate) async fn remove_member(
     let username = crate::user::normalize_username(&username)?;
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    authenticated_user
+        .require_active_session(&mut *transaction)
+        .await?;
     if lock_room(&mut transaction, room_id).await? {
         return Err(ErrorResponse::Conflict(
             "End-to-end room membership is fixed.".to_string(),
@@ -142,6 +145,9 @@ pub(crate) async fn appoint_administrator(
     let username = crate::user::normalize_username(&username)?;
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    authenticated_user
+        .require_active_session(&mut *transaction)
+        .await?;
     if lock_room(&mut transaction, room_id).await? {
         return Err(ErrorResponse::Conflict(
             "End-to-end room membership is fixed.".to_string(),

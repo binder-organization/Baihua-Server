@@ -20,6 +20,8 @@ pub struct GetMessagesQuery {
     pub before: Option<Uuid>,
     pub after: Option<Uuid>,
     pub message_id: Option<Uuid>,
+    pub after_sequence: Option<i64>,
+    pub through_sequence: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -161,7 +163,7 @@ impl NewMessage {
         &self,
         state: &ServerState,
         transaction: &mut Transaction<'_, Postgres>,
-    ) -> Result<(), ErrorResponse> {
+    ) -> Result<i64, ErrorResponse> {
         let vault = managed::room_vault(state, transaction, self.room_id).await?;
         let (envelope, content, system_event, quote, position, emoji) = if let Some(vault) = vault {
             let envelope = vault
@@ -185,14 +187,14 @@ impl NewMessage {
                 self.payload.sticker_emoji.as_deref(),
             )
         };
-        sqlx::query(
+        let sequence = sqlx::query_scalar(
             "INSERT INTO messages (id, room_id, sender_id, created_at, content, system_event, quote,
                                    sticker_kind, sticker_target_id, sticker_position, sticker_emoji, managed_payload)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING room_sequence",
         ).bind(self.id).bind(self.room_id).bind(self.author_id).bind(self.created_at)
             .bind(content).bind(system_event).bind(quote).bind(self.sticker_kind).bind(self.sticker_target_id)
-            .bind(position).bind(emoji).bind(envelope).execute(&mut **transaction).await?;
-        Ok(())
+            .bind(position).bind(emoji).bind(envelope).fetch_one(&mut **transaction).await?;
+        Ok(sequence)
     }
 }
 
@@ -228,11 +230,46 @@ pub async fn get_messages(
         ));
     }
 
+    let through_sequence = if let Some(after) = params.after_sequence {
+        if after < 0
+            || params.before.is_some()
+            || params.after.is_some()
+            || params.message_id.is_some()
+        {
+            return Err(ErrorResponse::Validation(
+                "Invalid sequence cursor.".to_string(),
+            ));
+        }
+        let watermark: i64 =
+            sqlx::query_scalar("SELECT next_event_sequence - 1 FROM rooms WHERE id = $1")
+                .bind(room_id)
+                .fetch_one(&state.pool)
+                .await?;
+        let through = params.through_sequence.unwrap_or(watermark);
+        if through < after || through > watermark {
+            return Err(ErrorResponse::Validation(
+                "Invalid sequence upper bound.".to_string(),
+            ));
+        }
+        Some(through)
+    } else {
+        if params.through_sequence.is_some() {
+            return Err(ErrorResponse::Validation(
+                "Through sequence requires after sequence.".to_string(),
+            ));
+        }
+        None
+    };
     // Keep cursor order stable when multiple messages have the same timestamp.
     let (comparison, order) = if params.after.is_some() {
         (">", "ASC")
     } else {
         ("<", "DESC")
+    };
+    let ordering = if through_sequence.is_some() {
+        "messages.room_sequence ASC".to_string()
+    } else {
+        format!("messages.created_at {order}, messages.id {order}")
     };
     let rows = sqlx::query(&format!(
         "SELECT messages.id, messages.room_id, users.username AS sender_username,
@@ -269,9 +306,10 @@ pub async fn get_messages(
            AND ($3::UUID IS NULL OR (messages.created_at, messages.id) {comparison}
                (SELECT created_at, id FROM messages WHERE id = $3 AND room_id = $1))
            AND ($5::UUID IS NULL OR messages.id = $5)
-         ORDER BY messages.created_at {order}, messages.id {order} LIMIT $4",
+         AND ($6::BIGINT IS NULL OR (messages.room_sequence > $6 AND messages.room_sequence <= $7))
+         ORDER BY {ordering} LIMIT $4",
     )).bind(room_id).bind(auth_user.user_id).bind(params.before.or(params.after))
-        .bind(limit + 1).bind(params.message_id).fetch_all(&state.pool).await?;
+        .bind(limit + 1).bind(params.message_id).bind(params.after_sequence).bind(through_sequence).fetch_all(&state.pool).await?;
 
     let has_more = rows.len() > limit as usize;
     let visible = rows.iter().take(limit as usize);
@@ -394,13 +432,18 @@ pub async fn get_messages(
         None
     };
 
+    let mut data = json!({"messages": messages, "has_more": has_more, "next_cursor": next_cursor});
+    if let Some(through) = through_sequence {
+        data["through_sequence"] = json!(through);
+        data["next_sequence"] = json!(if has_more {
+            rows[limit as usize - 1].get::<i64, _>("room_sequence")
+        } else {
+            through
+        });
+    }
     Ok(StandardResponse::success(
         StatusCode::OK,
         "Messages retrieved successfully.".to_string(),
-        json!({
-            "messages": messages,
-            "has_more": has_more,
-            "next_cursor": next_cursor,
-        }),
+        data,
     ))
 }

@@ -64,7 +64,7 @@ class TestUsername:
         assert room.status_code == 201, room.text
         room_identifier = room.json()["data"]["id"]
         accept_room_invitations(session, base_url, room.json()["data"]["invitations"])
-        socket = websocket.create_connection(f"{base_url.replace('http', 'ws')}/websocket", header=authorization(token), timeout=5)
+        socket = websocket.create_connection(f"{base_url.replace('http', 'ws')}/websocket", header=authorization(token), suppress_origin=True, timeout=5)
         try:
             assert json.loads(socket.recv())["data"]["username"] == user["username"]
             socket.send(json.dumps({"type": "send_message", "data": {"room_id": room_identifier, "content": "Before rename"}}))

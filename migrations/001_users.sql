@@ -72,17 +72,122 @@ CREATE INDEX email_verification_sends_recent
 
 CREATE INDEX email_verification_sends_expiration ON email_verification_sends (sent_at);
 
+CREATE TABLE login_devices (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    display_name TEXT,
+    created_at TIMESTAMPTZ NOT NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    UNIQUE (id, user_id),
+    CHECK (display_name IS NULL OR (
+        char_length(display_name) BETWEEN 1 AND 100
+        AND display_name !~ '^[[:space:]]*$'
+        AND display_name !~ '[[:cntrl:]]'
+    )),
+    CHECK (last_seen_at >= created_at),
+    CHECK (revoked_at IS NULL OR revoked_at >= created_at)
+);
+
+CREATE INDEX login_devices_account
+    ON login_devices (user_id, created_at DESC, id DESC);
+
 CREATE TABLE user_sessions (
     id UUID PRIMARY KEY,
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    device_name TEXT CHECK (device_name IS NULL OR char_length(device_name) BETWEEN 1 AND 100),
+    device_id UUID NOT NULL,
+    token_version BIGINT NOT NULL CHECK (token_version >= 0),
+    credential_transport TEXT NOT NULL CHECK (credential_transport IN ('native', 'browser')),
     created_at TIMESTAMPTZ NOT NULL,
+    last_used_at TIMESTAMPTZ NOT NULL,
+    idle_expires_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
-    CHECK (expires_at > created_at)
+    revoked_at TIMESTAMPTZ,
+    revocation_reason TEXT CHECK (revocation_reason IN (
+        'logout_current', 'session_revoked', 'device_revoked',
+        'account_revoked', 'replaced', 'refresh_reused', 'expired'
+    )),
+    FOREIGN KEY (device_id, user_id)
+        REFERENCES login_devices(id, user_id) ON DELETE CASCADE,
+    CHECK (expires_at > created_at),
+    CHECK (last_used_at >= created_at AND last_used_at < expires_at),
+    CHECK (idle_expires_at > last_used_at AND idle_expires_at <= expires_at),
+    CHECK ((revoked_at IS NULL) = (revocation_reason IS NULL)),
+    CHECK (revoked_at IS NULL OR revoked_at >= created_at)
 );
 
-CREATE INDEX user_sessions_account ON user_sessions (user_id, created_at DESC, id DESC);
+CREATE UNIQUE INDEX user_sessions_open_device
+    ON user_sessions (device_id) WHERE revoked_at IS NULL;
+CREATE INDEX user_sessions_account
+    ON user_sessions (user_id, created_at DESC, id DESC);
 CREATE INDEX user_sessions_expiration ON user_sessions (expires_at);
+CREATE INDEX user_sessions_idle_expiration
+    ON user_sessions (idle_expires_at) WHERE revoked_at IS NULL;
+
+CREATE TABLE session_access_tokens (
+    id UUID PRIMARY KEY,
+    session_id UUID NOT NULL REFERENCES user_sessions(id) ON DELETE CASCADE,
+    token_digest BYTEA NOT NULL UNIQUE CHECK (octet_length(token_digest) = 32),
+    generation BIGINT NOT NULL CHECK (generation >= 0),
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    UNIQUE (session_id, generation),
+    CHECK (expires_at > created_at),
+    CHECK (revoked_at IS NULL OR revoked_at >= created_at)
+);
+
+CREATE INDEX session_access_tokens_session ON session_access_tokens (session_id);
+CREATE INDEX session_access_tokens_expiration ON session_access_tokens (expires_at);
+
+CREATE TABLE session_refresh_tokens (
+    id UUID PRIMARY KEY,
+    session_id UUID NOT NULL REFERENCES user_sessions(id) ON DELETE CASCADE,
+    token_digest BYTEA NOT NULL UNIQUE CHECK (octet_length(token_digest) = 32),
+    generation BIGINT NOT NULL CHECK (generation >= 0),
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    consumed_request_identifier UUID,
+    revoked_at TIMESTAMPTZ,
+    successor_id UUID UNIQUE,
+    successor_generation BIGINT GENERATED ALWAYS AS (generation + 1) STORED,
+    UNIQUE (session_id, generation),
+    UNIQUE (session_id, id, generation),
+    UNIQUE (session_id, id),
+    UNIQUE (session_id, consumed_request_identifier),
+    FOREIGN KEY (session_id, successor_id, successor_generation)
+        REFERENCES session_refresh_tokens(session_id, id, generation)
+        DEFERRABLE INITIALLY DEFERRED,
+    CHECK (expires_at > created_at),
+    CHECK (consumed_at IS NULL OR consumed_at >= created_at),
+    CHECK (revoked_at IS NULL OR revoked_at >= created_at),
+    CHECK ((consumed_at IS NULL) = (successor_id IS NULL)),
+    CHECK ((consumed_at IS NULL) = (consumed_request_identifier IS NULL)),
+    CHECK (successor_id IS NULL OR successor_id <> id)
+);
+
+CREATE UNIQUE INDEX session_refresh_tokens_current
+    ON session_refresh_tokens (session_id)
+    WHERE consumed_at IS NULL AND revoked_at IS NULL;
+CREATE INDEX session_refresh_tokens_session ON session_refresh_tokens (session_id);
+
+CREATE TABLE session_refresh_retries (
+    session_id UUID NOT NULL,
+    refresh_token_id UUID NOT NULL UNIQUE,
+    request_identifier UUID NOT NULL,
+    encryption_key_identifier TEXT NOT NULL,
+    nonce BYTEA NOT NULL CHECK (octet_length(nonce) = 12),
+    response_ciphertext BYTEA NOT NULL CHECK (octet_length(response_ciphertext) > 16),
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (session_id, request_identifier),
+    UNIQUE (encryption_key_identifier, nonce),
+    FOREIGN KEY (session_id, refresh_token_id)
+        REFERENCES session_refresh_tokens(session_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX session_refresh_retries_expiration
+    ON session_refresh_retries (expires_at);
 
 CREATE TABLE password_change_requests (
     user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -95,16 +200,30 @@ CREATE TABLE password_change_requests (
 
 CREATE INDEX password_change_requests_expiration ON password_change_requests (expires_at);
 
+CREATE FUNCTION revoke_session_credentials() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE session_access_tokens SET revoked_at = NEW.revoked_at WHERE session_id = NEW.id AND revoked_at IS NULL;
+    UPDATE session_refresh_tokens SET revoked_at = NEW.revoked_at WHERE session_id = NEW.id AND revoked_at IS NULL;
+    DELETE FROM session_refresh_retries WHERE session_id = NEW.id;
+    DELETE FROM password_change_requests WHERE session_id = NEW.id;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER revoke_session_credentials AFTER UPDATE OF revoked_at ON user_sessions
+    FOR EACH ROW WHEN (OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL)
+    EXECUTE FUNCTION revoke_session_credentials();
+
 CREATE FUNCTION invalidate_account_sessions() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM user_sessions WHERE user_id = NEW.id;
+    UPDATE user_sessions SET revoked_at = clock_timestamp(), revocation_reason = 'account_revoked' WHERE user_id = NEW.id AND revoked_at IS NULL;
     DELETE FROM password_change_requests WHERE user_id = NEW.id;
     RETURN NEW;
 END;
 $$;
 
-CREATE TRIGGER invalidate_account_sessions AFTER UPDATE OF token_version ON users
-    FOR EACH ROW WHEN (OLD.token_version IS DISTINCT FROM NEW.token_version)
+CREATE TRIGGER invalidate_account_sessions AFTER UPDATE OF token_version, is_enabled ON users
+    FOR EACH ROW WHEN (OLD.token_version IS DISTINCT FROM NEW.token_version OR (OLD.is_enabled AND NOT NEW.is_enabled))
     EXECUTE FUNCTION invalidate_account_sessions();
 
 CREATE SEQUENCE encryption_device_directory_version;

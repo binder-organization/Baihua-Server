@@ -53,9 +53,10 @@ def _register_and_login(
 # ── WebSocket helpers ──────────────────────────────────────────────
 
 def _ws_connect(ws_base: str, token: str, timeout: int = 10) -> websocket.WebSocket:
-    """Create a WebSocket connection with JWT token in Authorization header."""
+    """Create a WebSocket connection with access token in Authorization header."""
     return websocket.create_connection(
         f"{ws_base}/websocket",
+        suppress_origin=True,
         header={"authorization": f"Bearer {token}"},
         timeout=timeout,
     )

@@ -179,6 +179,7 @@ async fn process_avatar_field(
         .map_err(upload_retry_error)?
         .get::<Option<String>, _>("avatar");
 
+    auth_user.require_active_session(&mut *transaction).await?;
     let old_filename = previous_avatar
         .as_deref()
         .and_then(|avatar| avatar.strip_prefix(AVATAR_URL_PREFIX))

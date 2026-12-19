@@ -5,16 +5,16 @@ use crate::middleware::authenticate::AuthenticatedUser;
 use axum::Extension;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use std::sync::Arc;
 use tracing::info;
 
-// Log the caller out of every device by bumping token_version so that all
-// previously issued JWTs fail the version check.
+// Account-wide revocation closes all sessions while retaining login devices.
 pub async fn logout(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
-) -> Result<StandardResponse, ErrorResponse> {
+) -> Result<Response, ErrorResponse> {
     let mut transaction = state.pool.begin().await?;
     super::session::lock_account_session(&mut transaction, &auth_user).await?;
     sqlx::query("UPDATE users SET token_version = token_version + 1 WHERE id = $1")
@@ -29,9 +29,15 @@ pub async fn logout(
 
     info!("User {} logged out of all devices.", auth_user.user_id);
 
-    Ok(StandardResponse::success(
+    let response = StandardResponse::success(
         StatusCode::OK,
         "Logged out successfully.".to_string(),
         json!(null),
-    ))
+    )
+    .into_response();
+    Ok(if auth_user.credential_transport == "browser" {
+        super::session::clear_session_cookies(response)
+    } else {
+        response
+    })
 }

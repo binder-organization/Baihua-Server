@@ -87,7 +87,7 @@ pub(crate) async fn lock_active_user(
     user_id: Uuid,
 ) -> Result<String, ErrorResponse> {
     sqlx::query_scalar(
-        "SELECT username FROM users WHERE id = $1 AND is_enabled AND email_verified_at IS NOT NULL FOR KEY SHARE",
+        "SELECT username FROM users WHERE id = $1 AND is_enabled AND email_verified_at IS NOT NULL FOR SHARE",
     ).bind(user_id).fetch_optional(&mut **transaction).await?
         .ok_or_else(|| ErrorResponse::Authentication("Account is unavailable.".to_string()))
 }
@@ -156,7 +156,7 @@ async fn require_visible_message(
            AND (rooms.history_visibility = 'all' OR
                 (messages.created_at >= room_members.joined_at AND
                  (target.id IS NULL OR target.created_at >= room_members.joined_at)))
-         FOR KEY SHARE OF messages",
+         FOR SHARE OF messages",
     )
     .bind(message_id)
     .bind(room_id)
@@ -205,10 +205,10 @@ pub(crate) async fn record_room_event(
         None,
     );
     message.payload.system_event = Some(event.clone());
-    message.insert(state, transaction).await?;
+    let room_sequence = message.insert(state, transaction).await?;
     Ok(json!({"type": "new_message", "data": {
         "id": message_id, "room_id": room_id, "sender_username": username,
-        "content": content, "created_at": created_at.to_rfc3339(), "system_event": event,
+        "content": content, "created_at": created_at.to_rfc3339(), "system_event": event, "room_sequence": room_sequence,
     }})
     .to_string())
 }

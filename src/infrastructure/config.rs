@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,8 +91,22 @@ pub struct UserConfiguration {
     pub minimum_username_length: u32,
     #[serde(default = "default_maximum_username_length")]
     pub maximum_username_length: u32,
-    #[serde(default = "default_jsonwebtoken_expiration_hours")]
-    pub jsonwebtoken_expiration_hours: u32,
+    #[serde(default = "default_access_token_lifetime_seconds")]
+    pub access_token_lifetime_seconds: u32,
+    #[serde(default = "default_session_idle_lifetime_seconds")]
+    pub session_idle_lifetime_seconds: u32,
+    #[serde(default = "default_session_absolute_lifetime_seconds")]
+    pub session_absolute_lifetime_seconds: u32,
+    #[serde(default = "default_refresh_retry_window_seconds")]
+    pub refresh_retry_window_seconds: u32,
+    #[serde(default = "default_access_token_retention_seconds")]
+    pub access_token_retention_seconds: u32,
+    #[serde(default = "default_expired_session_retention_seconds")]
+    pub expired_session_retention_seconds: u32,
+    #[serde(default = "default_maximum_login_devices")]
+    pub maximum_login_devices: u32,
+    #[serde(default = "default_refresh_minimum_interval_seconds")]
+    pub refresh_minimum_interval_seconds: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -410,8 +424,29 @@ fn default_username_length() -> u32 {
 fn default_maximum_username_length() -> u32 {
     40
 }
-fn default_jsonwebtoken_expiration_hours() -> u32 {
-    24
+fn default_access_token_lifetime_seconds() -> u32 {
+    900
+}
+fn default_session_idle_lifetime_seconds() -> u32 {
+    2592000
+}
+fn default_session_absolute_lifetime_seconds() -> u32 {
+    7776000
+}
+fn default_refresh_retry_window_seconds() -> u32 {
+    60
+}
+fn default_access_token_retention_seconds() -> u32 {
+    86400
+}
+fn default_expired_session_retention_seconds() -> u32 {
+    86400
+}
+fn default_maximum_login_devices() -> u32 {
+    20
+}
+fn default_refresh_minimum_interval_seconds() -> u32 {
+    10
 }
 fn default_database_transport_security() -> String {
     "verify-full".to_string()
@@ -438,7 +473,7 @@ fn default_message_rate_window_secs() -> u64 {
     10
 }
 fn default_token_revalidate_interval_secs() -> u64 {
-    600
+    60
 }
 fn default_room_request_message_max_bytes() -> u32 {
     500
@@ -517,7 +552,14 @@ impl Default for ServerConfiguration {
             user: UserConfiguration {
                 minimum_username_length: default_username_length(),
                 maximum_username_length: default_maximum_username_length(),
-                jsonwebtoken_expiration_hours: default_jsonwebtoken_expiration_hours(),
+                access_token_lifetime_seconds: default_access_token_lifetime_seconds(),
+                session_idle_lifetime_seconds: default_session_idle_lifetime_seconds(),
+                session_absolute_lifetime_seconds: default_session_absolute_lifetime_seconds(),
+                refresh_retry_window_seconds: default_refresh_retry_window_seconds(),
+                access_token_retention_seconds: default_access_token_retention_seconds(),
+                expired_session_retention_seconds: default_expired_session_retention_seconds(),
+                maximum_login_devices: default_maximum_login_devices(),
+                refresh_minimum_interval_seconds: default_refresh_minimum_interval_seconds(),
             },
             email_verification: EmailVerificationConfiguration::default(),
             rate_limit: RateLimitConfiguration::default(),
@@ -637,12 +679,15 @@ minimum_username_length = 3
 # Must be at least 1 and must not be less than minimum_username_length.
 maximum_username_length = 40
 
-# The number of hours after which a issued JWT token expires. The user
-# must re-authenticate to obtain a new token after expiration. When
-# omitted, defaults to 24.
-#
-# Must be greater than 0.
-jsonwebtoken_expiration_hours = 24
+# Session lifetimes and retention periods in seconds.
+access_token_lifetime_seconds = 900
+session_idle_lifetime_seconds = 2592000
+session_absolute_lifetime_seconds = 7776000
+refresh_retry_window_seconds = 60
+access_token_retention_seconds = 86400
+expired_session_retention_seconds = 86400
+maximum_login_devices = 20
+refresh_minimum_interval_seconds = 10
 
 # Passwords use Argon2id with bounded memory and computation.
 # New passwords require at least 15 characters and at most 1024 bytes.
@@ -709,9 +754,9 @@ message_rate_limit = 30
 # When omitted, defaults to 10.
 message_rate_window_secs = 10
 
-# Interval (in seconds) between JWT token re-validation checks for an
-# active WebSocket connection. When omitted, defaults to 600 (10 min).
-token_revalidate_interval_secs = 600
+# Interval in seconds between access token checks for an active
+# WebSocket connection. When omitted, defaults to 60.
+token_revalidate_interval_secs = 60
 
 # Time allowed for an encrypted chat partner to reconnect after disconnecting.
 # When omitted, defaults to 30 seconds. Must be greater than 0.
@@ -719,8 +764,8 @@ token_revalidate_interval_secs = 600
 # List of browser origins allowed to open a WebSocket connection. When a
 # browser sends an Origin header that is not in this list, the upgrade is
 # rejected with a 403. Non-browser clients (which send no Origin header)
-# are always allowed. When empty, the check is disabled. Set this in
-# production to prevent cross-site WebSocket hijacking.
+# can authenticate using an authorization header. An empty list disallows
+# browser origins. Configure exact origins to enable browser authentication.
 allowed_origins = []
 
 # ---- Room Requests ----
@@ -878,8 +923,19 @@ maximum_total_download_mibps = 512
         if self.user.minimum_username_length == 0 || self.user.maximum_username_length == 0 {
             bail!("The minimum or maximum value of the username length cannot be 0.");
         }
-        if self.user.jsonwebtoken_expiration_hours == 0 {
-            bail!("The jsonwebtoken expiration hours cannot be 0.");
+        if self.user.access_token_lifetime_seconds == 0
+            || self.user.session_idle_lifetime_seconds == 0
+            || self.user.session_absolute_lifetime_seconds == 0
+            || self.user.refresh_retry_window_seconds == 0
+            || self.user.access_token_retention_seconds == 0
+            || self.user.expired_session_retention_seconds == 0
+            || self.user.maximum_login_devices == 0
+            || self.user.refresh_minimum_interval_seconds == 0
+            || self.user.access_token_lifetime_seconds > self.user.session_idle_lifetime_seconds
+            || self.user.session_idle_lifetime_seconds > self.user.session_absolute_lifetime_seconds
+            || self.user.refresh_minimum_interval_seconds >= self.user.access_token_lifetime_seconds
+        {
+            bail!("Invalid session lifecycle configuration.");
         }
 
         if self.rate_limit.login_max_requests == 0 {
@@ -903,6 +959,21 @@ maximum_total_download_mibps = 512
         }
         if self.websocket.message_rate_window_secs == 0 {
             bail!("The WebSocket message rate window cannot be 0.");
+        }
+        for origin in &self.websocket.allowed_origins {
+            let uri: axum::http::Uri = origin.parse().context("Invalid browser origin.")?;
+            let scheme = uri.scheme_str().unwrap_or_default();
+            let authority = uri
+                .authority()
+                .map(|value| value.as_str())
+                .unwrap_or_default();
+            if !matches!(scheme, "http" | "https")
+                || authority.is_empty()
+                || authority.contains('@')
+                || origin != &format!("{scheme}://{authority}")
+            {
+                bail!("Browser origins must contain an exact scheme, host and optional port.");
+            }
         }
         if self.websocket.token_revalidate_interval_secs == 0 {
             bail!("The WebSocket token revalidate interval cannot be 0.");

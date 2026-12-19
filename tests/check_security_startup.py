@@ -15,7 +15,7 @@ def run():
         test_run.start_database()
         test_run.start_container_mail()
         scenarios = (
-            ("short token secret", {"JWT_SECRET": "a"}, "at least 32 bytes"),
+            ("short token secret", {"BAIHUA_SESSION_RETRY_ENCRYPTION_KEY": "a"}, "32 hexadecimal bytes"),
             ("automatic DB fallback", {"POSTGRES_TRANSPORT_SECURITY": "prefer"},
              "DB transport security must be"),
             ("encrypted DB required", {"POSTGRES_TRANSPORT_SECURITY": "require"},

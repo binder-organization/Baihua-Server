@@ -1,11 +1,11 @@
 use crate::ServerState;
-use crate::authenticate::jsonwebtoken::{Claims, extract_token_from_header, validate_token};
+use crate::authenticate::{AuthenticatedUser, authenticate_token, extract_token_from_header};
 use crate::chat::is_room_member;
 use crate::common::error::ErrorResponse;
 use crate::user::find_user_by_id;
-use crate::user::session::require_active_session;
+use crate::user::session::{WEBSOCKET_COOKIE, cookie};
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use chrono::Utc;
@@ -17,7 +17,7 @@ use std::time::Instant;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Duration, interval, timeout};
-use tracing::{error, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 const OUTGOING_QUEUE_CAPACITY: usize = 128;
@@ -55,72 +55,53 @@ const WS_ENCRYPT_READY: &str = "encrypt_ready";
 const WS_ENCRYPT_MESSAGE: &str = "encrypt_message";
 const WS_ENCRYPT_LEAVE: &str = "encrypt_leave";
 
-fn extract_ws_token(headers: &HeaderMap) -> Result<String, ErrorResponse> {
-    let auth_value = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| {
-            ErrorResponse::Authentication("Missing Authorization header.".to_string())
-        })?;
-    let token = extract_token_from_header(auth_value)?;
-    Ok(token.to_string())
-}
-
-// HTTP handler that upgrades to WebSocket after JWT validation.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     State(state): State<Arc<ServerState>>,
 ) -> Result<impl IntoResponse, ErrorResponse> {
-    // Reject browser-originated upgrades whose Origin is not allowlisted.
-    // Non-browser clients (CLI, native apps) send no Origin header and are
-    // always allowed.
-    if let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) {
-        let allowed = &state.configuration.websocket.allowed_origins;
-        if !allowed.is_empty()
-            && !allowed
-                .iter()
-                .any(|allowed_origin| allowed_origin == origin)
-        {
+    let origin = headers.get("origin");
+    let cookie_token = cookie(&headers, WEBSOCKET_COOKIE, "ACCESS_TOKEN_INVALID")?;
+    if origin.is_some() || cookie_token.is_some() {
+        let allowed = origin
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| {
+                !origin.is_empty()
+                    && origin != "null"
+                    && state
+                        .configuration
+                        .websocket
+                        .allowed_origins
+                        .iter()
+                        .any(|allowed| allowed == origin)
+            });
+        if !allowed {
             return Err(ErrorResponse::Forbidden(
                 "Origin is not allowed.".to_string(),
             ));
         }
     }
-
-    let token = extract_ws_token(&headers)?;
-    let claims = validate_token(&token, &state.jwt_secret)?;
-
-    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| {
-        error!("JWT sub claim is not a valid UUID: {}", claims.sub);
-        ErrorResponse::Authentication("Invalid token.".to_string())
-    })?;
-
-    let user = find_user_by_id(user_id, &state.pool)
+    if headers.get_all("authorization").iter().count() > 1 {
+        return Err(ErrorResponse::Credential("ACCESS_TOKEN_INVALID"));
+    }
+    let (token, transport) = match (headers.get("authorization"), cookie_token) {
+        (Some(header), None) => (
+            extract_token_from_header(
+                header
+                    .to_str()
+                    .map_err(|_| ErrorResponse::Credential("ACCESS_TOKEN_INVALID"))?,
+            )?
+            .to_string(),
+            "native",
+        ),
+        (None, Some(cookie)) => (cookie, "browser"),
+        _ => return Err(ErrorResponse::Credential("ACCESS_TOKEN_INVALID")),
+    };
+    let claims = authenticate_token(&state.pool, &token, Some(transport)).await?;
+    let user = find_user_by_id(claims.user_id, &state.pool)
         .await?
-        .ok_or_else(|| ErrorResponse::Authentication("User not found or disabled.".to_string()))?;
-
-    if !user.is_enabled || user.email_verified_at.is_none() {
-        return Err(ErrorResponse::Authentication(
-            "User account is disabled.".to_string(),
-        ));
-    }
-
-    if claims.token_version != user.token_version {
-        return Err(ErrorResponse::Authentication(
-            "Session expired. Please reconnect.".to_string(),
-        ));
-    }
-
-    require_active_session(
-        &state.pool,
-        user.id,
-        claims.session_id,
-        claims.token_version,
-    )
-    .await?;
-
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user, token, claims)))
+        .ok_or(ErrorResponse::Credential("ACCESS_TOKEN_INVALID"))?;
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user, claims)))
 }
 
 // Main WebSocket lifecycle handler.
@@ -128,8 +109,7 @@ async fn handle_socket(
     socket: WebSocket,
     state: Arc<ServerState>,
     user: crate::user::User,
-    token: String,
-    claims: Claims,
+    mut claims: AuthenticatedUser,
 ) {
     let manager = &state.connection_manager;
 
@@ -146,15 +126,7 @@ async fn handle_socket(
     let mut session_revocations = manager.session_revocation_notification();
 
     // Close the gap between upgrade authentication and revocation subscription.
-    if require_active_session(
-        &state.pool,
-        user.id,
-        claims.session_id,
-        claims.token_version,
-    )
-    .await
-    .is_err()
-    {
+    if claims.require_active_session(&state.pool).await.is_err() {
         return;
     }
 
@@ -210,12 +182,17 @@ async fn handle_socket(
         );
     }
 
+    let watermarks = match sqlx::query_as::<_, (Uuid, i64)>("SELECT id, next_event_sequence - 1 FROM rooms WHERE id = ANY($1)").bind(&user_room_ids).fetch_all(&state.pool).await {
+        Ok(rows) => rows.into_iter().map(|(room_id, through_sequence)| json!({"room_id": room_id, "through_sequence": through_sequence})).collect::<Vec<_>>(),
+        Err(_) => return,
+    };
     // Send a "connected" confirmation.
     let connected_msg = json!({
         "type": "connected",
         "data": {
             "username": user.username,
             "rooms": user_room_ids,
+            "room_watermarks": watermarks,
         }
     })
     .to_string();
@@ -239,9 +216,11 @@ async fn handle_socket(
     re_validate.tick().await; // skip the immediate first tick
 
     // The token deadline also applies when a connection receives messages without sending any.
-    let remaining_seconds =
-        u64::try_from(claims.exp.saturating_sub(Utc::now().timestamp())).unwrap_or_default();
-    let expiration = tokio::time::sleep(Duration::from_secs(remaining_seconds));
+    let expiration = tokio::time::sleep(
+        (claims.expires_at - Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    );
     tokio::pin!(expiration);
 
     // Main event loop
@@ -249,11 +228,13 @@ async fn handle_socket(
         tokio::select! {
             _ = outgoing.overflow.notified() => break,
             _ = &mut expiration => {
-                let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
+                let failure = claims.require_active_session(&state.pool).await.err().unwrap_or(ErrorResponse::Credential("ACCESS_TOKEN_EXPIRED"));
+                close_for_authentication(&mut ws_sender, failure).await;
                 break;
             }
 
             queued = message_receiver.recv() => {
+                if let Err(failure) = claims.require_active_session(&state.pool).await { close_for_authentication(&mut ws_sender, failure).await; break; }
                 let Some(queued) = queued else { break; };
                 match queued {
                     OutgoingMessage::Direct(text) => {
@@ -319,7 +300,27 @@ async fn handle_socket(
                             if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
                         } else {
                             msg_timestamps.push_back(now);
-                            match handle_incoming(&state, &user, &token, &text).await {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                                && value.get("type").and_then(|value| value.as_str()) == Some("reauthenticate") {
+                                if let Err(failure) = claims.require_active_session(&state.pool).await { close_for_authentication(&mut ws_sender, failure).await; break; }
+                                let next = authenticate_token(&state.pool, value["data"]["access_token"].as_str().unwrap_or_default(), Some(&claims.credential_transport)).await;
+                                match next {
+                                    Ok(next) if next.session_id == claims.session_id && next.user_id == claims.user_id && next.device_id == claims.device_id && next.generation >= claims.generation => {
+                                        claims = next;
+                                        expiration.as_mut().reset(tokio::time::Instant::now() + (claims.expires_at - Utc::now()).to_std().unwrap_or_default());
+                                        let acknowledgment = json!({"type":"reauthenticated","data":{"access_token_expires_at":claims.expires_at,"refresh_generation":claims.generation}}).to_string();
+                                        if outgoing.sender.try_send(OutgoingMessage::Direct(acknowledgment)).is_err() { break; }
+                                    }
+                                    Ok(next) if next.session_id == claims.session_id => {
+                                        let event = json!({"type":"error","data":{"code":"CONFLICT_ERROR","reason":"STALE_ACCESS_TOKEN","message":"Stale access token."}}).to_string();
+                                        if outgoing.sender.try_send(OutgoingMessage::Direct(event)).is_err() { break; }
+                                    }
+                                    Ok(_) => { close_for_authentication(&mut ws_sender, ErrorResponse::Credential("ACCESS_TOKEN_INVALID")).await; break; }
+                                    Err(failure) => { close_for_authentication(&mut ws_sender, failure).await; break; }
+                                }
+                                continue;
+                            }
+                            match handle_incoming(&state, &user, &claims, &text).await {
                                 Ok(Some(response)) => {
                                     if outgoing.sender.try_send(OutgoingMessage::Direct(response)).is_err() { break; }
                                 }
@@ -329,9 +330,8 @@ async fn handle_socket(
                                         "type": WS_ERROR,
                                         "data": { "message": error.to_string() }
                                     }).to_string();
-                                    if matches!(error, ErrorResponse::Authentication(_)) {
-                                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(err_msg.into()))).await;
-                                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
+                                    if matches!(error, ErrorResponse::Authentication(_) | ErrorResponse::Credential(_)) {
+                                        close_for_authentication(&mut ws_sender, error).await;
                                         break;
                                     }
                                     if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
@@ -351,38 +351,7 @@ async fn handle_socket(
             }
 
             _ = re_validate.tick() => {
-                let claims = match validate_token(&token, &state.jwt_secret) {
-                    Ok(claims) => claims,
-                    Err(_) => {
-                        let err_msg = json!({
-                            "type": WS_ERROR,
-                            "data": { "message": "Token expired. Please reconnect." }
-                        }).to_string();
-                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(err_msg.into()))).await;
-                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
-                        break;
-                    }
-                };
-                match require_active_session(&state.pool, user.id, claims.session_id, claims.token_version).await {
-                    Ok(()) => {}
-                    Err(ErrorResponse::Authentication(_)) => {
-                        let err_msg = json!({
-                            "type": WS_ERROR,
-                            "data": { "message": "Session expired. Please reconnect." }
-                        }).to_string();
-                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(err_msg.into()))).await;
-                        let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
-                        break;
-                    }
-                    Err(error) => {
-                        error!("Re-validation DB error for user {}: {}", user.id, error);
-                        let err_msg = json!({
-                            "type": WS_ERROR,
-                            "data": { "message": "Internal server error. Will retry." }
-                        }).to_string();
-                        if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
-                    }
-                }
+                if let Err(failure) = claims.require_active_session(&state.pool).await { close_for_authentication(&mut ws_sender, failure).await; break; }
             }
 
             _ = shutdown_rx.recv() => {
@@ -391,18 +360,15 @@ async fn handle_socket(
             }
             revoked = user_revocation_rx.recv() => {
                 if !matches!(revoked, Ok(revoked_user_id) if revoked_user_id != user.id)
-                    && require_active_session(&state.pool, user.id, claims.session_id, claims.token_version).await.is_err() {
-                    let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
+                    && let Err(failure) = claims.require_active_session(&state.pool).await {
+                    close_for_authentication(&mut ws_sender, failure).await;
                     break;
                 }
             }
             revoked = session_revocations.recv() => {
-                let close = match revoked {
-                    Ok(session_identifier) => session_identifier == claims.session_id,
-                    Err(_) => require_active_session(&state.pool, user.id, claims.session_id, claims.token_version).await.is_err(),
-                };
-                if close {
-                    let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
+                if !matches!(revoked, Ok(session_identifier) if session_identifier != claims.session_id)
+                    && let Err(failure) = claims.require_active_session(&state.pool).await {
+                    close_for_authentication(&mut ws_sender, failure).await;
                     break;
                 }
             }
@@ -515,10 +481,10 @@ fn is_own_typing_indicator(message: &str, username: &str) -> bool {
 async fn handle_incoming(
     state: &Arc<ServerState>,
     user: &crate::user::User,
-    token: &str,
+    claims: &AuthenticatedUser,
     text: &str,
 ) -> Result<Option<String>, ErrorResponse> {
-    let claims = validate_socket_session(state, user, token).await?;
+    claims.require_active_session(&state.pool).await?;
 
     let value: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| ErrorResponse::Json(format!("Invalid WS message JSON: {}", error)))?;
@@ -587,13 +553,7 @@ async fn handle_incoming(
             // Order message writes with room membership changes and account deletion.
             let mut transaction = state.pool.begin().await?;
             crate::chat::lock_active_user(&mut transaction, user.id).await?;
-            require_active_session(
-                &mut *transaction,
-                user.id,
-                claims.session_id,
-                claims.token_version,
-            )
-            .await?;
+            claims.require_active_session(&mut *transaction).await?;
             let room_is_encrypted = crate::chat::lock_room(&mut transaction, room_id).await?;
             if room_is_encrypted {
                 return Err(ErrorResponse::Conflict(
@@ -616,7 +576,7 @@ async fn handle_incoming(
 
             let message_id = Uuid::now_v7();
             let now = Utc::now();
-            crate::chat::message::NewMessage::text(
+            let room_sequence = crate::chat::message::NewMessage::text(
                 message_id,
                 room_id,
                 user.id,
@@ -631,6 +591,7 @@ async fn handle_incoming(
             let message = json!({
                 "id": message_id,
                 "room_id": room_id,
+                "room_sequence": room_sequence,
                 "sender_username": user.username,
                 "content": content,
                 "created_at": now.to_rfc3339(),
@@ -657,26 +618,6 @@ async fn handle_incoming(
     }
 }
 
-// Check the live account state before any application message can change server state.
-async fn validate_socket_session(
-    state: &Arc<ServerState>,
-    user: &crate::user::User,
-    token: &str,
-) -> Result<Claims, ErrorResponse> {
-    let claims = validate_token(token, &state.jwt_secret)?;
-    if claims.sub != user.id.to_string() {
-        return Err(ErrorResponse::Authentication("Invalid token.".to_string()));
-    }
-    require_active_session(
-        &state.pool,
-        user.id,
-        claims.session_id,
-        claims.token_version,
-    )
-    .await?;
-    Ok(claims)
-}
-
 // Query all room IDs the user is a member of.
 async fn get_user_room_ids(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Uuid>, ErrorResponse> {
     Ok(
@@ -685,4 +626,33 @@ async fn get_user_room_ids(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Uui
             .fetch_all(pool)
             .await?,
     )
+}
+
+async fn close_for_authentication(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    failure: ErrorResponse,
+) {
+    let reason = failure.reason().unwrap_or("AUTHENTICATION_UNAVAILABLE");
+    let code = match reason {
+        "ACCESS_TOKEN_EXPIRED" => 4401,
+        "ACCESS_TOKEN_INVALID" => 4402,
+        "SESSION_REVOKED" => 4403,
+        "SESSION_EXPIRED" => 4404,
+        "ACCOUNT_UNAVAILABLE" => 4405,
+        _ => 1011,
+    };
+    let event = json!({"type":"error","data":{"code":failure.error_code(),"reason":reason,"message":if code == 1011 {"Authentication temporarily unavailable."} else {"Authentication failed."}}}).to_string();
+    let _ = timeout(
+        SOCKET_WRITE_TIMEOUT,
+        sender.send(Message::Text(event.into())),
+    )
+    .await;
+    let _ = timeout(
+        SOCKET_WRITE_TIMEOUT,
+        sender.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
 }

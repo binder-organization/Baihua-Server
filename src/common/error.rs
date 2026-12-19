@@ -26,6 +26,12 @@ pub enum ErrorResponse {
     #[error("Authentication failed: {0}")]
     Authentication(String),
 
+    #[error("Authentication failed.")]
+    Credential(&'static str),
+
+    #[error("A refresh request has already been processed.")]
+    SessionConflict(&'static str),
+
     #[error("Insufficient permissions: {0}")]
     Forbidden(String),
 
@@ -57,7 +63,9 @@ impl ErrorResponse {
             ErrorResponse::Json(_) => StatusCode::BAD_REQUEST,
             ErrorResponse::Validation(_) => StatusCode::BAD_REQUEST,
             ErrorResponse::BadRequest(_) => StatusCode::BAD_REQUEST,
-            ErrorResponse::Authentication(_) => StatusCode::UNAUTHORIZED,
+            ErrorResponse::Authentication(_) | ErrorResponse::Credential(_) => {
+                StatusCode::UNAUTHORIZED
+            }
             ErrorResponse::Forbidden(_) => StatusCode::FORBIDDEN,
             ErrorResponse::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             ErrorResponse::RequestTimeout(_) => StatusCode::REQUEST_TIMEOUT,
@@ -65,16 +73,18 @@ impl ErrorResponse {
             ErrorResponse::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ErrorResponse::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ErrorResponse::NotFound(_) => StatusCode::NOT_FOUND,
-            ErrorResponse::Conflict(_) => StatusCode::CONFLICT,
+            ErrorResponse::Conflict(_) | ErrorResponse::SessionConflict(_) => StatusCode::CONFLICT,
             ErrorResponse::Database(_) | ErrorResponse::InternalError(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         }
     }
 
-    fn error_code(&self) -> &'static str {
+    pub(crate) fn error_code(&self) -> &'static str {
         match self {
-            ErrorResponse::Authentication(_) => "AUTHENTICATION_ERROR",
+            ErrorResponse::Authentication(_) | ErrorResponse::Credential(_) => {
+                "AUTHENTICATION_ERROR"
+            }
             ErrorResponse::Forbidden(_) => "FORBIDDEN_ERROR",
             ErrorResponse::Json(_) => "INVALID_JSON_ERROR",
             ErrorResponse::Validation(_) => "VALIDATION_ERROR",
@@ -87,7 +97,7 @@ impl ErrorResponse {
             ErrorResponse::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE_ERROR",
             ErrorResponse::ServiceUnavailable(_) => "SERVICE_UNAVAILABLE_ERROR",
             ErrorResponse::NotFound(_) => "NOT_FOUND_ERROR",
-            ErrorResponse::Conflict(_) => "CONFLICT_ERROR",
+            ErrorResponse::Conflict(_) | ErrorResponse::SessionConflict(_) => "CONFLICT_ERROR",
         }
     }
 
@@ -103,16 +113,28 @@ impl ErrorResponse {
                     self.to_string()
                 }
             }
+            Self::SessionConflict("DEVICE_LIMIT_REACHED") => {
+                "Login device limit reached.".to_string()
+            }
             _ => self.to_string(),
         }
     }
 
+    pub(crate) fn reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Credential(reason) | Self::SessionConflict(reason) => Some(*reason),
+            _ => None,
+        }
+    }
+
     fn to_response(&self) -> StandardResponse {
-        StandardResponse::error(
+        let mut response = StandardResponse::error(
             self.status_code(),
             self.error_code().to_string(),
             self.client_message(),
-        )
+        );
+        response.body.reason = self.reason().map(str::to_string);
+        response
     }
 }
 

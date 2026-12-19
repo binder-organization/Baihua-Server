@@ -2,7 +2,7 @@
 # Baihua Server - Production Docker Image
 # =============================================================================
 # Build:   docker build -t baihua-server .
-# Run:     docker run -e JWT_SECRET=... -e POSTGRES_HOST=database ... baihua-server
+# Run:     docker run -e BAIHUA_SESSION_RETRY_ENCRYPTION_KEY=... -e POSTGRES_HOST=database ... baihua-server
 # Compose: docker compose --profile production up -d
 #
 # Multi-platform build (e.g. build AMD64 on ARM Mac):
@@ -76,7 +76,7 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 # None of these are set in the image — they MUST be provided at runtime:
 #
 #   BAIHUA_ENV        Set "production" for production mode (JSON logs, no console)
-#   JWT_SECRET        Long random string (≥256 bits). MANDATORY in production.
+#   BAIHUA_SESSION_RETRY_ENCRYPTION_KEY        64 random hexadecimal characters. MANDATORY in production.
 #   POSTGRES_USER     Database user
 #   POSTGRES_PASSWORD Database password
 #   POSTGRES_HOST     Database hostname (use "database" when running with docker-compose)

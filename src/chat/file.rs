@@ -525,7 +525,7 @@ pub async fn upload_file(
         sqlx::query("INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2) ON CONFLICT (content_hash) DO NOTHING")
             .bind(&storage_hash).bind(stored_size as i64)
             .execute(&mut *transaction).await?;
-        NewMessage {
+        let room_sequence = NewMessage {
             id: message_id, room_id, author_id: authenticated_user.user_id, created_at: now,
             sticker_kind: None, sticker_target_id: None,
             payload: ProtectedMessage { quote: quote.as_ref().map(|quote| json!(quote)), ..ProtectedMessage::default() },
@@ -535,21 +535,25 @@ pub async fn upload_file(
             byte_size: uploaded_file.byte_size as i64, managed_metadata: managed_metadata.as_deref(),
         }).await?;
         transaction.commit().await?;
-        Ok::<(), ErrorResponse>(())
+        Ok::<i64, ErrorResponse>(room_sequence)
     }.await;
-    if let Err(error) = save_result {
-        if newly_saved
-            && let Err(cleanup_error) =
-                remove_newly_saved_file_if_unreferenced(&state, &storage_hash, &file_path).await
-        {
-            warn!("Failed to inspect file after database write error: {cleanup_error}");
+    let room_sequence = match save_result {
+        Ok(sequence) => sequence,
+        Err(error) => {
+            if newly_saved
+                && let Err(cleanup_error) =
+                    remove_newly_saved_file_if_unreferenced(&state, &storage_hash, &file_path).await
+            {
+                warn!("Failed to inspect file after database write error: {cleanup_error}");
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
+    };
 
     let attachment = json!({
         "id": message_id,
         "room_id": room_id,
+        "room_sequence": room_sequence,
         "sender_username": sender_username,
         "content": null,
         "file": {
@@ -713,6 +717,7 @@ pub async fn download_file(
         user_id: authenticated_user.user_id,
         token_version: authenticated_user.token_version,
         session_identifier: authenticated_user.session_id,
+        access_token_identifier: authenticated_user.access_token_id,
         message_id,
     });
     if let Some(metadata) = attachment_metadata(&state, room_id, message_id, &row).await? {
@@ -903,6 +908,7 @@ struct DownloadAuthorization {
     user_id: Uuid,
     token_version: i64,
     session_identifier: Uuid,
+    access_token_identifier: Uuid,
     message_id: Uuid,
 }
 
@@ -913,7 +919,9 @@ impl DownloadAuthorization {
              JOIN rooms ON rooms.id = messages.room_id
              JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
              JOIN users ON users.id = room_members.user_id AND users.is_enabled AND users.email_verified_at IS NOT NULL AND users.token_version = $4
-             JOIN user_sessions AS sessions ON sessions.user_id = users.id AND sessions.id = $5 AND sessions.expires_at > now()
+             JOIN user_sessions AS sessions ON sessions.user_id = users.id AND sessions.id = $5 AND sessions.expires_at > clock_timestamp() AND sessions.idle_expires_at > clock_timestamp() AND sessions.revoked_at IS NULL
+             JOIN login_devices devices ON devices.id = sessions.device_id AND devices.revoked_at IS NULL
+             JOIN session_access_tokens tokens ON tokens.session_id = sessions.id AND tokens.id = $6 AND tokens.revoked_at IS NULL AND tokens.expires_at > clock_timestamp()
              LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
              WHERE messages.id = $1 AND messages.room_id = $2
              AND (rooms.history_visibility = 'all' OR
@@ -925,6 +933,7 @@ impl DownloadAuthorization {
         .bind(self.user_id)
         .bind(self.token_version)
         .bind(self.session_identifier)
+        .bind(self.access_token_identifier)
         .fetch_one(&self.pool)
         .await
         .map_err(std::io::Error::other)?;

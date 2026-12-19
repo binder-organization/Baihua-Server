@@ -96,6 +96,7 @@ pub(super) async fn save_from_message(
 
     let mut transaction = state.pool.begin().await?;
     super::lock_plaintext_room_member(&mut transaction, room_id, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     super::require_visible_message(&mut transaction, room_id, user.user_id, message_id).await?;
     let source = sqlx::query("SELECT managed_payload, sticker_emoji FROM messages WHERE id = $1")
         .bind(message_id)
@@ -374,6 +375,7 @@ pub(super) async fn create_pack(
     }
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("sticker-pack-user:{}", user.user_id))
         .execute(&mut *transaction)
@@ -421,11 +423,15 @@ pub(super) async fn remove_pack(
     Extension(user): Extension<AuthenticatedUser>,
     Path(pack_id): Path<Uuid>,
 ) -> Result<StandardResponse, ErrorResponse> {
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     sqlx::query("DELETE FROM sticker_packs WHERE user_id = $1 AND id = $2")
         .bind(user.user_id)
         .bind(pack_id)
-        .execute(&state.pool)
+        .execute(&mut *transaction)
         .await?;
+    transaction.commit().await?;
     Ok(StandardResponse::success(
         StatusCode::OK,
         "Sticker pack removed.".to_string(),
@@ -445,6 +451,8 @@ pub(super) async fn move_to_pack(
         )
     })?;
     let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     if let Some(pack_id) = pack_id {
         sqlx::query("SELECT 1 FROM sticker_packs WHERE user_id = $1 AND id = $2 FOR KEY SHARE")
             .bind(user.user_id)
@@ -563,6 +571,7 @@ pub(super) async fn send(
 
     let mut transaction = state.pool.begin().await?;
     super::lock_plaintext_room_member(&mut transaction, room_id, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     if let Some(target) = request.target_message_id
         && super::require_visible_message(&mut transaction, room_id, user.user_id, target).await?
     {
@@ -640,7 +649,7 @@ pub(super) async fn send(
         StickerKind::Sticker => "sticker",
         StickerKind::Emoticon => "emoticon",
     };
-    NewMessage {
+    let room_sequence = NewMessage {
         id: message_id,
         room_id,
         author_id: user.user_id,
@@ -698,12 +707,13 @@ pub(super) async fn send(
     file::commit_with_attachment(&state, transaction, stored).await?;
     state.connection_manager.broadcast(
         room_id,
-        &json!({"type": "room_stickers_changed", "data": {"room_id": room_id}}).to_string(),
+        &json!({"type": "room_stickers_changed", "data": {"room_id": room_id, "id": message_id, "room_sequence": room_sequence}}).to_string(),
     );
     Ok(StandardResponse::success(
         StatusCode::CREATED,
         "Sticker message sent.".to_string(),
-        json!({"id": message_id, "room_id": room_id, "created_at": created_at.to_rfc3339()}),
+        json!({"id": message_id,
+        "room_sequence": room_sequence, "room_id": room_id, "created_at": created_at.to_rfc3339()}),
     ))
 }
 

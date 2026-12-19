@@ -12,18 +12,18 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
 
-struct RateLimitState {
-    entries: HashMap<IpAddr, Vec<Instant>>,
+struct RateLimitState<Key> {
+    entries: HashMap<Key, Vec<Instant>>,
     last_sweep: Instant,
 }
 
-pub(crate) struct SlidingWindowRateLimiter {
+pub(crate) struct SlidingWindowRateLimiter<Key = IpAddr> {
     max_requests: u32,
     window_secs: u64,
-    inner: RwLock<RateLimitState>,
+    inner: RwLock<RateLimitState<Key>>,
 }
 
-impl SlidingWindowRateLimiter {
+impl<Key: Eq + std::hash::Hash + Copy + Ord> SlidingWindowRateLimiter<Key> {
     pub fn new(max_requests: u32, window_secs: u64) -> Self {
         Self {
             max_requests,
@@ -36,7 +36,7 @@ impl SlidingWindowRateLimiter {
     }
 
     // Returns true if the request should be allowed, false if rate limited.
-    pub(crate) async fn allow(&self, ip: IpAddr) -> bool {
+    pub(crate) async fn allow(&self, identifier: Key) -> bool {
         let mut state = self.inner.write().await;
         let now = Instant::now();
         let window = std::time::Duration::from_secs(self.window_secs);
@@ -52,7 +52,7 @@ impl SlidingWindowRateLimiter {
             state.last_sweep = now;
         }
 
-        let entries = state.entries.entry(ip).or_default();
+        let entries = state.entries.entry(identifier).or_default();
 
         // Prune timestamps outside the window.
         entries.retain(|&timestamp| now.duration_since(timestamp) < window);
@@ -64,7 +64,9 @@ impl SlidingWindowRateLimiter {
         entries.push(now);
         true
     }
+}
 
+impl SlidingWindowRateLimiter {
     // Maximum number of requests one address may send per window.
     pub(crate) fn max_requests(&self) -> u32 {
         self.max_requests
@@ -176,6 +178,33 @@ pub async fn rate_limit_login(
         tracing::warn!(%client_address, "Login address rate limit reached.");
         return ErrorResponse::TooManyRequests(
             "Too many login attempts. Please try again later.".to_string(),
+        )
+        .into_response();
+    }
+
+    request
+        .extensions_mut()
+        .insert(ClientAddress(client_address));
+    next.run(request).await
+}
+
+pub async fn rate_limit_refresh(
+    state: State<Arc<ServerState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let client_address = match extract_client_ip(
+        &request,
+        &state.trusted_proxy_addresses,
+        state.trusted_proxy_secret_digest.as_ref(),
+    ) {
+        Ok(client_address) => client_address,
+        Err(error) => return error.into_response(),
+    };
+    if !state.refresh_rate_limiter.allow(client_address).await {
+        tracing::warn!(%client_address, "Refresh address rate limit reached.");
+        return ErrorResponse::TooManyRequests(
+            "Too many refresh attempts. Please try again later.".to_string(),
         )
         .into_response();
     }

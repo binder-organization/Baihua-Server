@@ -115,13 +115,20 @@ pub async fn create_room_request(
     // so expired rows do not block re-sending or consume the inbox cap.
     expire_stale_requests(&state.pool, cfg.expiry_hours).await?;
 
+    let mut transaction = state.pool.begin().await?;
+    let mut participants = [auth_user.user_id, receiver_id];
+    participants.sort_unstable();
+    for participant in participants {
+        super::lock_active_user(&mut transaction, participant).await?;
+    }
+    auth_user.require_active_session(&mut *transaction).await?;
     // Enforce the sender's daily sending limit.
     let sent_today: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM room_requests \
          WHERE sender_id = $1 AND created_at >= now() - interval '1 day'",
     )
     .bind(auth_user.user_id)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *transaction)
     .await?;
 
     if sent_today >= cfg.send_daily_limit as i64 {
@@ -135,7 +142,7 @@ pub async fn create_room_request(
         "SELECT count(*)::bigint FROM room_requests WHERE receiver_id = $1 AND status = 'pending'",
     )
     .bind(receiver_id)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *transaction)
     .await?;
 
     if pending_count >= cfg.pending_max as i64 {
@@ -151,7 +158,7 @@ pub async fn create_room_request(
     )
     .bind(auth_user.user_id)
     .bind(receiver_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *transaction)
     .await?;
 
     if duplicate.is_some() {
@@ -187,8 +194,10 @@ pub async fn create_room_request(
     .bind(now)
     .bind(mode.as_str())
     .bind(protected_message)
-    .execute(&state.pool)
+    .execute(&mut *transaction)
     .await?;
+
+    transaction.commit().await?;
 
     Ok(StandardResponse::success(
         StatusCode::CREATED,
@@ -359,6 +368,7 @@ pub async fn accept_room_request(
     for participant_id in participant_ids {
         super::lock_active_user(&mut transaction, participant_id).await?;
     }
+    auth_user.require_active_session(&mut *transaction).await?;
     let request = sqlx::query(
         "SELECT status, is_encrypted, requested_mode, accepted_room_id, message,
                 created_at <= clock_timestamp() - make_interval(hours => $2) AS expired
@@ -449,6 +459,8 @@ pub async fn decline_room_request(
     // Lock the request row so a concurrent accept cannot race the decline:
     // whoever wins sets the terminal status and the other sees it.
     let mut tx = state.pool.begin().await?;
+    super::lock_active_user(&mut tx, auth_user.user_id).await?;
+    auth_user.require_active_session(&mut *tx).await?;
 
     let row = sqlx::query(
         "SELECT id, sender_id, receiver_id, message, status, is_encrypted, created_at, responded_at \
@@ -506,6 +518,8 @@ pub async fn cancel_room_request(
     // Lock the request row so a concurrent accept/decline cannot win after
     // the cancel reads the row.
     let mut tx = state.pool.begin().await?;
+    super::lock_active_user(&mut tx, auth_user.user_id).await?;
+    auth_user.require_active_session(&mut *tx).await?;
 
     let row = sqlx::query(
         "SELECT id, sender_id, receiver_id, message, status, is_encrypted, created_at, responded_at \

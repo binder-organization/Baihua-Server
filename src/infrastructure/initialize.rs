@@ -8,7 +8,6 @@ use crate::middleware::rate_limit::SlidingWindowRateLimiter;
 use crate::websocket::connection::ConnectionManager;
 use anyhow::{Context, Result, anyhow};
 use dirs::home_dir;
-use jsonwebtoken::crypto::{CryptoProvider, rust_crypto::DEFAULT_PROVIDER};
 use lettre::message::Mailbox;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection};
@@ -33,21 +32,20 @@ fn is_hexadecimal_secret(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn validate_token_secret(secret: &str, environment: Environment) -> Result<()> {
-    if secret.is_empty() {
-        anyhow::bail!("JWT_SECRET cannot be empty.");
+fn decode_session_key(secret: &str) -> Result<[u8; 32]> {
+    anyhow::ensure!(
+        is_hexadecimal_secret(secret),
+        "Session recovery keys must contain 32 hexadecimal bytes."
+    );
+    let mut key = [0; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&secret[index * 2..index * 2 + 2], 16)?;
     }
-    if environment.is_production()
-        && (secret.len() < 32
-            || secret.trim() != secret
-            || secret.starts_with("replace-")
-            || secret.bytes().all(|byte| byte == secret.as_bytes()[0]))
-    {
-        anyhow::bail!(
-            "JWT_SECRET must be an independently generated random value of at least 32 bytes in production."
-        );
-    }
-    Ok(())
+    anyhow::ensure!(
+        key.iter().any(|byte| *byte != key[0]),
+        "Invalid session recovery key."
+    );
+    Ok(key)
 }
 
 fn transport_environment_value(primary: &str, fallback: &str) -> Result<Option<String>> {
@@ -259,10 +257,23 @@ pub async fn initialize(
     let log_system = log::init_log(&directory, &configuration, environment)
         .map_err(|error| anyhow!("Failed to initialize logging system: {}.", error))?;
 
-    let jwt_secret = environment
-        .require_variable("JWT_SECRET", "default-jwt-secret-key")
-        .context("Failed to load JWT secret.")?;
-    validate_token_secret(&jwt_secret, environment)?;
+    let session_retry_secret = std::env::var("BAIHUA_SESSION_RETRY_ENCRYPTION_KEY")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let session_retry_key = match session_retry_secret.as_deref() {
+        Some(secret) => decode_session_key(secret)?,
+        None if !environment.is_production() => rand::random(),
+        _ => {
+            anyhow::bail!("BAIHUA_SESSION_RETRY_ENCRYPTION_KEY must contain 32 hexadecimal bytes.")
+        }
+    };
+    let previous_session_secret = std::env::var("BAIHUA_SESSION_RETRY_PREVIOUS_ENCRYPTION_KEY")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let previous_session_retry_key = previous_session_secret
+        .as_deref()
+        .map(decode_session_key)
+        .transpose()?;
     if environment.is_production() && !configuration.web.require_encrypted_transport {
         tracing::warn!(
             "Production client transport protection is explicitly disabled. Unencrypted business requests are allowed."
@@ -281,20 +292,18 @@ pub async fn initialize(
     }
     let trusted_proxy_hosts = std::env::var("BAIHUA_TRUSTED_PROXY_HOSTS").unwrap_or_default();
     let trusted_proxy_secret = std::env::var("BAIHUA_TRUSTED_PROXY_SECRET").unwrap_or_default();
-    if environment.is_production()
-        && !trusted_proxy_secret.is_empty()
-        && jwt_secret == trusted_proxy_secret
-    {
-        anyhow::bail!("Token and trusted proxy secrets must be independently generated.");
-    }
-    if require_post_quantum_transport
-        && (!is_hexadecimal_secret(&jwt_secret)
-            || !is_hexadecimal_secret(&trusted_proxy_secret)
-            || jwt_secret.eq_ignore_ascii_case(&trusted_proxy_secret))
-    {
-        anyhow::bail!(
-            "Post-quantum deployment requires independently generated 32-byte hexadecimal token and proxy secrets."
-        );
+    anyhow::ensure!(
+        ![
+            session_retry_secret.as_ref(),
+            previous_session_secret.as_ref()
+        ]
+        .into_iter()
+        .flatten()
+        .any(|secret| secret.eq_ignore_ascii_case(&trusted_proxy_secret)),
+        "Session recovery and proxy secrets must be independently generated."
+    );
+    if require_post_quantum_transport && !is_hexadecimal_secret(&trusted_proxy_secret) {
+        anyhow::bail!("Post-quantum deployment requires a 32-byte hexadecimal proxy secret.");
     }
     let trusted_proxy_secret_digest = match trusted_proxy_secret.as_str() {
         secret if !secret.is_empty() => {
@@ -383,15 +392,17 @@ pub async fn initialize(
         tracing::warn!("The operator enabled the traditional encrypted mail transport exception.");
     }
 
-    CryptoProvider::install_default(&DEFAULT_PROVIDER)
-        .expect("Failed to install the default crypto provider.");
-
     let invalid_account_password_hash =
         crate::user::hash_password("invalid-account-password".to_string().into())
             .await
             .context("Failed to prepare login password verification.")?;
 
     let login_rate_limiter = Arc::new(SlidingWindowRateLimiter::new(
+        configuration.rate_limit.login_max_requests,
+        configuration.rate_limit.login_window_secs,
+    ));
+    let session_refresh_rate_limiter = Arc::new(SlidingWindowRateLimiter::new(30, 60));
+    let refresh_rate_limiter = Arc::new(SlidingWindowRateLimiter::new(
         configuration.rate_limit.login_max_requests,
         configuration.rate_limit.login_window_secs,
     ));
@@ -406,7 +417,8 @@ pub async fn initialize(
     let state = ServerState {
         configuration,
         pool,
-        jwt_secret,
+        session_retry_key,
+        previous_session_retry_key,
         invalid_account_password_hash,
         password_attempts: Arc::new(crate::user::PasswordAttempts::default()),
         password_blocklist: Arc::new(crate::user::load_password_blocklist()?),
@@ -429,6 +441,8 @@ pub async fn initialize(
         download_slots,
         download_bandwidth_schedule: Arc::new(tokio::sync::Mutex::new(tokio::time::Instant::now())),
         login_rate_limiter,
+        refresh_rate_limiter,
+        session_refresh_rate_limiter,
         register_rate_limiter,
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -502,29 +516,4 @@ async fn load_or_create_profile(app_directory: &Path) -> Result<ServerConfigurat
     }
 
     Ok(configuration)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::validate_token_secret;
-    use crate::infrastructure::environment::Environment;
-
-    #[test]
-    fn production_token_secrets_reject_short_and_placeholder_values() {
-        for secret in [
-            "",
-            "a",
-            "default-jwt-secret-key",
-            "replace-with-a-long-random-token-signing-secret",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            " 0123456789abcdef0123456789abcdef",
-        ] {
-            assert!(validate_token_secret(secret, Environment::Production).is_err());
-        }
-        let secret = "c8fb6240b1d9a7e3f06a529dc748e6b1";
-        assert!(validate_token_secret(&secret[..31], Environment::Production).is_err());
-        assert!(validate_token_secret(secret, Environment::Production).is_ok());
-        assert!(validate_token_secret("development-only", Environment::Development).is_ok());
-        assert!(validate_token_secret("", Environment::Development).is_err());
-    }
 }

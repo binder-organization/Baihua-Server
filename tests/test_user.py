@@ -774,6 +774,7 @@ class TestChangePassword:
         token, user = self._register_and_login(session, base_url, prefix="chgpwsocket")
         socket = websocket.create_connection(
             f"{base_url.replace('http', 'ws')}/websocket",
+            suppress_origin=True,
             header={"authorization": f"Bearer {token}"},
             timeout=3,
         )
@@ -788,6 +789,7 @@ class TestChangePassword:
             confirmation = confirm_password_change(session, base_url, mail_capture, user["email"])
             assert confirmation.status_code == 200, confirmation.text
             socket.settimeout(3)
+            assert json.loads(socket.recv())["data"]["reason"] == "SESSION_REVOKED"
             assert socket.recv() == ""
         finally:
             socket.close()
@@ -865,6 +867,7 @@ class TestLogout:
         sockets = [
             websocket.create_connection(
                 f"{base_url.replace('http', 'ws')}/websocket",
+                suppress_origin=True,
                 header={"authorization": f"Bearer {token}"},
                 timeout=3,
             )
@@ -879,6 +882,7 @@ class TestLogout:
             assert response.status_code == 200, response.text
             for socket in sockets:
                 socket.settimeout(3)
+                assert json.loads(socket.recv())["data"]["reason"] == "SESSION_REVOKED"
                 assert socket.recv() == ""
         finally:
             for socket in sockets:
@@ -902,6 +906,7 @@ class TestLogout:
         sockets = [
             websocket.create_connection(
                 f"{base_url.replace('http', 'ws')}/websocket",
+                suppress_origin=True,
                 header={"authorization": f"Bearer {token}"},
                 timeout=3,
             )
@@ -927,7 +932,7 @@ class TestLogout:
                 socket.settimeout(3)
                 error_message = json.loads(socket.recv())
                 assert error_message["type"] == "error"
-                assert "Session expired" in error_message["data"]["message"]
+                assert error_message["data"]["reason"] == "SESSION_REVOKED"
                 assert socket.recv() == ""
         finally:
             for socket in sockets:

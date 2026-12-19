@@ -73,6 +73,7 @@ class TestIndependentSessions:
             response = session.delete(session_url(base_url, laptop_identifier), headers=authorization(phone))
             assert response.status_code == 200, response.text
             laptop_socket.settimeout(3)
+            assert json.loads(laptop_socket.recv())["data"]["reason"] == "SESSION_REVOKED"
             assert laptop_socket.recv() == ""
             phone_socket.send(json.dumps({"type": "session_test_unknown_message"}))
             assert "Unknown WS message type" in _recv_until(phone_socket, "error")["data"]["message"]
@@ -108,7 +109,7 @@ class TestIndependentSessions:
         third = login(session, base_url, username, "Third")
         with database_connection() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("UPDATE user_sessions SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 second' WHERE id = %s", (first["session"]["id"],))
+                cursor.execute("UPDATE user_sessions SET created_at = now() - interval '2 hours', last_used_at = now() - interval '1 hour', idle_expires_at = now() - interval '1 second', expires_at = now() - interval '1 second' WHERE id = %s", (first["session"]["id"],))
         assert session.get(session_url(base_url), headers=authorization(first)).status_code == 401
         assert first["session"]["id"] not in sessions(session, base_url, second)
         response = session.post(f"{base_url}/api/v1/user/me/logout", headers=authorization(second))
@@ -139,3 +140,62 @@ class TestIndependentSessions:
         for name in (" ", "x" * 101, "phone\nname"):
             response = session.post(f"{base_url}/api/v1/user/login", json={"username": username, "password": PASSWORD, "device_name": name})
             assert response.status_code == 400, response.text
+
+
+class TestSessionRefresh:
+    def test_rotation_recovery_and_socket_reauthentication(self, session, base_url):
+        initial = login(session, base_url, register(session, base_url))
+        refresh_url = f"{base_url}/api/v1/user/session/refresh"
+        request = {"refresh_token": initial["refresh_token"], "request_identifier": str(uuid.uuid4())}
+        with closing(_ws_connect(base_url.replace("http", "ws"), initial["access_token"])) as socket:
+            _recv_until(socket, "connected")
+            response = session.post(refresh_url, json=request)
+            assert response.status_code == 200, response.text
+            pair = response.json()["data"]
+            assert pair["refresh_generation"] == 1
+            assert pair["session_expires_at"] == initial["session_expires_at"]
+            assert pair["access_token"] != initial["access_token"]
+            assert session.get(session_url(base_url), headers=authorization(initial)).status_code == 200
+            assert session.post(refresh_url, json=request).json()["data"] == pair
+            assert session.post(refresh_url, json={**request, "refresh_token": pair["refresh_token"]}).json()["data"] == pair
+            conflict = session.post(refresh_url, json={**request, "request_identifier": str(uuid.uuid4())})
+            assert conflict.status_code == 409
+            assert conflict.json()["reason"] == "REFRESH_IN_PROGRESS"
+            socket.send(json.dumps({"type": "reauthenticate", "data": {"access_token": pair["access_token"]}}))
+            assert _recv_until(socket, "reauthenticated")["data"]["refresh_generation"] == 1
+            invalid = session.get(session_url(base_url), headers={"Authorization": f"Bearer {pair['refresh_token']}"})
+            assert invalid.status_code == 401
+            assert invalid.json()["reason"] == "ACCESS_TOKEN_INVALID"
+
+    def test_replayed_refresh_revokes_only_its_session(self, session, base_url):
+        username = register(session, base_url)
+        initial = login(session, base_url, username)
+        independent = login(session, base_url, username)
+        refresh_url = f"{base_url}/api/v1/user/session/refresh"
+        request = {"refresh_token": initial["refresh_token"], "request_identifier": str(uuid.uuid4())}
+        response = session.post(refresh_url, json=request)
+        assert response.status_code == 200, response.text
+        pair = response.json()["data"]
+        with database_connection() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("UPDATE session_refresh_tokens SET created_at = created_at - interval '2 minutes', consumed_at = consumed_at - interval '2 minutes' WHERE session_id = %s AND generation = 0", (initial["session"]["id"],))
+        replay = session.post(refresh_url, json=request)
+        assert replay.status_code == 401
+        assert replay.json()["reason"] == "REFRESH_TOKEN_REUSED"
+        assert session.get(session_url(base_url), headers=authorization(pair)).json()["reason"] == "SESSION_REVOKED"
+        assert session.get(session_url(base_url), headers=authorization(independent)).status_code == 200
+
+    def test_reuse_device_and_current_logout(self, session, base_url):
+        username = register(session, base_url)
+        initial = login(session, base_url, username, "Laptop")
+        response = session.post(f"{base_url}/api/v1/user/login", json={
+            "username": username, "password": PASSWORD, "device_id": initial["device"]["id"],
+        })
+        assert response.status_code == 200, response.text
+        replacement = response.json()["data"]
+        assert replacement["device"]["id"] == initial["device"]["id"]
+        assert replacement["device"]["device_name"] == "Laptop"
+        assert session.get(session_url(base_url), headers=authorization(initial)).json()["reason"] == "SESSION_REVOKED"
+        response = session.post(f"{base_url}/api/v1/user/me/logout-current", headers=authorization(replacement))
+        assert response.status_code == 200, response.text
+        assert session.get(session_url(base_url), headers=authorization(replacement)).json()["reason"] == "SESSION_REVOKED"

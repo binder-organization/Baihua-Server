@@ -54,9 +54,10 @@ def _register_and_login(
 # ── WebSocket helpers ──────────────────────────────────────────────
 
 def _ws_connect(ws_base: str, token: str, timeout: int = 10) -> websocket.WebSocket:
-    """Create a WebSocket connection with JWT token in Authorization header."""
+    """Create a WebSocket connection with access token in Authorization header."""
     return websocket.create_connection(
         f"{ws_base}/websocket",
+        suppress_origin=True,
         header={"authorization": f"Bearer {token}"},
         timeout=timeout,
     )
@@ -542,10 +543,10 @@ class ChatTest:
     def test_s12_websocket_invalid_token(
         self, base_url: str
     ) -> None:
-        """S12 – Invalid JWT on WS upgrade → HTTP 401 before upgrade."""
+        """S12 – Invalid access token on WS upgrade → HTTP 401 before upgrade."""
         ws_url = base_url.replace("http", "ws") + "/websocket?token=garbage"
         with pytest.raises(websocket.WebSocketBadStatusException) as exc_info:
-            websocket.create_connection(ws_url, timeout=5)
+            websocket.create_connection(ws_url, suppress_origin=True, timeout=5)
         assert exc_info.value.status_code == 401
 
     # ── S13 ────────────────────────────────────────────────────────────

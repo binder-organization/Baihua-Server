@@ -101,6 +101,7 @@ impl IntoResponse for RelayError {
         (
             self.0,
             Json(StandardResponseBody {
+                reason: None,
                 response_id: Uuid::now_v7().to_string(),
                 code: self.1.to_string(),
                 message: self.2.to_string(),

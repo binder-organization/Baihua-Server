@@ -35,6 +35,9 @@ pub(crate) async fn invite_members(
     }
     let mut transaction = state.pool.begin().await?;
     lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    authenticated_user
+        .require_active_session(&mut *transaction)
+        .await?;
     let encrypted = lock_room(&mut transaction, room_id).await?;
     require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
     if encrypted {
@@ -287,6 +290,9 @@ pub(crate) async fn handle_invitation(
     };
     let mut transaction = state.pool.begin().await?;
     lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    authenticated_user
+        .require_active_session(&mut *transaction)
+        .await?;
     let room_id = sqlx::query_scalar("SELECT room_id FROM room_invitations WHERE id = $1")
         .bind(invitation_id)
         .fetch_optional(&mut *transaction)

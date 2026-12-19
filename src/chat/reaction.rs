@@ -36,7 +36,7 @@ pub(super) async fn add(
     Path((room_id, message_id)): Path<(Uuid, Uuid)>,
     JsonBody(reaction): JsonBody<Reaction>,
 ) -> Result<StandardResponse, ErrorResponse> {
-    change(&state, user.user_id, room_id, message_id, reaction, true).await
+    change(&state, &user, room_id, message_id, reaction, true).await
 }
 
 pub(super) async fn remove(
@@ -45,21 +45,23 @@ pub(super) async fn remove(
     Path((room_id, message_id)): Path<(Uuid, Uuid)>,
     JsonBody(reaction): JsonBody<Reaction>,
 ) -> Result<StandardResponse, ErrorResponse> {
-    change(&state, user.user_id, room_id, message_id, reaction, false).await
+    change(&state, &user, room_id, message_id, reaction, false).await
 }
 
 async fn change(
     state: &ServerState,
-    user_id: Uuid,
+    user: &AuthenticatedUser,
     room_id: Uuid,
     message_id: Uuid,
     reaction: Reaction,
     add: bool,
 ) -> Result<StandardResponse, ErrorResponse> {
+    let user_id = user.user_id;
     let emoji = canonical(&reaction.emoji)
         .ok_or_else(|| ErrorResponse::Validation("Unsupported reaction emoji.".to_string()))?;
     let mut transaction = state.pool.begin().await?;
     super::lock_plaintext_room_member(&mut transaction, room_id, user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     super::require_visible_message(&mut transaction, room_id, user_id, message_id).await?;
     let vault = managed::room_vault(state, &mut transaction, room_id).await?;
     let has_index_key: bool =

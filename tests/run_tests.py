@@ -111,7 +111,7 @@ class TestRun:
             "POSTGRES_USER": f"baihua_test_{self.identifier}",
             "POSTGRES_PASSWORD": uuid.uuid4().hex + uuid.uuid4().hex,
             "POSTGRES_DB": f"baihua_test_{self.identifier}",
-            "JWT_SECRET": uuid.uuid4().hex + uuid.uuid4().hex,
+            "BAIHUA_SESSION_RETRY_ENCRYPTION_KEY": uuid.uuid4().hex + uuid.uuid4().hex,
             "BAIHUA_ENCRYPTED_GRACE_PERIOD_SECS": "5",
             "BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT": "false",
             "BAIHUA_GREET_MESSAGE": "Welcome to the test server.",

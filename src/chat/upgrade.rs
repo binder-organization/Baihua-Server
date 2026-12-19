@@ -23,6 +23,7 @@ pub(super) async fn start(
 ) -> Result<StandardResponse, ErrorResponse> {
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     // Wait for existing uploads before enabling the encrypted write policy.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("room-encryption-upload:{room_id}"))
@@ -93,6 +94,7 @@ pub(super) async fn downgrade(
 ) -> Result<StandardResponse, ErrorResponse> {
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     super::lock_room(&mut transaction, room_id).await?;
     super::require_room_administrator(&mut transaction, room_id, user.user_id).await?;
     let status = status_data(&mut transaction, room_id).await?;
@@ -204,6 +206,7 @@ pub(super) async fn confirm_downgrade(
 ) -> Result<StandardResponse, ErrorResponse> {
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("room-encryption-upload:{room_id}"))
         .execute(&mut *transaction)
@@ -309,6 +312,7 @@ pub(super) async fn cancel_downgrade(
 ) -> Result<StandardResponse, ErrorResponse> {
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     super::lock_room(&mut transaction, room_id).await?;
     super::require_room_administrator(&mut transaction, room_id, user.user_id).await?;
     let deleted = sqlx::query("DELETE FROM room_encryption_upgrades WHERE room_id = $1 AND id = $2 AND status = 'awaiting_confirmation' AND direction = 'downgrade'")

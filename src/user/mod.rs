@@ -392,6 +392,10 @@ pub struct UserLogin {
     #[serde(default)]
     pub password: Password,
     pub device_name: Option<String>,
+    pub device_id: Option<Uuid>,
+    pub credential_transport: Option<String>,
+    #[serde(default)]
+    pub replace_oldest_device: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -663,6 +667,20 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
             )),
         );
 
+    let public = public
+        .route(
+            "/session/refresh",
+            axum::routing::post(session::refresh).route_layer(
+                axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    middleware::rate_limit::rate_limit_refresh,
+                ),
+            ),
+        )
+        .route(
+            "/session/clear-cookies",
+            axum::routing::post(session::clear_cookies),
+        );
     let authenticated = axum::Router::new()
         .route("/search", axum::routing::get(search::search_users))
         .route("/{user}", axum::routing::get(profile::get_public_profile))
@@ -671,6 +689,15 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
             axum::routing::patch(profile::update_profile).delete(delete::delete_account),
         )
         .route("/me/logout", axum::routing::post(logout::logout))
+        .route(
+            "/me/logout-current",
+            axum::routing::post(session::logout_current),
+        )
+        .route("/me/devices", axum::routing::get(session::list_devices))
+        .route(
+            "/me/devices/{device}",
+            axum::routing::delete(session::revoke_device),
+        )
         .route("/me/sessions", axum::routing::get(session::list_sessions))
         .route(
             "/me/sessions/{session}",
@@ -693,27 +720,18 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
     axum::Router::new().merge(public).merge(authenticated)
 }
 
-pub(crate) async fn cleanup_expired_authentication_records(pool: sqlx::PgPool) {
+pub(crate) async fn cleanup_expired_authentication_records(state: ServerState) {
+    let pool = &state.pool;
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         interval.tick().await;
-        if let Err(error) = sqlx::query("DELETE FROM user_sessions WHERE expires_at <= now()")
-            .execute(&pool)
-            .await
-        {
-            tracing::warn!("Expired session cleanup failed: {error}.");
-        }
-        if let Err(error) =
-            sqlx::query("DELETE FROM password_change_requests WHERE expires_at <= now()")
-                .execute(&pool)
-                .await
-        {
-            tracing::warn!("Expired password change cleanup failed: {error}.");
+        if let Err(error) = session::cleanup(&state).await {
+            tracing::warn!("Authentication cleanup failed: {error}.");
         }
         if let Err(error) = sqlx::query(
             "DELETE FROM email_verification_sends WHERE sent_at <= now() - interval '2 minutes'",
         )
-        .execute(&pool)
+        .execute(pool)
         .await
         {
             tracing::warn!("Expired email delivery attempt cleanup failed: {error}.");

@@ -166,6 +166,9 @@ async fn create_room(
     let mut transaction = state.pool.begin().await?;
     let username =
         crate::chat::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    authenticated_user
+        .require_active_session(&mut *transaction)
+        .await?;
 
     let (plain_name, protected_name, index_key) =
         protected_name(state, room_id, name, mode).await?;
@@ -242,6 +245,9 @@ pub(crate) async fn update_room(
     }
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    authenticated_user
+        .require_active_session(&mut *transaction)
+        .await?;
     let end_to_end = super::lock_room(&mut transaction, room_id).await?;
     super::require_room_administrator(&mut transaction, room_id, authenticated_user.user_id)
         .await?;
