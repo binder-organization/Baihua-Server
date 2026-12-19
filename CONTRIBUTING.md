@@ -109,14 +109,9 @@ existing application database automatically. Local server tests also start a Tra
 
 ### CI Pipeline
 
-Two GitHub Actions workflows run on every push/PR:
+The commit validation workflow checks pushes to `develop`, `main`, and `release/**`, and pull requests targeting `develop` or `main`. Every eligible commit uses the same full validation policy: Rust checks and unit tests, container and local integration tests, deployment probes, and dependency auditing. Concurrent events for the same commit are queued, and later events reuse its recorded validation outcome. A failed validation can be retried explicitly. A merge commit reuses its parent validation when the complete file tree is identical. Changes introduced by a merge require fresh validation. Dependency review remains specific to each pull request because its dependency changes are compared against the target branch.
 
-| Workflow | File | What it checks |
-|----------|------|----------------|
-| **check** | `.github/workflows/check.yml` | `cargo fmt --check`, `cargo check --locked`, `clippy` |
-| **integration** | `.github/workflows/integration.yml` | Full Docker build, smoke test, pytest integration tests |
-
-Both must pass before a pull request can be merged.
+Require the `validation` result in branch protection. The separate dependency audit workflow runs weekly and on demand to detect newly disclosed vulnerabilities.
 
 #### Commit Message Convention
 

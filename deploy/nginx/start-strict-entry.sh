@@ -46,6 +46,6 @@ openssl x509 -in /certificates/server.pem -noout -ext subjectAltName | grep -q '
 openssl verify -trusted /certificates/root.pem -x509_strict -purpose sslserver \
     -verify_hostname "$BAIHUA_DOMAIN" /certificates/server.pem
 envsubst '${BAIHUA_DOMAIN} ${BAIHUA_TRUSTED_PROXY_SECRET} ${BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS} ${BAIHUA_ENTRY_ERROR_LOG} ${BAIHUA_ENTRY_ACCESS_LOG} ${BAIHUA_ENTRY_REAL_ADDRESS}' \
-    </etc/baihua/nginx.conf.template >/run/baihua-nginx.conf
+    </etc/baihua/strict.conf.template >/run/baihua-nginx.conf
 nginx -t -c /run/baihua-nginx.conf
 exec nginx -c /run/baihua-nginx.conf -g 'daemon off;'

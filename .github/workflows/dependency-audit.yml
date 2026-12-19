@@ -1,8 +1,6 @@
 name: dependency audit
 
 on:
-  pull_request:
-    branches: [develop, main]
   schedule:
     - cron: "0 0 * * 5"
   workflow_dispatch:
@@ -20,7 +18,7 @@ jobs:
         with:
           ref: develop
 
-      - name: check out pull request or selected branch
+      - name: check out selected branch
         if: github.event_name != 'schedule'
         uses: actions/checkout@v4
 
@@ -31,5 +29,4 @@ jobs:
           fallback: none
 
       - name: audit Rust dependencies
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: cargo audit --file Cargo.lock

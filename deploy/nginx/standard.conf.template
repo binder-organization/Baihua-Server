@@ -1,0 +1,49 @@
+user www-data;
+worker_processes auto;
+error_log stderr crit;
+pid /run/nginx.pid;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    ssl_protocols TLSv1.2 TLSv1.3;
+    log_format transport 'protocol=$ssl_protocol cipher=$ssl_cipher group=$ssl_curve status=$status';
+    access_log /dev/stdout transport;
+
+    map $http_upgrade $connection_upgrade {
+        default upgrade;
+        ''      close;
+    }
+
+    upstream baihua_origin {
+        server unix:/run/baihua-origin/application.sock;
+    }
+
+    server {
+        listen 80 default_server;
+
+        location = /greet {
+            proxy_pass http://baihua_origin;
+            proxy_set_header Host $host;
+            proxy_set_header Forwarded "";
+            proxy_set_header X-Forwarded-For "";
+            proxy_set_header X-Forwarded-Proto http;
+            proxy_set_header X-Real-IP "";
+            proxy_set_header X-Baihua-Proxy-Secret "";
+            proxy_set_header X-Baihua-Post-Quantum "";
+        }
+
+        location ^~ /.well-known/acme-challenge/ {
+            root /var/www/baihua-certificate-challenge;
+            try_files $uri =404;
+        }
+
+        location / {
+            return 308 https://${BAIHUA_DOMAIN}:${BAIHUA_PUBLIC_PORT}$request_uri;
+        }
+    }
+
+    include /run/baihua-standard-encrypted.conf;
+}

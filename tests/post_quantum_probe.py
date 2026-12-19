@@ -13,6 +13,9 @@ def main():
     parser.add_argument("hostname", help="Server name in the certificate")
     parser.add_argument("root_certificate")
     parser.add_argument("--openssl", default="openssl")
+    parser.add_argument("--path", default="/greet")
+    parser.add_argument("--expected-status", type=int, default=200)
+    parser.add_argument("--expected-body", default='"server_identity":"baihua"')
     arguments = parser.parse_args()
     endpoint = urlsplit(f"//{arguments.address}")
     if not endpoint.hostname or not endpoint.port:
@@ -38,7 +41,7 @@ def main():
         if trust:
             command += ["-CAfile", arguments.root_certificate]
         request = (
-            f"GET /greet HTTP/1.1\r\nHost: {arguments.hostname}\r\n"
+            f"GET {arguments.path} HTTP/1.1\r\nHost: {arguments.hostname}\r\n"
             "Connection: close\r\n\r\n"
         )
         return subprocess.run(command, input=request, capture_output=True, text=True, timeout=15)
@@ -53,16 +56,16 @@ def main():
     )
     if (
         result.returncode
-        or not result.stdout.startswith("HTTP/1.1 200 ")
-        or '"server_identity":"baihua"' not in result.stdout
+        or not result.stdout.startswith(f"HTTP/1.1 {arguments.expected_status} ")
+        or arguments.expected_body not in result.stdout
         or any(parameter.casefold() not in result.stderr.casefold() for parameter in expected_parameters)
     ):
-        raise SystemExit(f"Authenticated post-quantum greeting failed:\n{result.stderr}")
+        raise SystemExit(f"Authenticated post-quantum request failed:\n{result.stdout}\n{result.stderr}")
     print(result.stderr.strip())
 
     with socket.create_connection((endpoint.hostname, endpoint.port), timeout=5) as connection:
         connection.sendall(
-            f"GET /greet HTTP/1.1\r\nHost: {arguments.hostname}\r\nConnection: close\r\n\r\n".encode()
+            f"GET {arguments.path} HTTP/1.1\r\nHost: {arguments.hostname}\r\nConnection: close\r\n\r\n".encode()
         )
         with connection.makefile("rb") as response:
             status = response.readline().split()

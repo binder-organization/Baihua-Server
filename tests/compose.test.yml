@@ -42,7 +42,7 @@ services:
   server:
     profiles:
       - container
-    image: baihua-server-integration:latest
+    image: ${BAIHUA_TEST_SERVER_IMAGE:-baihua-server-integration:latest}
     build:
       context: ..
       dockerfile: Dockerfile

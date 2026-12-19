@@ -22,7 +22,7 @@ http {
 
     map "$ssl_protocol:$ssl_cipher:$ssl_curve" $baihua_post_quantum {
         default "";
-        ~*^TLSv1\.3:TLS_AES_256_GCM_SHA384:X25519MLKEM768$ required;
+        ~*^TLSv1\.3:TLS_AES_256_GCM_SHA384:(X25519MLKEM768|0x11ec)$ required;
     }
 
     map $http_upgrade $connection_upgrade {

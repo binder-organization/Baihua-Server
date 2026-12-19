@@ -48,13 +48,19 @@ services:
           create_host_path: false
     healthcheck:
       test: ["CMD", "curl", "--fail", "--unix-socket", "/run/baihua-origin/application.sock", "http://localhost/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     depends_on:
       database:
         condition: service_healthy
     restart: unless-stopped
 
   entry:
-    build: deploy/post-quantum
+    build:
+      context: deploy/nginx
+      target: strict
     ports:
       - "${BAIHUA_RELAY_PUBLIC_BIND_ADDRESS:-127.0.0.1}:${BAIHUA_RELAY_PUBLIC_PORT:-2425}:2424"
     environment:

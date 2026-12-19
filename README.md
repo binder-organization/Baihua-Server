@@ -72,7 +72,7 @@ Deploy the entire stack with Docker Compose:
 ```bash
 # 1. Prepare production environment variables
 cp .env.production.example .env.production
-# Then edit .env.production with your production values.
+# Then edit .env.production with your production values, including BAIHUA_ACME_EMAIL for automatic certificates.
 
 # 2. Build and start everything (first build may take 10-15 min)
 docker compose --env-file .env.production --profile production up -d --build
@@ -91,7 +91,7 @@ Before starting a public deployment, check these items:
 - Install Docker and Docker Compose on the deployment host.
 - Point `BAIHUA_DOMAIN` to the deployment host.
 - Allow incoming traffic on ports 80 and 2424. Port 80 serves the plaintext greeting, certificate verification, and redirects; clients use encrypted connections on port 2424.
-- Replace `POSTGRES_PASSWORD` and `JWT_SECRET` with strong random values.
+- Replace `POSTGRES_PASSWORD` and `BAIHUA_SESSION_RETRY_ENCRYPTION_KEY` with strong random values, and generate a separate `BAIHUA_TRUSTED_PROXY_SECRET`.
 - Keep `.env.production` outside version control.
 - Back up the database, avatar, and file volumes before upgrades.
 
@@ -99,13 +99,13 @@ This starts the database, server, and encrypted public entry point:
 
 | Service | Container | Port |
 |---------|-----------|------|
-| **database** | `baihua-database` | 2423 (localhost only) |
-| **server** | `baihua-server` | Internal Docker network only |
-| **reverse proxy** | `caddy` | 80 for the plaintext greeting, certificate verification, and redirects; 2424 for encrypted connections |
+| **database** | Compose-managed | 2423 (localhost only) |
+| **server** | Compose-managed | Protected Unix socket only |
+| **reverse proxy** | Compose-managed | 80 for the plaintext greeting, certificate verification, and redirects; 2424 for encrypted connections |
 
-The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Caddy reaches it over the private Docker network. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-avatar-data` volume; file message bytes are stored in `baihua-file-data`; database records are stored in `baihua-postgres-data`.
+The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Nginx reaches it through a protected shared Unix socket. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-avatar-data` volume; file message bytes are stored in `baihua-file-data`; database records are stored in `baihua-postgres-data`.
 
-When encrypted transport is required in production, the server accepts requests marked by a configured reverse proxy whose source address and shared secret both match. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. Both deployment entries serve it on port 80. The strict deployment allows its greeting port to be changed with `BAIHUA_GREETING_PORT`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
+When encrypted transport is required in production, the server accepts encrypted requests only when they arrive through the configured protected proxy socket and carry the matching proxy secret. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. All deployment entries serve it on port 80; the greeting port can be changed with `BAIHUA_GREETING_PORT`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection, set `X-Real-IP` to the client address, and send the matching proxy secret. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
 
 The strict post-quantum deployment uses [a separate Compose file](compose.post-quantum.yml) and [environment template](.env.post-quantum.example). It requires a private post-quantum certificate authority and a compatible client. The [deployment guide](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/deployment#strict-post-quantum-transport-development-server) covers certificate distribution, the configured mail provider and transport acceptance.
 
@@ -123,15 +123,15 @@ File uploads default to a 5 gibibyte limit, a 50 gibibyte logical quota for each
 
 The container entrypoint starts as root to prepare application directories, then runs the server as the `baihua` user. If a bind mount rejects ownership changes, startup continues only when that user can write to the mounted directory.
 
-To accept public traffic, set `BAIHUA_DOMAIN` in `.env.production` to a domain whose address points to this host. Caddy starts automatically with the production profile, obtains and renews the certificate, and serves `/greet` over plaintext while redirecting other unencrypted requests to port 2424. Encrypted transport is enforced by default; set `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT=false` only if you deliberately need the server to accept unencrypted requests. Allow incoming connections on ports 80 and 2424:
+To accept public traffic, set `BAIHUA_DOMAIN` in `.env.production` to a domain whose address points to this host. Nginx starts automatically with the production profile, uses Certbot to obtain and renew the certificate, and serves `/greet` over plaintext while redirecting other unencrypted requests to port 2424. Encrypted transport is enforced by default; set `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT=false` only if you deliberately need the server to accept unencrypted requests. Allow incoming connections on ports 80 and 2424:
 
 ```bash
 docker compose --env-file .env.production --profile production up -d --build
 ```
 
-The reverse proxy manages certificates and forwards WebSocket connections. Its certificate state is stored in `baihua-caddy-data`; preserve this volume during updates. The server and database ports are not exposed to the internet.
+Nginx forwards WebSocket connections and Certbot manages public certificates. Its certificate state is stored in `baihua-nginx-certificates`; preserve this volume during updates. The server and database ports are not exposed to the internet.
 
-If you already use another reverse proxy, load balancer, or ingress controller, remove the `reverse-proxy` service from the Compose deployment and configure your existing entry point to forward traffic to the server on the private Docker network. Make sure it provides encrypted connections and forwards WebSocket upgrade requests.
+If you already use another reverse proxy, load balancer, or ingress controller, remove the `reverse-proxy` service from the Compose deployment and mount the protected origin socket volume into your existing entry point and forward traffic to `/run/baihua-origin/application.sock`. Supply the independent proxy secret and overwrite the client address and forwarded protocol headers. Make sure it provides encrypted connections and forwards WebSocket upgrade requests.
 
 The server is gated by the database health check and includes a Docker HEALTHCHECK (`GET /greet`). Logs:
 
@@ -144,6 +144,17 @@ To stop the stack while keeping database records, uploaded avatars, file message
 ```bash
 docker compose --env-file .env.production --profile production down
 ```
+
+
+### Standard Nginx certificates
+
+All deployments build their Nginx entry from `deploy/nginx`. The standard target adds Certbot for public certificate management. The strict post-quantum and anonymous relay targets use the same Nginx and OpenSSL base without Certbot, and still require their separately provisioned private certificates.
+
+For automatic public certificates, keep `BAIHUA_CERTIFICATE_MODE=automatic`, set `BAIHUA_ACME_EMAIL` to the operator contact address, and ensure the public domain resolves to this host and port 80 reaches Nginx. This setting enables automatic agreement to the certificate authority terms. Nginx serves `/greet` and the domain validation challenge path during initial issuance. Once Certbot obtains the certificate, Nginx enables the encrypted listener. Subsequent certificate renewal attempts run every twelve hours and reload Nginx after successful renewal. Keep port 80 reachable for renewal. If issuance fails, inspect proxy logs and verify the domain and inbound port. Initial failures retry after one hour.
+
+To use an externally managed certificate, set `BAIHUA_CERTIFICATE_MODE=provided`. Place the full certificate chain and its private key in the configured `BAIHUA_CERTIFICATE_VOLUME`, under `live/<domain>/fullchain.pem` and `live/<domain>/privkey.pem`. The volume is mounted at `/etc/letsencrypt`; it must contain the certificate before startup. After externally renewing the files, run `docker compose --env-file .env.production --profile production exec reverse-proxy nginx -s reload -c /run/baihua-nginx.conf`. Keep the private key protected and back up the certificate volume.
+
+When upgrading an existing deployment with the previous certificate volume layout, retain the old certificate volumes as a rollback backup. Nginx uses a separate `baihua-nginx-certificates` volume. It can obtain a new certificate automatically or use an externally supplied certificate in the documented layout. Existing DB, avatar and file volume names remain the same. The old certificate archive format is separate from the new Nginx certificate backup.
 
 ### Upgrade an existing deployment
 
@@ -159,7 +170,7 @@ docker compose --env-file .env.production --profile production up -d --build
 The server runs database migrations during startup. After the upgrade, check service health and inspect recent logs:
 
 ```bash
-docker compose --env-file .env.production --profile production exec -T server curl -fsS http://127.0.0.1:2424/greet
+docker compose --env-file .env.production --profile production exec -T server curl -fsS --unix-socket /run/baihua-origin/application.sock http://localhost/greet
 docker compose --env-file .env.production --profile production logs --tail=100
 ```
 
@@ -178,10 +189,10 @@ docker run --rm --mount type=volume,src=baihua-file-data,dst=/files,readonly --m
 docker compose --env-file .env.production --profile production start server
 ```
 
-Back up Caddy's certificate state into the same directory:
+Back up Nginx's certificate state into the same directory:
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-caddy-data,dst=/caddy-data,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /caddy-data -cf /backups/caddy-data.tar .
+docker run --rm --mount type=volume,src=baihua-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
 ```
 
 Restore into a freshly provisioned stack with an empty database and empty data volumes. Select an existing backup directory, start only the database, then restore the database, avatars, and file message bytes before starting the server:
@@ -195,14 +206,22 @@ docker run --rm --mount type=volume,src=baihua-file-data,dst=/files --mount "typ
 docker compose --env-file .env.production --profile production up -d server
 ```
 
-If the backup includes `caddy-data.tar`, restore it to the empty certificate volume and then start Caddy:
+If the backup includes `nginx-certificates.tar`, restore it to the empty certificate volume and then start Nginx:
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-caddy-data,dst=/caddy-data --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /caddy-data -xf /backups/caddy-data.tar
+docker run --rm --mount type=volume,src=baihua-nginx-certificates,dst=/certificates --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
 docker compose --env-file .env.production --profile production up -d reverse-proxy
 ```
 
 Check the server health, log in with an existing account, retrieve an uploaded avatar, and download a file message after each restore rehearsal. Stop the server before restoring data into an existing deployment; do not overwrite a live database.
+
+### Deployment isolation and verification
+
+Keep the existing volume names when upgrading. For an independent second installation, choose a distinct Compose project name and set `BAIHUA_DATABASE_VOLUME`, `BAIHUA_AVATAR_VOLUME`, `BAIHUA_FILE_VOLUME`, `BAIHUA_CERTIFICATE_VOLUME` to new names. Select unused `BAIHUA_DATABASE_PORT`, `BAIHUA_GREETING_PORT`, and `BAIHUA_PUBLIC_PORT`, or a separate `BAIHUA_PUBLIC_BIND_ADDRESS`. Changing a volume name does not migrate its contents.
+
+The strict post-quantum deployment defaults to project `baihua-post-quantum`. Existing installations that used the directory name must explicitly retain their original project name with `--project-name` to continue using their volumes.
+
+The commit validation workflow uses the same policy for development, main, and release branches. It reuses recorded validation for identical commits and merges whose file tree matches a validated parent, runs Rust unit tests, and checks every target with Rust 1.88.0, matching the production builder. Integration includes both the container suite and the local fixture suite with Vault, anonymous relay, and offline key rewrapping. `python3 tests/check_deployments.py` additionally checks all three deployment files with temporary projects and disposable volumes; it expects prebuilt `baihua-server-integration:latest`, `baihua-entry-integration:latest` (the `strict` target), and `baihua-standard-entry-integration:latest` (the `standard` target) images and OpenSSL with the required algorithms. Set `BAIHUA_TEST_SERVER_IMAGE`, `BAIHUA_TEST_ENTRY_IMAGE`, `BAIHUA_TEST_STANDARD_ENTRY_IMAGE`, or `BAIHUA_TEST_OPENSSL_BINARY` to use other test images or binaries. On Linux, `tests/openssl_container.sh` uses the entry image's OpenSSL and shares only the temporary directory and host network for deployment probes.
 
 ---
 

@@ -1,4 +1,5 @@
-name: check
+name: commit validation
+run-name: Validate commit ${{ github.event.pull_request.head.sha || github.sha }}
 
 on:
   push:
@@ -6,20 +7,89 @@ on:
   pull_request:
     branches: [develop, main]
 
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: commit-validation-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: false
+  queue: max
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      run_validation: ${{ steps.previous.outputs.run_validation }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: find completed validation for this commit
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          COMMIT_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          CURRENT_RUN: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          if [ "$RUN_ATTEMPT" != 1 ]; then
+            echo "run_validation=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          current_tree=$(git rev-parse "$COMMIT_REVISION^{tree}")
+          equivalent_revisions="$COMMIT_REVISION"
+          for parent_revision in $(git show -s --format=%P "$COMMIT_REVISION"); do
+            if [ "$(git rev-parse "$parent_revision^{tree}")" = "$current_tree" ]; then
+              equivalent_revisions="$equivalent_revisions $parent_revision"
+            fi
+          done
+          for equivalent_revision in $equivalent_revisions; do
+            completed_runs=$(gh api --paginate --method GET \
+              "repos/$REPOSITORY/actions/workflows/check.yml/runs" \
+              -f head_sha="$equivalent_revision" -f status=completed -f per_page=100 \
+              --jq '.workflow_runs[] | select(.name == "commit validation") | .id')
+            for previous_run in $completed_runs; do
+              if [ "$previous_run" = "$CURRENT_RUN" ]; then
+                continue
+              fi
+              completed_validation=$(gh api --paginate \
+                "repos/$REPOSITORY/actions/runs/$previous_run/jobs?per_page=100" \
+                --jq '.jobs[] | select(.name == "record completed validation" and (.conclusion == "success" or .conclusion == "failure")) | .conclusion')
+              if [ -n "$completed_validation" ]; then
+                echo "Reusing completed validation from run $previous_run: $completed_validation."
+                if [ "$completed_validation" = failure ]; then
+                  echo "The previous validation failed. Re-run that workflow explicitly to retry." >&2
+                  exit 1
+                fi
+                echo "run_validation=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          done
+          echo "run_validation=true" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: prepare
+    if: needs.prepare.outputs.run_validation == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: install rust toolchain
         run: |
           rustup set profile minimal
-          rustup toolchain install stable --component rustfmt --component clippy
-          rustup default stable
+          rustup toolchain install 1.88.0 --component rustfmt --component clippy
+          rustup default 1.88.0
 
       - name: rust cache
         uses: Swatinem/rust-cache@v2
@@ -31,7 +101,105 @@ jobs:
         run: cargo check --locked
 
       - name: clippy
-        run: cargo clippy --locked -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: unit tests
+        run: cargo test --locked
+
+  integration:
+    needs: prepare
+    if: needs.prepare.outputs.run_validation == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: build integration server image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: baihua-server-integration:latest
+          cache-from: type=gha,scope=integration
+          cache-to: type=gha,mode=max,scope=integration
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install python dependencies
+        run: pip install -r tests/requirements.txt
+
+      - name: integration tests
+        env:
+          BAIHUA_TEST_PREBUILT_IMAGE: "1"
+        run: python3 tests/run_tests.py --docker --skip-checks
+
+      - name: build deployment entry image
+        run: docker build --target strict -t baihua-entry-integration:latest deploy/nginx
+
+      - name: build standard entry image
+        run: docker build --target standard -t baihua-standard-entry-integration:latest deploy/nginx
+
+      - name: deployment checks
+        env:
+          BAIHUA_TEST_OPENSSL_BINARY: ${{ github.workspace }}/tests/openssl_container.sh
+        run: python3 tests/check_deployments.py
+
+      - name: security startup rejection tests
+        run: python3 tests/check_security_startup.py
+
+  local-integration:
+    needs: prepare
+    if: needs.prepare.outputs.run_validation == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: install Rust toolchain
+        run: rustup toolchain install 1.88.0 --profile minimal && rustup default 1.88.0
+      - uses: Swatinem/rust-cache@v2
+      - name: install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ libssl-dev pkg-config
+      - name: build entry image
+        run: docker build --target strict -t baihua-entry-integration:latest deploy/nginx
+      - name: install Python dependencies
+        run: pip install -r tests/requirements.txt
+      - name: managed encryption and anonymous relay tests
+        env:
+          BAIHUA_TEST_OPENSSL_BINARY: ${{ github.workspace }}/tests/openssl_container.sh
+        run: python3 tests/run_tests.py --skip-checks --verify-rewrap
+      - name: public greeting transport
+        run: python3 tests/check_greet_transport.py "$(hostname -I | awk '{print $1}')"
+
+  dependency-audit:
+    needs: prepare
+    if: needs.prepare.outputs.run_validation == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: install prebuilt cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
+      - name: audit Rust dependencies
+        run: cargo audit --file Cargo.lock
 
   dependency-review:
     if: github.event_name == 'pull_request'
@@ -45,3 +213,45 @@ jobs:
         uses: actions/dependency-review-action@v4
         with:
           fail-on-severity: high
+
+  record-completed-validation:
+    name: record completed validation
+    needs: [prepare, check, integration, local-integration, dependency-audit]
+    if: always() && needs.prepare.result == 'success' && !cancelled()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: record validation outcome
+        env:
+          RUN_VALIDATION: ${{ needs.prepare.outputs.run_validation }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          CONTAINER_RESULT: ${{ needs.integration.result }}
+          LOCAL_RESULT: ${{ needs.local-integration.result }}
+          AUDIT_RESULT: ${{ needs.dependency-audit.result }}
+        run: |
+          if [ "$RUN_VALIDATION" = false ]; then
+            exit 0
+          fi
+          test "$RUN_VALIDATION" = true
+          test "$CHECK_RESULT" = success
+          test "$CONTAINER_RESULT" = success
+          test "$LOCAL_RESULT" = success
+          test "$AUDIT_RESULT" = success
+
+  validation:
+    name: validation
+    needs: [prepare, record-completed-validation, dependency-review]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: verify validation result
+        env:
+          PREPARATION_RESULT: ${{ needs.prepare.result }}
+          VALIDATION_RESULT: ${{ needs.record-completed-validation.result }}
+          DEPENDENCY_REVIEW_RESULT: ${{ needs.dependency-review.result }}
+        run: |
+          test "$PREPARATION_RESULT" = success
+          test "$VALIDATION_RESULT" = success
+          case "$DEPENDENCY_REVIEW_RESULT" in
+            success|skipped) ;;
+            *) exit 1 ;;
+          esac

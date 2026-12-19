@@ -39,7 +39,7 @@ def log(message):
 def run_checks():
     checks = (
         ("formatting", ["cargo", "fmt", "--check"]),
-        ("linting", ["cargo", "clippy", "--locked", "--", "-D", "warnings"]),
+        ("linting", ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]),
     )
     for label, command in checks:
         log(f"Checking {label}...")
@@ -259,23 +259,7 @@ class TestRun:
         self.environment["BAIHUA_VAULT_TRANSIT_SOCKET"] = str(self.vault_fixture.socket)
         self.environment["BAIHUA_TEST_VAULT_FAILURE"] = str(self.vault_fixture.failure)
 
-    def start_local_relay(self):
-        import psycopg2
-        from psycopg2 import sql
-
-        database = self.environment["POSTGRES_DB"]
-        relay_database = f"baihua_test_relay_{self.identifier}"
-        connection = psycopg2.connect(
-            host=self.environment["POSTGRES_HOST"], port=self.environment["POSTGRES_PORT"],
-            dbname=database, user=self.environment["POSTGRES_USER"], password=self.environment["POSTGRES_PASSWORD"],
-        )
-        connection.autocommit = True
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(relay_database)))
-                self.relay_database = relay_database
-        finally:
-            connection.close()
+    def prepare_relay_policy(self):
         temporary = self.temporary_directory
         key = temporary / "relay-policy.key"
         public_key = temporary / "relay-policy-public.der"
@@ -299,6 +283,26 @@ class TestRun:
         subprocess.run([openssl, "pkeyutl", "-sign", "-inkey", str(key), "-rawin", "-in", str(payload), "-out", str(signature)], check=True, capture_output=True)
         policy.write_text(json.dumps({"payload": base64.b64encode(payload.read_bytes()).decode(),
             "signature": base64.b64encode(signature.read_bytes()).decode()}))
+        return policy, public_key_encoded
+
+    def start_local_relay(self):
+        import psycopg2
+        from psycopg2 import sql
+
+        database = self.environment["POSTGRES_DB"]
+        relay_database = f"baihua_test_relay_{self.identifier}"
+        connection = psycopg2.connect(
+            host=self.environment["POSTGRES_HOST"], port=self.environment["POSTGRES_PORT"],
+            dbname=database, user=self.environment["POSTGRES_USER"], password=self.environment["POSTGRES_PASSWORD"],
+        )
+        connection.autocommit = True
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(relay_database)))
+                self.relay_database = relay_database
+        finally:
+            connection.close()
+        policy, public_key_encoded = self.prepare_relay_policy()
         endpoint = f"127.0.0.1:{choose_port()}"
         relay_environment = self.environment.copy()
         relay_environment.update({

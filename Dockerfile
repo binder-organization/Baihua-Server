@@ -10,9 +10,7 @@
 # =============================================================================
 
 # Stage 1: Build ---------------------------------------------------------------
-# Use BUILDPLATFORM so the builder runs on the host CPU architecture.
-FROM --platform=$BUILDPLATFORM rust:1.88-slim-bookworm AS builder
-ARG TARGETPLATFORM
+FROM rust:1.88.0-slim-bookworm AS builder
 WORKDIR /app
 
 # Install build-time system dependencies
@@ -69,7 +67,7 @@ EXPOSE 2424
 # For standalone runs, ensure the database is reachable before this container starts.
 # ---------------------------------------------------------------------------
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:2424/greet
+    CMD if [ -n "${BAIHUA_PROXY_SOCKET:-}" ]; then curl -f --unix-socket "$BAIHUA_PROXY_SOCKET" http://localhost/greet; elif [ -n "${BAIHUA_RELAY_PROXY_SOCKET:-}" ]; then curl -f --unix-socket "$BAIHUA_RELAY_PROXY_SOCKET" http://localhost/health; else curl -f http://localhost:2424/greet; fi
 
 # ---------------------------------------------------------------------------
 # REQUIRED RUNTIME ENVIRONMENT VARIABLES

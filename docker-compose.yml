@@ -3,13 +3,12 @@ services:
     networks:
       - database
     image: postgres:18
-    container_name: baihua-database
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
     ports:
-      - "127.0.0.1:2423:5432"
+      - "127.0.0.1:${BAIHUA_DATABASE_PORT:-2423}:5432"
     volumes:
       - data:/var/lib/postgresql
     restart: always
@@ -26,16 +25,17 @@ services:
     profiles:
       - production
     build: .
-    container_name: baihua-server
     volumes:
       - avatars:/app/.baihua/avatars
       - files:/app/.baihua/files
+      - origin_socket:/run/baihua-origin
     environment:
       BAIHUA_ENV: production
       BAIHUA_DIR: /app/.baihua
       BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT: ${BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT:-true}
       BAIHUA_GREET_MESSAGE: ${BAIHUA_GREET_MESSAGE:-}
       BAIHUA_DOMAIN: ${BAIHUA_DOMAIN}
+      BAIHUA_VERIFICATION_BASE_URL: ${BAIHUA_VERIFICATION_BASE_URL:-https://${BAIHUA_DOMAIN}:${BAIHUA_PUBLIC_PORT:-2424}}
       BAIHUA_MAIL_SENDER_ADDRESS: ${BAIHUA_MAIL_SENDER_ADDRESS:-}
       BAIHUA_MAIL_SENDER_NAME: ${BAIHUA_MAIL_SENDER_NAME:-}
       BAIHUA_MAIL_SERVER_ADDRESS: ${BAIHUA_MAIL_SERVER_ADDRESS:-}
@@ -53,7 +53,7 @@ services:
       BAIHUA_SESSION_RETRY_ENCRYPTION_KEY: ${BAIHUA_SESSION_RETRY_ENCRYPTION_KEY}
       BAIHUA_SESSION_RETRY_PREVIOUS_ENCRYPTION_KEY: ${BAIHUA_SESSION_RETRY_PREVIOUS_ENCRYPTION_KEY:-}
       BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET:-}
-      BAIHUA_TRUSTED_PROXY_HOSTS: reverse-proxy
+      BAIHUA_PROXY_SOCKET: /run/baihua-origin/application.sock
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_HOST: database
@@ -64,24 +64,38 @@ services:
     depends_on:
       database:
         condition: service_healthy
-      reverse-proxy:
-        condition: service_started
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--unix-socket", "/run/baihua-origin/application.sock", "http://localhost/greet"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     restart: always
 
   reverse-proxy:
+    profiles:
+      - production
+    depends_on:
+      server:
+        condition: service_healthy
     networks:
       - origin
-    image: caddy:2.11.6
+    build:
+      context: deploy/nginx
+      target: standard
     ports:
-      - "80:80"
-      - "2424:2424"
+      - "${BAIHUA_PUBLIC_BIND_ADDRESS:-0.0.0.0}:${BAIHUA_GREETING_PORT:-80}:80"
+      - "${BAIHUA_PUBLIC_BIND_ADDRESS:-0.0.0.0}:${BAIHUA_PUBLIC_PORT:-2424}:2424"
     environment:
       BAIHUA_DOMAIN: ${BAIHUA_DOMAIN:-localhost}
+      BAIHUA_PUBLIC_PORT: ${BAIHUA_PUBLIC_PORT:-2424}
+      BAIHUA_CERTIFICATE_MODE: ${BAIHUA_CERTIFICATE_MODE:-automatic}
+      BAIHUA_ACME_EMAIL: ${BAIHUA_ACME_EMAIL:-}
+      BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS: ${BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS:-120}
       BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET:-}
     volumes:
-      - ./deploy/caddy:/etc/caddy:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      - certificates:/etc/letsencrypt
+      - origin_socket:/run/baihua-origin:ro
     restart: unless-stopped
 
 networks:
@@ -91,12 +105,11 @@ networks:
 
 volumes:
   data:
-    name: baihua-postgres-data
+    name: ${BAIHUA_DATABASE_VOLUME:-baihua-postgres-data}
   avatars:
-    name: baihua-avatar-data
+    name: ${BAIHUA_AVATAR_VOLUME:-baihua-avatar-data}
   files:
-    name: baihua-file-data
-  caddy_data:
-    name: baihua-caddy-data
-  caddy_config:
-    name: baihua-caddy-config
+    name: ${BAIHUA_FILE_VOLUME:-baihua-file-data}
+  certificates:
+    name: ${BAIHUA_CERTIFICATE_VOLUME:-baihua-nginx-certificates}
+  origin_socket:

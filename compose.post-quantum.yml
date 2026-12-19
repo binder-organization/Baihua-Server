@@ -1,3 +1,4 @@
+name: ${BAIHUA_POST_QUANTUM_PROJECT:-baihua-post-quantum}
 services:
   database:
     image: postgres:18
@@ -71,13 +72,19 @@ services:
           create_host_path: false
     healthcheck:
       test: ["CMD", "curl", "--fail", "--unix-socket", "/run/baihua-origin/application.sock", "http://localhost/greet"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     depends_on:
       database:
         condition: service_healthy
     restart: unless-stopped
 
   entry:
-    build: deploy/post-quantum
+    build:
+      context: deploy/nginx
+      target: strict
     networks:
       - public
     ports:

@@ -39,6 +39,7 @@
 - **Docker**（用于 PostgreSQL 数据库）
 - **Rust 工具链**（stable，包含 rustfmt 和 clippy）
 - **Python 3.10+**，并执行 `pip install -r tests/requirements.txt`（用于测试）
+- **OpenSSL**（用于创建隔离测试邮件证书）
 
 ### 开发模式
 
@@ -55,11 +56,13 @@ cargo run
 
 服务端运行在 `http://localhost:2424`，终端中会启动交互式控制台——输入 `help` 查看命令。
 
-如需运行完整的测试套件（编译 + 数据库 + 服务端 + pytest）：
+如需运行完整的测试套件（编译 + 隔离数据库 + 加密测试邮件服务器 + 服务端 + pytest）：
 
 ```bash
 python3 tests/run_tests.py
 ```
+
+使用 `python3 tests/run_tests.py --docker` 在容器内运行服务端。在 macOS 上使用 Colima 时，测试运行器会将临时文件目录放在用户主目录下，以便 Docker 访问绑定挂载。如果手动运行容器并使用其他绑定挂载，请选择与 Colima 虚拟机共享且 `baihua` 用户可写的宿主机目录。
 
 ### 生产部署
 
@@ -68,7 +71,7 @@ python3 tests/run_tests.py
 ```bash
 # 1. 准备生产环境变量
 cp .env.production.example .env.production
-# 然后编辑 .env.production，填入你的生产配置。
+# 然后编辑 .env.production，自动申请证书时需要填写 BAIHUA_ACME_EMAIL。
 
 # 2. 构建并启动所有服务（首次构建可能需要 10-15 分钟）
 docker compose --env-file .env.production --profile production up -d --build
@@ -78,40 +81,43 @@ docker compose --env-file .env.production --profile production up -d --build
 > 后续构建耗时取决于哪些构建层仍可使用缓存。
 > 如需查看构建进度，去掉 `-d` 参数：`docker compose --env-file .env.production --profile production up --build`。
 
+在 `.env.production` 中配置邮箱验证：设置发信地址、服务器和密码，并检查验证地址与公开域名一致。该文件中的非空邮件配置会覆盖 `config.toml`；邮件密码只从环境读取。生产环境不需要额外的配置文件。
+
+在 `.env.production` 中设置 `BAIHUA_GREET_MESSAGE` 可自定义公开的 `/greet` 问候语。默认值为 `Hello Baihua.`。响应始终包含 `server_identity: "baihua"`，客户端不必依赖问候语识别服务器。
+
 公开部署前，请先检查这些事项：
 
 - 部署主机已经安装 Docker 和 Docker Compose。
 - 将 `BAIHUA_DOMAIN` 指向部署主机。
 - 允许外部访问 80 和 2424 端口。80 端口用于明文问候、证书验证和其他路径的跳转；客户端通过 2424 端口建立加密连接。
-- 将 `POSTGRES_PASSWORD` 和 `JWT_SECRET` 替换为强随机值。
+- 将 `POSTGRES_PASSWORD` 和 `BAIHUA_SESSION_RETRY_ENCRYPTION_KEY` 替换为强随机值，并生成独立的 `BAIHUA_TRUSTED_PROXY_SECRET`。
+- 将自动模式证书管理所需的 `BAIHUA_ACME_EMAIL` 设置为运维联系邮箱。
 - 不要将 `.env.production` 提交到版本控制。
-- 升级前备份数据库和头像数据卷。
+- 升级前备份数据库、头像和文件消息数据卷。
 
 启动后包含数据库、服务端和加密公开入口：
 
-| 服务           | 容器名               | 端口       |
-|--------------|-------------------|----------|
-| **database** | `baihua-database` | 2423（仅本机） |
-| **server**   | `baihua-server`   | 仅限 Docker 内部网络 |
-| **reverse proxy** | `caddy` | 80 用于明文问候、证书验证和其他路径的跳转；2424 用于加密连接 |
+| 服务 | 容器 | 端口 |
+|------|------|------|
+| **database** | 由 Compose 管理 | 2423（仅本机） |
+| **server** | 由 Compose 管理 | 仅使用受保护的 Unix 套接字 |
+| **reverse proxy** | 由 Compose 管理 | 80 用于明文问候、证书验证和其他路径的跳转；2424 用于加密连接 |
 
-数据库端口只绑定到部署主机的本地地址，不会暴露到互联网。服务端没有主机端口映射，Caddy 通过 Docker 内部网络访问服务端。客户端使用 `https://BAIHUA_DOMAIN:2424` 连接；80 端口直接提供明文 `/greet`，并用于证书验证及其他路径的跳转。WebSocket 客户端使用 `wss://BAIHUA_DOMAIN:2424/websocket` 连接。数据库记录保存在 `baihua-postgres-data` 卷，上传的头像保存在 `baihua-avatar-data` 卷。
+数据库端口只绑定到部署主机的本地地址，不会暴露到互联网。服务端没有主机端口映射；Nginx 通过受保护的共享 Unix 套接字访问服务端。客户端使用 `https://BAIHUA_DOMAIN:2424` 连接，WebSocket 客户端使用 `wss://BAIHUA_DOMAIN:2424/websocket` 连接。80 端口直接提供明文 `/greet`，并用于证书验证及其他路径的跳转。上传的头像保存在 `baihua-avatar-data` 卷，文件消息字节保存在 `baihua-file-data` 卷，数据库记录保存在 `baihua-postgres-data` 卷。
 
-在 `.env.production` 中设置 `BAIHUA_GREET_MESSAGE` 可自定义公开的 `/greet` 问候语。默认值为 `Hello Baihua.`。响应始终包含 `server_identity: "baihua"`，客户端不必依赖问候语识别服务器。
-
-生产环境要求加密传输时，应用同时校验代理来源地址和共享秘密，再接收代理提供的加密连接标记。公开的 `/greet` 接口允许任意来源直接明文访问，无需代理身份验证。两种部署入口均通过 80 端口提供该接口，严格部署可用 `BAIHUA_GREETING_PORT` 修改问候端口。使用其他反向代理时，需在终止加密连接后覆盖 `X-Forwarded-Proto`，将其设为 `https`。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
+生产环境要求加密传输时，服务端只接受经由已配置的受保护代理套接字并携带匹配代理共享秘密的加密请求。公开的 `/greet` 接口允许任意来源直接明文访问，无需代理身份验证。所有部署入口均在 80 端口提供该接口，可通过 `BAIHUA_GREETING_PORT` 修改问候端口。其他反向代理必须在终止加密连接后将 `X-Forwarded-Proto` 覆盖为 `https`，将 `X-Real-IP` 设置为客户端地址，并发送匹配的代理共享秘密。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
 
 严格后量子部署使用[独立的 Compose 文件](../../compose.post-quantum.yml)和[环境变量模板](../../.env.post-quantum.example)，需要自建后量子根证书和兼容客户端。[部署指南](https://binder-organize.github.io/Baihua-Server-Docs/zh-CN/docs/v0.1.5/deployment)说明如何分发证书、授权发信和验收入站连接。
 
-如需公开访问，在 `.env.production` 中将 `BAIHUA_DOMAIN` 设为指向此主机的域名，并允许外部连接端口 80 和 2424。Caddy 会随生产配置自动启动、申请并续期证书，直接提供明文 `/greet`，并将其他未加密请求跳转到 2424 端口。服务端默认强制加密；只有确实需要接受未加密请求时，才将 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 设为 `false`：
+如需公开访问，在 `.env.production` 中将 `BAIHUA_DOMAIN` 设为指向此主机的域名，并允许外部连接端口 80 和 2424。Nginx 会随生产配置自动启动，通过 Certbot 申请并续期证书，直接提供明文 `/greet`，并将其他未加密请求跳转到 2424 端口。服务端默认强制加密；只有确实需要接受未加密请求时，才将 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 设为 `false`：
 
 ```bash
 docker compose --env-file .env.production --profile production up -d --build
 ```
 
-反向代理负责管理证书和转发 WebSocket 连接，证书状态保存在 `baihua-caddy-data` 卷。服务端和数据库端口不会暴露到互联网。
+Nginx 负责转发 WebSocket 连接，Certbot 负责管理公开证书，证书状态保存在 `baihua-nginx-certificates` 卷。服务端和数据库端口不会暴露到互联网。
 
-如果你已经使用其他反向代理、负载均衡或入口控制器，请从 Compose 部署中移除 `reverse-proxy` 服务，并让现有入口代理通过 Docker 内部网络转发到服务端。同时确认它提供加密连接并转发 WebSocket 升级请求。
+如果你已经使用其他反向代理、负载均衡或入口控制器，请从 Compose 部署中移除 `reverse-proxy` 服务，并将受保护的源站套接字卷挂载到现有入口，将流量转发到 `/run/baihua-origin/application.sock`。提供独立的代理共享秘密，并覆盖客户端地址与转发协议请求头。确保该入口提供加密连接并转发 WebSocket 升级请求。
 
 服务端依赖数据库健康检查才启动，并自带 Docker HEALTHCHECK（`GET /greet`）。查看日志：
 
@@ -119,13 +125,26 @@ docker compose --env-file .env.production --profile production up -d --build
 docker compose --env-file .env.production --profile production logs -f
 ```
 
-停止服务并保留数据库、头像及证书数据卷：
+停止服务并保留数据库记录、上传头像、文件消息字节及证书：
 
 ```bash
 docker compose --env-file .env.production --profile production down
 ```
 
+
+### 标准 Nginx 证书管理
+
+所有部署均从 `deploy/nginx` 构建 Nginx 入口。标准构建增加 Certbot 以管理公开证书；严格后量子和匿名中继共用 Nginx 与 OpenSSL 基础镜像，不包含 Certbot，仍要求分别提供专用私有证书。
+
+自动申请公开证书时，保留 `BAIHUA_CERTIFICATE_MODE=automatic`，将 `BAIHUA_ACME_EMAIL` 设置为运维联系邮箱，并保证公开域名解析到本机且外部可以访问 Nginx 的 80 端口。该设置会自动接受证书颁发机构的条款。首次签发期间 Nginx 提供 `/greet` 和域名验证路径，取得证书后开启加密监听。此后每十二小时检查一次续期，续期成功会重新加载 Nginx。应保留 80 端口以便续期；首次签发失败时每小时重试，检查代理日志、域名解析和端口可达性。
+
+使用外部管理的证书时，设置 `BAIHUA_CERTIFICATE_MODE=provided`。将完整证书链和私钥分别放入 `BAIHUA_CERTIFICATE_VOLUME` 中的 `live/<域名>/fullchain.pem` 和 `live/<域名>/privkey.pem`。证书卷挂载至 `/etc/letsencrypt`，启动前必须已有证书。外部更新证书后运行 `docker compose --env-file .env.production --profile production exec reverse-proxy nginx -s reload -c /run/baihua-nginx.conf`。妥善保护私钥并备份证书卷。
+
+从使用旧证书卷布局的既有部署升级时，保留旧证书卷用于回滚备份。Nginx 使用独立的 `baihua-nginx-certificates` 卷，可以自动重新申请证书，也可以按上述格式提供外部证书。原有 DB、头像和文件卷名保持不变。旧证书归档格式与新 Nginx 证书备份不同。
+
 ### 升级已有部署
+
+当前开发版数据库结构会为新数据库合并整理。通过早期迁移文件初始化的数据库无法直接使用这些变更后的文件，因为迁移校验和不同。升级前请保留数据，并为新版本准备专用的升级路径。
 
 先备份生产数据，再更新仓库并重新构建容器：
 
@@ -137,13 +156,13 @@ docker compose --env-file .env.production --profile production up -d --build
 服务端启动时会自动执行数据库迁移。升级后检查服务健康状态并查看最近日志：
 
 ```bash
-docker compose --env-file .env.production --profile production exec -T server curl -fsS http://127.0.0.1:2424/greet
+docker compose --env-file .env.production --profile production exec -T server curl -fsS --unix-socket /run/baihua-origin/application.sock http://localhost/greet
 docker compose --env-file .env.production --profile production logs --tail=100
 ```
 
-### 备份与恢复
+### 备份与恢复生产数据
 
-在维护窗口中先停止服务端，再一起备份数据库与头像，避免备份期间的头像上传造成数据不一致。备份结束后重新启动服务端；命令失败时也要重新启动。将备份目录复制到另一台主机的受保护存储中：
+在维护窗口中备份数据库、上传的头像和文件消息字节。先停止服务端，使本地文件与数据库记录保持一致；备份命令执行完后重新启动服务端，即使某条命令失败也要重启。以下命令为每次备份创建一个独立的私有目录；将该目录复制到另一台主机的受保护存储中，并定期测试完整恢复。同时将 `.env.production` 和任何自定义服务端配置保存在受保护存储中。
 
 ```bash
 umask 077
@@ -152,33 +171,43 @@ mkdir -p "$backup_directory"
 docker compose --env-file .env.production --profile production stop server
 docker compose --env-file .env.production exec -T database sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
 docker run --rm --mount type=volume,src=baihua-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
+docker run --rm --mount type=volume,src=baihua-file-data,dst=/files,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
 docker compose --env-file .env.production --profile production start server
 ```
 
-还应将 Caddy 的证书状态备份到同一个目录：
+还应将 Nginx 的证书状态备份到同一个目录：
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-caddy-data,dst=/caddy-data,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /caddy-data -cf /backups/caddy-data.tar .
+docker run --rm --mount type=volume,src=baihua-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
 ```
 
-恢复时使用全新的空数据库与空数据卷。选择已有备份目录，先只启动数据库，再恢复数据库和头像，最后启动服务端：
+恢复时使用全新创建的、数据库与数据卷均为空的服务栈。选择已有备份目录，先只启动数据库，然后在启动服务端之前恢复数据库、头像和文件消息字节：
 
 ```bash
 backup_directory=backups/SELECTED_BACKUP_DIRECTORY
 docker compose --env-file .env.production up -d --wait database
 docker compose --env-file .env.production exec -T database sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
 docker run --rm --mount type=volume,src=baihua-avatar-data,dst=/avatars --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
+docker run --rm --mount type=volume,src=baihua-file-data,dst=/files --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
 docker compose --env-file .env.production --profile production up -d server
 ```
 
-将 `caddy-data.tar` 恢复到空的证书数据卷，然后启动公开入口：
+如果备份中包含 `nginx-certificates.tar`，将其恢复到空的证书数据卷，然后启动 Nginx：
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-caddy-data,dst=/caddy-data --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /caddy-data -xf /backups/caddy-data.tar
+docker run --rm --mount type=volume,src=baihua-nginx-certificates,dst=/certificates --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
 docker compose --env-file .env.production --profile production up -d reverse-proxy
 ```
 
-每次恢复演练后，检查服务健康状态、用已有账号登录，并获取一次已上传头像。恢复到已有部署前先停止服务端，不要覆盖运行中的数据库。安全保存 `.env.production` 和自定义配置。
+每次恢复演练后，检查服务端健康状态、用已有账号登录、获取一次已上传头像，并下载一条文件消息。向现有部署恢复数据前先停止服务端，不要覆盖正在使用的数据库。
+
+### 部署隔离与验证
+
+升级时保留原有卷名。部署另一套独立实例时，选择不同的 Compose 项目名，并将 `BAIHUA_DATABASE_VOLUME`、`BAIHUA_AVATAR_VOLUME`、`BAIHUA_FILE_VOLUME`、`BAIHUA_CERTIFICATE_VOLUME` 设置为新名称。同时选择未占用的 `BAIHUA_DATABASE_PORT`、`BAIHUA_GREETING_PORT` 和 `BAIHUA_PUBLIC_PORT`，或独立的 `BAIHUA_PUBLIC_BIND_ADDRESS`。修改卷名不会迁移其中的数据。
+
+严格后量子部署默认使用项目名 `baihua-post-quantum`。此前使用目录名作为项目名的既有安装必须通过 `--project-name` 显式保留原项目名，才能继续使用原有卷。
+
+提交验证工作流对开发、主线和发布分支使用相同策略。对于相同提交以及文件树与已验证父提交一致的合并提交，工作流会复用已记录的验证结果；同时运行 Rust 单元测试，并使用与生产构建一致的 Rust 1.88.0 检查所有目标。集成测试包括容器测试套件和本地模拟测试套件，覆盖 Vault、匿名中继和离线密钥重新包装。`python3 tests/check_deployments.py` 还会使用临时项目和可丢弃的数据卷检查全部三个部署文件；它要求预先构建 `baihua-server-integration:latest`、`baihua-entry-integration:latest`（`strict` 目标）和 `baihua-standard-entry-integration:latest`（`standard` 目标）镜像，并需要具备所需算法的 OpenSSL。可通过 `BAIHUA_TEST_SERVER_IMAGE`、`BAIHUA_TEST_ENTRY_IMAGE`、`BAIHUA_TEST_STANDARD_ENTRY_IMAGE` 或 `BAIHUA_TEST_OPENSSL_BINARY` 指定其他测试镜像或可执行文件。在 Linux 上，`tests/openssl_container.sh` 使用入口镜像中的 OpenSSL，仅共享临时目录和主机网络以执行部署探针。
 
 ---
 
