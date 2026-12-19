@@ -75,7 +75,11 @@ pub(crate) async fn remove_member(
     let username = crate::user::normalize_username(&username)?;
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
-    lock_room(&mut transaction, room_id).await?;
+    if lock_room(&mut transaction, room_id).await? {
+        return Err(ErrorResponse::Conflict(
+            "End-to-end room membership is fixed.".to_string(),
+        ));
+    }
     let target = sqlx::query(
         "SELECT room_members.user_id, room_members.role FROM room_members
          JOIN users ON users.id = room_members.user_id
@@ -88,6 +92,7 @@ pub(crate) async fn remove_member(
     let target_id = target.as_ref().map(|row| row.get::<Uuid, _>("user_id"));
     let departure = if target_id == Some(authenticated_user.user_id) {
         depart_room(
+            &state,
             &mut transaction,
             room_id,
             authenticated_user.user_id,
@@ -137,7 +142,11 @@ pub(crate) async fn appoint_administrator(
     let username = crate::user::normalize_username(&username)?;
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
-    lock_room(&mut transaction, room_id).await?;
+    if lock_room(&mut transaction, room_id).await? {
+        return Err(ErrorResponse::Conflict(
+            "End-to-end room membership is fixed.".to_string(),
+        ));
+    }
     require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
     let member = sqlx::query(
         "SELECT room_members.user_id, room_members.role FROM room_members
@@ -151,6 +160,7 @@ pub(crate) async fn appoint_administrator(
     .ok_or_else(|| ErrorResponse::NotFound("Room member not found.".to_string()))?;
     if member.get::<String, _>("role") != ROLE_ADMIN {
         let event = promote_administrator(
+            &state,
             &mut transaction,
             room_id,
             authenticated_user.user_id,
@@ -169,6 +179,7 @@ pub(crate) async fn appoint_administrator(
 }
 
 async fn promote_administrator(
+    state: &ServerState,
     transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
     actor_id: Uuid,
@@ -182,6 +193,7 @@ async fn promote_administrator(
         .execute(&mut **transaction)
         .await?;
     record_room_event(
+        state,
         transaction,
         room_id,
         actor_id,
@@ -220,6 +232,7 @@ impl Departure {
 }
 
 pub(crate) async fn depart_room(
+    state: &ServerState,
     transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
     user_id: Uuid,
@@ -250,6 +263,19 @@ pub(crate) async fn depart_room(
         departure.hashes = super::file::delete_locked_room(transaction, room_id).await?;
         return Ok(departure);
     }
+    let end_to_end: bool =
+        sqlx::query_scalar("SELECT encryption_mode = 'end_to_end' FROM rooms WHERE id = $1")
+            .bind(room_id)
+            .fetch_one(&mut **transaction)
+            .await?;
+    if end_to_end {
+        sqlx::query("UPDATE rooms SET archived = true WHERE id = $1")
+            .bind(room_id)
+            .execute(&mut **transaction)
+            .await?;
+        delete_membership(transaction, room_id, user_id).await?;
+        return Ok(departure);
+    }
     if departing.get::<String, _>("role") == ROLE_ADMIN
         && members
             .iter()
@@ -277,6 +303,7 @@ pub(crate) async fn depart_room(
         })?;
         departure.event = Some(
             promote_administrator(
+                state,
                 transaction,
                 room_id,
                 user_id,

@@ -21,7 +21,7 @@ def main():
     def connect(
         *,
         version="-tls1_3",
-        groups="MLKEM768",
+        groups="X25519MLKEM768",
         signature="mldsa44",
         cipher="TLS_AES_256_GCM_SHA384",
         identity=arguments.hostname,
@@ -48,7 +48,7 @@ def main():
         "Protocol version: TLSv1.3",
         "Ciphersuite: TLS_AES_256_GCM_SHA384",
         "Verification: OK",
-        "MLKEM768",
+        "X25519MLKEM768",
         "mldsa44",
     )
     if (
@@ -72,7 +72,7 @@ def main():
 
     rejection_cases = (
         ("classical group", {"groups": "X25519"}, "alert"),
-        ("hybrid group", {"groups": "X25519MLKEM768"}, "alert"),
+        ("standalone post-quantum group", {"groups": "MLKEM768"}, "alert"),
         ("classical signature", {"signature": "ecdsa_secp256r1_sha256"}, "alert"),
         ("different cipher", {"cipher": "TLS_AES_128_GCM_SHA256"}, "alert"),
         ("older protocol", {"version": "-tls1_2", "groups": "X25519",

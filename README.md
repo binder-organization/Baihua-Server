@@ -109,7 +109,15 @@ When encrypted transport is required in production, the server accepts requests 
 
 The strict post-quantum deployment uses [a separate Compose file](compose.post-quantum.yml) and [environment template](.env.post-quantum.example). It requires a private post-quantum certificate authority and a compatible client. The [deployment guide](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/deployment#strict-post-quantum-transport-development-server) covers certificate distribution, the configured mail provider and transport acceptance.
 
-Run one server instance for each database and local file volume. File storage, active upload tracking, encrypted session state, and WebSocket connections are local to the server process. Multiple server instances require shared file storage and distributed coordination, which this version does not provide.
+### Chat encryption
+
+Ordinary rooms can be upgraded to server-managed encryption and downgraded after the required member confirmation. Managed room content and attachments are encrypted at rest with Vault Transit data-key wrapping. Add [the Vault socket overlay](compose.vault.yml) to the account deployment when using a protected external Vault proxy.
+
+New end-to-end sessions use the dedicated anonymous relay. [The relay Compose deployment](compose.relay.yml) provides a separate database, origin socket and public entry point. It requires an independently signed protocol-admission policy and a compatible client implementation. The [encryption and deployment guides](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/encrypted-chat) describe queue capabilities, ciphertext expiry and key management.
+
+After rotating the external Vault wrapping key, stop the account service and run `baihua-server --rewrap-managed-keys <version>` with the target key version and the regular deployment configuration. The offline pass is safe to retry.
+
+Run one server instance for each database and local file volume. File storage, active upload tracking, and WebSocket connections are local to the server process. An exclusive account DB deployment lock also protects offline maintenance. Multiple server instances require shared file storage and distributed coordination, which this version does not provide.
 
 File uploads default to a 5 gibibyte limit, a 50 gibibyte logical quota for each user, at most two concurrent uploads for each user, and a 30 second wait for the next upload chunk. Configure these values with `file.max_bytes`, `file.per_user_quota_bytes`, `file.maximum_concurrent_uploads_per_user`, and `file.upload_idle_timeout_secs` in `config.toml`. File upload requests are exempt from the ordinary request timeout; the upload idle timeout resets when another multipart chunk arrives.
 

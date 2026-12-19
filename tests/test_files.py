@@ -1,4 +1,3 @@
-import base64
 import concurrent.futures
 import hashlib
 import http.client
@@ -14,7 +13,6 @@ import psycopg2
 
 from conftest import accept_room_invitations
 from test_chat import _register_and_login
-from test_encrypted_chat import _active_encrypted_session
 
 
 def authorization(token):
@@ -399,38 +397,51 @@ class TestFileChat:
         assert not file_path.exists()
         assert stored_reference_count(content_hash) is None
 
-    def test_encrypted_file_uses_ciphertext_and_clears_after_session(
-        self, session: requests.Session, base_url: str
-    ):
-        with _active_encrypted_session(session, base_url, "encfile") as (
-            room_id, token, _, first_socket, _
-        ):
-            ciphertext = os.urandom(64)
-            content_hash = hashlib.sha256(ciphertext).hexdigest()
-            encrypted_metadata = base64.b64encode(os.urandom(48)).decode()
-            file_path = Path(os.environ["BAIHUA_TEST_FILES_DIRECTORY"]) / content_hash
-            upload = session.post(
-                f"{base_url}/api/v1/chat/rooms/{room_id}/files",
-                data={"sha256": content_hash, "encrypted_metadata": encrypted_metadata},
-                files={"file": ("private.txt", ciphertext, "text/plain")},
-                headers=authorization(token),
-            )
-            assert upload.status_code == 201, upload.text
-            attachment = upload.json()["data"]["file"]
-            assert attachment["name"] == "encrypted-file"
-            assert attachment["media_type"] == "application/octet-stream"
-            assert attachment["encrypted_metadata"] == encrypted_metadata
-            assert file_path.read_bytes() == ciphertext
-            assert stored_reference_count(content_hash) == 1
-            download = session.get(
-                f"{base_url}{attachment['download_url']}", headers=authorization(token)
-            )
-            assert download.content == ciphertext
-            first_socket.send('{"type":"encrypt_leave","data":{"room_id":"' + room_id + '"}}')
-            from test_encrypted_chat import _drain_until
-            _drain_until(first_socket, "encrypt_session_ended")
-            assert not file_path.exists()
-            assert stored_reference_count(content_hash) is None
+    def test_managed_file_uses_ciphertext_and_survives_downgrade(self, session, base_url):
+        import pytest
+        if not os.environ.get("BAIHUA_TEST_VAULT_FAILURE"):
+            pytest.skip("Requires local Transit fixture.")
+        token, _ = _register_and_login(session, base_url, prefix="managedfile")
+        created = session.post(f"{base_url}/api/v1/chat/rooms", headers=authorization(token),
+            json={"name":"Managed attachments", "encryption_mode":"server_managed"})
+        assert created.status_code == 201, created.text
+        room_id = created.json()["data"]["id"]
+        room_url = f"{base_url}/api/v1/chat/rooms/{room_id}"
+        content = os.urandom(200000)
+        content_hash = hashlib.sha256(content).hexdigest()
+        uploaded = session.post(f"{room_url}/files", headers=authorization(token),
+            data={"sha256":content_hash}, files={"file":("secret.txt",content,"text/plain")})
+        assert uploaded.status_code == 201, uploaded.text
+        attachment = uploaded.json()["data"]["file"]
+        assert attachment["name"] == "secret.txt"
+        assert session.get(f"{base_url}{attachment['download_url']}",headers=authorization(token)).content == content
+        partial = session.get(f"{base_url}{attachment['download_url']}",
+            headers={**authorization(token),"Range":"bytes=65480-131100"})
+        assert partial.status_code == 206, partial.text
+        assert partial.headers["Content-Range"] == "bytes 65480-131100/200000"
+        assert partial.content == content[65480:131101]
+        unsatisfiable = session.get(f"{base_url}{attachment['download_url']}",
+            headers={**authorization(token),"Range":"bytes=200000-"})
+        assert unsatisfiable.status_code == 416, unsatisfiable.text
+        assert unsatisfiable.headers["Content-Range"] == "bytes */200000"
+
+        ordinary_path = Path(os.environ["BAIHUA_TEST_FILES_DIRECTORY"]) / content_hash
+        assert not ordinary_path.exists()
+        proposed = session.post(f"{room_url}/encryption/downgrade",headers=authorization(token))
+        assert proposed.status_code == 202, proposed.text
+        transition = proposed.json()["data"]["transition_id"]
+        result = session.post(f"{room_url}/encryption/downgrade/{transition}/confirm",headers=authorization(token))
+        assert result.status_code == 202, result.text
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            data = session.get(f"{room_url}/encryption/transition",headers=authorization(token)).json()["data"]
+            if data["status"] == "completed":
+                break
+            assert data["status"] != "failed", data
+            time.sleep(0.2)
+        assert data["status"] == "completed", data
+        assert ordinary_path.read_bytes() == content
+        assert session.get(f"{base_url}{attachment['download_url']}",headers=authorization(token)).content == content
 
     def test_single_request_file_upload_can_exceed_regular_body_limit(
         self, session: requests.Session, base_url: str

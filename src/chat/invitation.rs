@@ -1,3 +1,4 @@
+use super::managed::{self, ObjectContext};
 use crate::ServerState;
 use crate::chat::{ROLE_MEMBER, lock_active_user, lock_room, require_room_administrator};
 use crate::common::StandardResponse;
@@ -120,6 +121,7 @@ pub(crate) async fn create_invitations(
         ));
     }
 
+    let vault = managed::room_vault(state, transaction, room_id).await?;
     let mut invitations = Vec::with_capacity(recipients.len());
     for (receiver_id, username) in recipients {
         let already_member: bool = sqlx::query_scalar(
@@ -152,12 +154,24 @@ pub(crate) async fn create_invitations(
             ));
         }
         let invitation_id = Uuid::now_v7();
+        let protected_message = match (vault, message.as_ref()) {
+            (Some(vault), Some(message)) => Some(
+                vault
+                    .seal(invitation_context(room_id, invitation_id), message)
+                    .await?,
+            ),
+            _ => None,
+        };
+        let original_message = protected_message
+            .is_none()
+            .then_some(message.as_deref())
+            .flatten();
         let inserted = sqlx::query(
-            "INSERT INTO room_invitations (id, room_id, sender_id, receiver_id, message, created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
+            "INSERT INTO room_invitations (id, room_id, sender_id, receiver_id, message, created_at, expires_at, managed_message)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              ON CONFLICT (room_id, receiver_id) WHERE status = 'pending' DO NOTHING",
-        ).bind(invitation_id).bind(room_id).bind(sender_id).bind(receiver_id).bind(&message)
-            .bind(created_at).bind(expires_at).execute(&mut **transaction).await?;
+        ).bind(invitation_id).bind(room_id).bind(sender_id).bind(receiver_id).bind(original_message)
+            .bind(created_at).bind(expires_at).bind(protected_message).execute(&mut **transaction).await?;
         if inserted.rows_affected() == 0 {
             return Err(ErrorResponse::Conflict(format!(
                 "{username} already has a pending invitation."
@@ -194,9 +208,10 @@ pub(crate) async fn list_invitations(
     let rows = sqlx::query(
         "SELECT invitation.id, rooms.id AS room_id,
                 CASE WHEN access.may_view_room THEN rooms.name END AS name,
+                CASE WHEN access.may_view_room THEN rooms.managed_name END AS managed_name,
                 CASE WHEN access.may_view_room THEN rooms.history_visibility END AS history_visibility,
                 sender.username AS sender_username, receiver.username AS receiver_username,
-                invitation.message, invitation.created_at, invitation.expires_at,
+                invitation.message, invitation.managed_message, invitation.created_at, invitation.expires_at,
                 CASE WHEN invitation.status = 'pending' AND invitation.expires_at <= now()
                     THEN 'expired' ELSE invitation.status END AS status
          FROM room_invitations AS invitation
@@ -217,24 +232,37 @@ pub(crate) async fn list_invitations(
     .bind(offset)
     .fetch_all(&state.pool)
     .await?;
-    let invitations: Vec<Value> = rows
-        .iter()
-        .take(limit as usize)
-        .map(|row| {
-            json!({
-                "id": row.get::<Uuid, _>("id"),
-                "room_id": row.get::<Uuid, _>("room_id"),
-                "room_name": row.get::<Option<String>, _>("name"),
+    let mut invitations = Vec::new();
+    for row in rows.iter().take(limit as usize) {
+        let room_id = row.get::<Uuid, _>("room_id");
+        let invitation_id = row.get::<Uuid, _>("id");
+        let room_name: Option<String> = managed::reveal(
+            &state,
+            managed::room_name_context(room_id),
+            row.get("managed_name"),
+            row.get("name"),
+        )
+        .await?;
+        let message: Option<String> = managed::reveal(
+            &state,
+            invitation_context(room_id, invitation_id),
+            row.get("managed_message"),
+            row.get("message"),
+        )
+        .await?;
+        invitations.push(json!({
+                "id": invitation_id,
+                "room_id": room_id,
+                "room_name": room_name,
                 "history_visibility": row.get::<Option<String>, _>("history_visibility"),
                 "sender_username": row.get::<Option<String>, _>("sender_username"),
                 "receiver_username": row.get::<String, _>("receiver_username"),
-                "message": row.get::<Option<String>, _>("message"),
+                "message": message,
                 "status": row.get::<String, _>("status"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
                 "expires_at": row.get::<DateTime<Utc>, _>("expires_at").to_rfc3339(),
-            })
-        })
-        .collect();
+        }));
+    }
     Ok(StandardResponse::success(
         StatusCode::OK,
         "Room invitations retrieved.".to_string(),
@@ -317,4 +345,12 @@ pub(crate) async fn handle_invitation(
         "Room invitation updated.".to_string(),
         json!({"id": invitation_id, "room_id": room_id, "status": target_status}),
     ))
+}
+
+pub(super) fn invitation_context(room_id: Uuid, invitation_id: Uuid) -> ObjectContext {
+    ObjectContext {
+        scope: room_id,
+        object: invitation_id,
+        kind: "room_invitation",
+    }
 }

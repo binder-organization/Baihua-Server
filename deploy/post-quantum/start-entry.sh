@@ -6,6 +6,16 @@ umask 077
 : "${BAIHUA_TRUSTED_PROXY_SECRET:?Set the shared proxy secret}"
 BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS=${BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS:-120}
 export BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS
+if [ "${BAIHUA_RELAY_ENTRY:-false}" = true ]; then
+    BAIHUA_ENTRY_ERROR_LOG=/dev/null
+    BAIHUA_ENTRY_ACCESS_LOG=off
+    BAIHUA_ENTRY_REAL_ADDRESS=''
+else
+    BAIHUA_ENTRY_ERROR_LOG=stderr
+    BAIHUA_ENTRY_ACCESS_LOG='/dev/stdout transport'
+    BAIHUA_ENTRY_REAL_ADDRESS='$remote_addr'
+fi
+export BAIHUA_ENTRY_ERROR_LOG BAIHUA_ENTRY_ACCESS_LOG BAIHUA_ENTRY_REAL_ADDRESS
 
 printf '%s\n' "$BAIHUA_DOMAIN" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$' ||
     { printf '%s\n' 'Invalid public DNS name.' >&2; exit 1; }
@@ -35,7 +45,7 @@ openssl x509 -in /certificates/server.pem -noout -ext subjectAltName | grep -q '
     { printf '%s\n' 'The server certificate requires a DNS subject alternative name.' >&2; exit 1; }
 openssl verify -trusted /certificates/root.pem -x509_strict -purpose sslserver \
     -verify_hostname "$BAIHUA_DOMAIN" /certificates/server.pem
-envsubst '${BAIHUA_DOMAIN} ${BAIHUA_TRUSTED_PROXY_SECRET} ${BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS}' \
+envsubst '${BAIHUA_DOMAIN} ${BAIHUA_TRUSTED_PROXY_SECRET} ${BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS} ${BAIHUA_ENTRY_ERROR_LOG} ${BAIHUA_ENTRY_ACCESS_LOG} ${BAIHUA_ENTRY_REAL_ADDRESS}' \
     </etc/baihua/nginx.conf.template >/run/baihua-nginx.conf
 nginx -t -c /run/baihua-nginx.conf
 exec nginx -c /run/baihua-nginx.conf -g 'daemon off;'

@@ -307,17 +307,10 @@ async fn print_status(state: &ServerState) {
         connection_manager.online_user_count(),
         connection_manager.total_connection_count()
     );
-    println!(
-        "Encrypted sessions: {} active, {} pending, {} in grace period",
-        connection_manager.active_session_rooms().len(),
-        connection_manager.pending_session_rooms().len(),
-        connection_manager.grace_period_rooms().len()
-    );
     println!("File uploads: {} in progress", active_uploads);
 }
 
-// Shows who is connected right now: per-room subscribers and the encrypted
-// sessions that are active, waiting or inside the reconnect grace period.
+// Report live room subscriptions for diagnosing connection load.
 fn print_connections(state: &ServerState) {
     let connection_manager = &state.connection_manager;
 
@@ -343,33 +336,6 @@ fn print_connections(state: &ServerState) {
             .saturating_sub(MAXIMUM_LISTED_ROOMS);
         if remaining_rooms > 0 {
             println!("  ... and {} more room(s).", remaining_rooms);
-        }
-    }
-
-    let active_sessions = connection_manager.active_session_rooms();
-    println!("Active encrypted sessions: {}.", active_sessions.len());
-    for room_id in active_sessions {
-        println!("  {}", room_id);
-    }
-
-    println!(
-        "Pending encrypted sessions: {}.",
-        connection_manager.pending_session_rooms().len()
-    );
-
-    let grace_periods = connection_manager.grace_period_rooms();
-    if grace_periods.is_empty() {
-        println!("Grace periods: none.");
-    } else {
-        println!("Grace periods:");
-        for (room_id, offline_user_id, deadline) in grace_periods {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            println!(
-                "  room {}, offline user {}, expires in {}.",
-                room_id,
-                offline_user_id,
-                format_duration(remaining)
-            );
         }
     }
 }

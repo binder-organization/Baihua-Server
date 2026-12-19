@@ -12,6 +12,10 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import base64
+import json
+from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 from collections import deque
 from pathlib import Path
 
@@ -79,7 +83,7 @@ class TestRun:
     def __init__(self, container_mode=False):
         self.identifier = uuid.uuid4().hex[:12]
         self.project_name = f"baihua-test-{self.identifier}"
-        temporary_parent = Path.home() if container_mode and sys.platform == "darwin" else None
+        temporary_parent = Path.home() if container_mode and sys.platform == "darwin" else "/tmp"
         self.temporary_directory = Path(
             tempfile.mkdtemp(prefix=f"{self.project_name}-", dir=temporary_parent)
         )
@@ -97,6 +101,9 @@ class TestRun:
         self.server_log_file = None
         self.server_process = None
         self.mail_process = None
+        self.relay_process = None
+        self.relay_database = None
+        self.vault_fixture = None
         self.compose_started = False
         self.server_url = None
         self.environment = os.environ.copy()
@@ -245,6 +252,80 @@ class TestRun:
         )
         self.environment["BAIHUA_DIR"] = str(app_directory)
 
+    def start_local_vault(self):
+        from vault_fixture import TransitFixture
+
+        self.vault_fixture = TransitFixture(self.temporary_directory)
+        self.environment["BAIHUA_VAULT_TRANSIT_SOCKET"] = str(self.vault_fixture.socket)
+        self.environment["BAIHUA_TEST_VAULT_FAILURE"] = str(self.vault_fixture.failure)
+
+    def start_local_relay(self):
+        import psycopg2
+        from psycopg2 import sql
+
+        database = self.environment["POSTGRES_DB"]
+        relay_database = f"baihua_test_relay_{self.identifier}"
+        connection = psycopg2.connect(
+            host=self.environment["POSTGRES_HOST"], port=self.environment["POSTGRES_PORT"],
+            dbname=database, user=self.environment["POSTGRES_USER"], password=self.environment["POSTGRES_PASSWORD"],
+        )
+        connection.autocommit = True
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(relay_database)))
+                self.relay_database = relay_database
+        finally:
+            connection.close()
+        temporary = self.temporary_directory
+        key = temporary / "relay-policy.key"
+        public_key = temporary / "relay-policy-public.der"
+        public_key_encoded = temporary / "relay-policy-public.txt"
+        payload = temporary / "relay-policy-payload.json"
+        signature = temporary / "relay-policy-signature.bin"
+        policy = temporary / "relay-policy.json"
+        openssl = os.environ.get("BAIHUA_TEST_OPENSSL_BINARY", "openssl")
+        subprocess.run([openssl, "genpkey", "-algorithm", "ML-DSA-65", "-out", str(key)], check=True, capture_output=True)
+        subprocess.run([openssl, "pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(public_key)], check=True, capture_output=True)
+        public_key_encoded.write_text(base64.b64encode(public_key.read_bytes()[-1952:]).decode())
+        now = datetime.now(timezone.utc)
+        payload.write_text(json.dumps({
+            "revision": 1, "minimum_protocol_version": 1,
+            "valid_from": (now - timedelta(minutes=1)).isoformat(),
+            "valid_until": (now + timedelta(days=1)).isoformat(),
+            "suites": [{"name": "test-suite", "protocol_version": 1, "key_agreement": "X25519+ML-KEM-768",
+                        "identity_signature": "ML-DSA-65", "encryption": "AES-256-GCM",
+                        "key_derivation": "HKDF-SHA-512", "reviewed_protocol": "test-only opaque framing"}],
+        }))
+        subprocess.run([openssl, "pkeyutl", "-sign", "-inkey", str(key), "-rawin", "-in", str(payload), "-out", str(signature)], check=True, capture_output=True)
+        policy.write_text(json.dumps({"payload": base64.b64encode(payload.read_bytes()).decode(),
+            "signature": base64.b64encode(signature.read_bytes()).decode()}))
+        endpoint = f"127.0.0.1:{choose_port()}"
+        relay_environment = self.environment.copy()
+        relay_environment.update({
+            "BAIHUA_ENV": "development", "BAIHUA_RELAY_LISTEN": endpoint,
+            "BAIHUA_RELAY_DB_URL": f"postgres://{quote(self.environment['POSTGRES_USER'], safe='')}:{quote(self.environment['POSTGRES_PASSWORD'], safe='')}@{self.environment['POSTGRES_HOST']}:{self.environment['POSTGRES_PORT']}/{self.relay_database}",
+            "BAIHUA_RELAY_CAPABILITY_SECRET": base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("="),
+            "BAIHUA_RELAY_POLICY_PATH": str(policy), "BAIHUA_RELAY_POLICY_PUBLIC_KEY_PATH": str(public_key_encoded),
+            "BAIHUA_RELAY_MESSAGE_RETENTION_SECONDS": "60", "BAIHUA_RELAY_ATTACHMENT_RETENTION_SECONDS": "60",
+        })
+        self.environment["BAIHUA_TEST_RELAY_URL"] = f"http://{endpoint}"
+        self.environment["BAIHUA_TEST_RELAY_DB"] = self.relay_database
+        self.relay_process = subprocess.Popen(
+            [str(self.temporary_directory / "baihua-server"), "--anonymous-relay"],
+            env=relay_environment, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.relay_process.poll() is not None:
+                raise RuntimeError("Anonymous relay exited during startup.")
+            try:
+                with urllib.request.urlopen(f"http://{endpoint}/health", timeout=1) as response:
+                    if response.status == 200:
+                        return
+            except (OSError, urllib.error.URLError):
+                time.sleep(0.1)
+        raise RuntimeError("Anonymous relay did not start.")
+
     def start_local_server(self):
         build = subprocess.run(
             ["cargo", "build", "--locked"],
@@ -346,7 +427,48 @@ class TestRun:
             command, cwd=PROJECT_ROOT, env=self.environment
         ).returncode
 
+    def verify_rewrap(self):
+        import psycopg2
+
+        if self.vault_fixture is None or self.server_process is None:
+            raise RuntimeError("Rewrap verification requires the local test server and Transit fixture.")
+        self.server_process.terminate()
+        self.server_process.wait(timeout=10)
+        self.vault_fixture.version = 2
+        subprocess.run([str(self.temporary_directory / "baihua-server"), "--rewrap-managed-keys", "2"],
+            env=self.environment, cwd=PROJECT_ROOT, check=True, capture_output=True, timeout=60)
+        connection = psycopg2.connect(host=self.environment["POSTGRES_HOST"],port=self.environment["POSTGRES_PORT"],
+            dbname=self.environment["POSTGRES_DB"],user=self.environment["POSTGRES_USER"],password=self.environment["POSTGRES_PASSWORD"])
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT count(*) FILTER (WHERE (convert_from(managed_payload, 'UTF8')::jsonb->'wrapped_data_key'->>'version')::int <> 2), count(*) FROM messages WHERE managed_payload IS NOT NULL")
+                old, total = cursor.fetchone()
+                if old or not total:
+                    raise RuntimeError("Managed data-key rewrap verification failed.")
+        finally:
+            connection.close()
+        log("Verified managed message data-key rewrap to version 2.")
+
     def cleanup(self):
+        if self.relay_process is not None and self.relay_process.poll() is None:
+            self.relay_process.terminate()
+            self.relay_process.wait(timeout=5)
+        if self.relay_database:
+            import psycopg2
+            from psycopg2 import sql
+            connection = psycopg2.connect(
+                host=self.environment["POSTGRES_HOST"], port=self.environment["POSTGRES_PORT"],
+                dbname=self.environment["POSTGRES_DB"], user=self.environment["POSTGRES_USER"],
+                password=self.environment["POSTGRES_PASSWORD"],
+            )
+            connection.autocommit = True
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(self.relay_database)))
+            finally:
+                connection.close()
+        if self.vault_fixture is not None:
+            self.vault_fixture.close()
         if self.mail_process is not None and self.mail_process.poll() is None:
             self.mail_process.terminate()
             self.mail_process.wait(timeout=5)
@@ -382,9 +504,12 @@ def run():
     parser.add_argument("--local", action="store_true", help="Use an explicit local test database")
     parser.add_argument("--keep", action="store_true", help="Keep resources for inspection")
     parser.add_argument("--skip-checks", action="store_true", help="Skip formatting and linting checks")
+    parser.add_argument("--verify-rewrap", action="store_true", help="Verify offline key rewrap after local tests")
     parser.add_argument("--smoke", action="store_true", help="Run critical smoke scenarios")
     parser.add_argument("--test", action="append", help="Select a test path or node; repeat as needed")
     arguments = parser.parse_args()
+    if arguments.verify_rewrap and (arguments.docker or arguments.keep):
+        parser.error("--verify-rewrap requires a disposable local server without --keep")
     if arguments.docker and arguments.local:
         parser.error("--docker and --local cannot be combined")
     if sys.version_info < (3, 10):
@@ -408,8 +533,12 @@ def run():
             test_run.start_container_server()
         else:
             test_run.start_local_mail()
+            test_run.start_local_vault()
             test_run.start_local_server()
+            test_run.start_local_relay()
         result = test_run.run_tests(arguments)
+        if not result and arguments.verify_rewrap:
+            test_run.verify_rewrap()
         completed = True
         return result
     except KeyboardInterrupt:

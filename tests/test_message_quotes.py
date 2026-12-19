@@ -4,7 +4,6 @@ from contextlib import closing
 
 from conftest import accept_room_invitations
 from test_chat import _recv_until, _register_and_login, _ws_connect
-from test_encrypted_chat import _active_encrypted_session
 from test_files import authorization, execute_statement
 
 
@@ -122,23 +121,20 @@ class TestMessageQuotes:
         stored_reply, = get_messages(session, room_url, token, message_id=reply["id"])
         assert stored_reply["quote"] == {**file_quote, "available": True}
 
-    def test_encrypted_text_quote(self, session, base_url):
-        with _active_encrypted_session(session, base_url, "quoteencrypted") as (
-            room_id, token, _, author_connection, reader_connection
-        ):
-            data = {"room_id": room_id, "ciphertext": "gANpcHl0aG9uIG9iamVjdC4AAAAAAAAA"}
-            author_connection.send(json.dumps({"type": "encrypt_message", "data": data}))
-            original = _recv_until(author_connection, "encrypted_message_sent")["data"]
-            _recv_until(reader_connection, "new_encrypted_message")
-            quote = {"message_id": original["id"], "range": {"start": 0, "end": 2}}
-            author_connection.send(json.dumps({
-                "type": "encrypt_message",
-                "data": {**data, "quote": quote},
-            }))
-            reply = _recv_until(author_connection, "encrypted_message_sent")["data"]
-            assert reply["quote"] == quote
-            assert _recv_until(reader_connection, "new_encrypted_message")["data"]["quote"] == quote
-            room_url = f"{base_url}/api/v1/chat/rooms/{room_id}"
-            stored_reply, = get_messages(session, room_url, token, message_id=reply["id"])
-            assert stored_reply["quote"] == {**quote, "available": True}
-            assert stored_reply["ciphertext"] == data["ciphertext"]
+    def test_managed_text_quote(self, session, base_url):
+        import os
+        import pytest
+        if not os.environ.get("BAIHUA_TEST_VAULT_FAILURE"):
+            pytest.skip("Requires local Transit fixture.")
+        token, _ = _register_and_login(session, base_url, prefix="quotemanaged")
+        created = session.post(f"{base_url}/api/v1/chat/rooms",headers=authorization(token),
+            json={"name":"Managed quotes", "encryption_mode":"server_managed"})
+        assert created.status_code == 201, created.text
+        room_id = created.json()["data"]["id"]
+        with closing(_ws_connect(base_url.replace("http", "ws"),token)) as connection:
+            _recv_until(connection,"connected")
+            original = send_message(connection,room_id,content="A🙂汉字")
+            quote = {"message_id":original["id"],"range":{"start":0,"end":2}}
+            reply = send_message(connection,room_id,quote)
+            stored, = get_messages(session,f"{base_url}/api/v1/chat/rooms/{room_id}",token,message_id=reply["id"])
+            assert stored["quote"] == {**quote,"available":True}

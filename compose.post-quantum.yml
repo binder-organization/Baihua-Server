@@ -24,15 +24,14 @@ services:
   server:
     build: .
     networks:
-      - origin
       - mail
     environment:
       BAIHUA_ENV: production
       BAIHUA_DIR: /app/.baihua
-      BIND_HOST: 0.0.0.0
       BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT: "true"
       BAIHUA_REQUIRE_POST_QUANTUM_TRANSPORT: "true"
-      BAIHUA_TRUSTED_PROXY_HOSTS: entry
+      BAIHUA_PROXY_SOCKET: /run/baihua-origin/application.sock
+      BAIHUA_VAULT_TRANSIT_SOCKET: ${BAIHUA_VAULT_TRANSIT_SOCKET:-}
       BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET:?Set an independent proxy secret}
       JWT_SECRET: ${JWT_SECRET:?Set an independent token secret}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -61,25 +60,24 @@ services:
       - avatar-data:/app/.baihua/avatars
       - file-data:/app/.baihua/files
       - database-socket:/var/run/postgresql:ro
+      - origin-socket:/run/baihua-origin
       - type: bind
         source: ${BAIHUA_MAIL_SETTINGS_DIRECTORY:?Set a protected directory for mail files}
         target: /run/baihua-mail
         read_only: true
         bind:
           create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--unix-socket", "/run/baihua-origin/application.sock", "http://localhost/greet"]
     depends_on:
       database:
         condition: service_healthy
-      entry:
-        condition: service_started
-        restart: true
     restart: unless-stopped
 
   entry:
     build: deploy/post-quantum
     networks:
       - public
-      - origin
     ports:
       - "${BAIHUA_PUBLIC_BIND_ADDRESS:-127.0.0.1}:${BAIHUA_GREETING_PORT:-80}:80"
       - "${BAIHUA_PUBLIC_BIND_ADDRESS:-127.0.0.1}:${BAIHUA_PUBLIC_PORT:-2424}:2424"
@@ -88,6 +86,7 @@ services:
       BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS: ${BAIHUA_PROXY_IDLE_TIMEOUT_SECONDS:-120}
       BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_TRUSTED_PROXY_SECRET}
     volumes:
+      - origin-socket:/run/baihua-origin:ro
       - type: bind
         source: ${BAIHUA_CERTIFICATE_DIRECTORY:?Set the entry certificate directory}
         target: /certificates
@@ -99,11 +98,10 @@ services:
 networks:
   public:
   mail:
-  origin:
-    internal: true
 
 volumes:
   database-data:
   database-socket:
+  origin-socket:
   avatar-data:
   file-data:

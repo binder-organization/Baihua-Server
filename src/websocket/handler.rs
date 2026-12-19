@@ -1,6 +1,5 @@
 use crate::ServerState;
 use crate::authenticate::jsonwebtoken::{extract_token_from_header, validate_token};
-use crate::chat::encrypted;
 use crate::chat::is_room_member;
 use crate::common::error::ErrorResponse;
 use crate::user::find_user_by_id;
@@ -8,8 +7,6 @@ use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -174,11 +171,6 @@ async fn handle_socket(
     let just_came_online = manager.user_connected(user.id);
 
     if just_came_online {
-        manager.cancel_grace_periods_for_user(user.id);
-
-        // Check for expired encrypted sessions.
-        encrypted::check_expired_session_on_connect(&state, user.id, &state.pool).await;
-
         let online_msg = json!({
             "type": WS_USER_ONLINE,
             "data": {
@@ -392,9 +384,6 @@ async fn handle_socket(
 
     let fully_offline = manager.user_disconnected(user.id);
     if fully_offline {
-        // Start grace periods for all active encrypted sessions this user was in.
-        encrypted::start_grace_periods_for_user(&state, user.id, &state.pool).await;
-
         let offline_msg = json!({
             "type": WS_USER_OFFLINE,
             "data": {
@@ -577,6 +566,7 @@ async fn handle_incoming(
                 ));
             }
             crate::chat::message::validate_message_quote(
+                state,
                 &mut transaction,
                 room_id,
                 user.id,
@@ -586,11 +576,16 @@ async fn handle_incoming(
 
             let message_id = Uuid::now_v7();
             let now = Utc::now();
-            sqlx::query(
-                "INSERT INTO messages (id, room_id, sender_id, content, created_at, quote) VALUES ($1, $2, $3, $4, $5, $6)",
-            ).bind(message_id).bind(room_id).bind(user.id).bind(&content).bind(now)
-                .bind(quote.as_ref().map(sqlx::types::Json))
-                .execute(&mut *transaction).await?;
+            crate::chat::message::NewMessage::text(
+                message_id,
+                room_id,
+                user.id,
+                now,
+                content.clone(),
+                quote.as_ref(),
+            )
+            .insert(state, &mut transaction)
+            .await?;
             transaction.commit().await?;
 
             let message = json!({
@@ -610,69 +605,10 @@ async fn handle_incoming(
             ))
         }
 
-        WS_ENCRYPT_REQUEST => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_request.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            let public_key = parse_handshake_field(data, "public_key", 32)?;
-            let identity_key = parse_handshake_field(data, "identity_key", 32)?;
-            let signature = parse_handshake_field(data, "signature", 64)?;
-            encrypted::handle_encrypt_request(
-                state,
-                user,
-                room_id,
-                public_key,
-                identity_key,
-                signature,
-            )
-            .await
-        }
-
-        WS_ENCRYPT_ACCEPT => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_accept.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            let public_key = parse_handshake_field(data, "public_key", 32)?;
-            let identity_key = parse_handshake_field(data, "identity_key", 32)?;
-            let signature = parse_handshake_field(data, "signature", 64)?;
-            encrypted::handle_encrypt_accept(
-                state,
-                user,
-                room_id,
-                public_key,
-                identity_key,
-                signature,
-            )
-            .await
-        }
-
-        WS_ENCRYPT_READY => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_ready.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            encrypted::handle_encrypt_ready(state, user, room_id).await
-        }
-
-        WS_ENCRYPT_MESSAGE => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_message.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            let ciphertext = parse_string_field(data, "ciphertext")?;
-            let quote = crate::chat::message::read_message_quote(data)?;
-            encrypted::handle_encrypt_message(state, user, room_id, ciphertext, quote).await
-        }
-
-        WS_ENCRYPT_LEAVE => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_leave.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            encrypted::handle_encrypt_leave(state, user, room_id, &state.pool).await
-        }
+        WS_ENCRYPT_REQUEST | WS_ENCRYPT_ACCEPT | WS_ENCRYPT_READY | WS_ENCRYPT_MESSAGE
+        | WS_ENCRYPT_LEAVE => Err(ErrorResponse::Conflict(
+            "Use the device-scoped end-to-end encryption endpoints.".to_string(),
+        )),
 
         _ => Err(ErrorResponse::Validation(format!(
             "Unknown WS message type: '{}'.",
@@ -717,44 +653,4 @@ async fn get_user_room_ids(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Uui
             .fetch_all(pool)
             .await?,
     )
-}
-
-fn parse_uuid_field(data: &serde_json::Value, field: &str) -> Result<Uuid, ErrorResponse> {
-    let raw = data
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ErrorResponse::Validation(format!("Missing '{}' field.", field)))?;
-    Uuid::parse_str(raw)
-        .map_err(|_| ErrorResponse::Validation(format!("Invalid UUID for '{}'.", field)))
-}
-
-fn parse_string_field(data: &serde_json::Value, field: &str) -> Result<String, ErrorResponse> {
-    data.get(field)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| ErrorResponse::Validation(format!("Missing '{}' field.", field)))
-}
-
-fn parse_handshake_field(
-    data: &serde_json::Value,
-    field: &str,
-    expected_bytes: usize,
-) -> Result<String, ErrorResponse> {
-    let encoded = data
-        .get(field)
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| ErrorResponse::Validation(format!("Missing '{field}' field.")))?;
-    let invalid_field = || {
-        ErrorResponse::Validation(format!(
-            "Field '{field}' must be standard Base64 encoding of exactly {expected_bytes} bytes."
-        ))
-    };
-    if encoded.len() != expected_bytes.div_ceil(3) * 4 {
-        return Err(invalid_field());
-    }
-    let decoded = BASE64.decode(encoded).map_err(|_| invalid_field())?;
-    if decoded.len() != expected_bytes {
-        return Err(invalid_field());
-    }
-    Ok(encoded.to_string())
 }

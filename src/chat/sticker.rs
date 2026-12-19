@@ -1,7 +1,9 @@
 use super::file::{
-    begin_file_upload, delete_unreferenced_files, save_sticker_image, serve_stored_file,
+    self, AttachmentContents, EncryptedFileSource, begin_file_upload, delete_unreferenced_files,
+    save_sticker_image, serve_stored_file,
 };
-use super::message::{MessageQuote, validate_message_quote};
+use super::managed::{self, ObjectContext, WrappedDataKey};
+use super::message::{self, MessageQuote, NewMessage, ProtectedMessage, validate_message_quote};
 use crate::ServerState;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
@@ -16,6 +18,8 @@ use chrono::Utc;
 use image::{DynamicImage, ImageEncoder, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
+use sqlx::{Postgres, Row, Transaction};
 use std::io::Cursor;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -80,7 +84,7 @@ pub(super) async fn upload(
             }
             ErrorResponse::BadRequest("Unable to read sticker image.".to_string())
         })?;
-    save_image(&state, user.user_id, upload, bytes).await
+    save_image(&state, user.user_id, upload, bytes, false).await
 }
 
 pub(super) async fn save_from_message(
@@ -93,16 +97,37 @@ pub(super) async fn save_from_message(
     let mut transaction = state.pool.begin().await?;
     super::lock_plaintext_room_member(&mut transaction, room_id, user.user_id).await?;
     super::require_visible_message(&mut transaction, room_id, user.user_id, message_id).await?;
-    let emoji: Option<String> =
-        sqlx::query_scalar("SELECT sticker_emoji FROM messages WHERE id = $1")
-            .bind(message_id)
-            .fetch_one(&mut *transaction)
-            .await?;
+    let source = sqlx::query("SELECT managed_payload, sticker_emoji FROM messages WHERE id = $1")
+        .bind(message_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+    let protected_room = managed::room_vault(&state, &mut transaction, room_id)
+        .await?
+        .is_some();
+    let emoji = managed::reveal::<ProtectedMessage>(
+        &state,
+        message::message_context(room_id, message_id),
+        source.get("managed_payload"),
+        None,
+    )
+    .await?
+    .and_then(|payload| payload.sticker_emoji)
+    .or_else(|| source.get::<Option<String>, _>("sticker_emoji"));
     if let Some(emoji) = emoji {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("file-user:{}", user.user_id))
             .execute(&mut *transaction)
             .await?;
+        if protected_room {
+            let sticker_id =
+                save_managed_emoji(&state, &mut transaction, user.user_id, &emoji).await?;
+            transaction.commit().await?;
+            return Ok(StandardResponse::success(
+                StatusCode::OK,
+                "Sticker saved.".to_string(),
+                json!({"id": sticker_id, "emoji": emoji}),
+            ));
+        }
         let existing = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM saved_stickers WHERE user_id = $1 AND emoji = $2",
         )
@@ -131,8 +156,8 @@ pub(super) async fn save_from_message(
         ));
     }
     let upload = begin_file_upload(&state, user.user_id)?;
-    let hash: String = sqlx::query_scalar(
-        "SELECT content_hash FROM file_attachments
+    let source = sqlx::query(
+        "SELECT content_hash, managed_metadata, byte_size FROM file_attachments
          WHERE message_id = $1 AND NOT encrypted AND byte_size <= $2",
     )
     .bind(message_id)
@@ -142,6 +167,22 @@ pub(super) async fn save_from_message(
     .ok_or_else(|| {
         ErrorResponse::NotFound("A usable image attachment is unavailable.".to_string())
     })?;
+    let hash: String = source.get("content_hash");
+    if let Some(metadata) = file::attachment_metadata(&state, room_id, message_id, &source).await? {
+        let bytes = file::read_managed_attachment(
+            &state,
+            EncryptedFileSource {
+                scope: room_id,
+                object: message_id,
+                metadata: &metadata,
+                storage_hash: &hash,
+                byte_size: source.get("byte_size"),
+            },
+        )
+        .await?;
+        transaction.commit().await?;
+        return save_image(&state, user.user_id, upload, bytes, true).await;
+    }
     let file = tokio::fs::File::open(state.files_directory.join(hash.trim()))
         .await
         .map_err(|error| {
@@ -160,7 +201,14 @@ pub(super) async fn save_from_message(
             "Sticker source exceeds two mebibytes.".to_string(),
         ));
     }
-    save_image(&state, user.user_id, upload, Bytes::from(bytes)).await
+    save_image(
+        &state,
+        user.user_id,
+        upload,
+        Bytes::from(bytes),
+        protected_room,
+    )
+    .await
 }
 
 async fn save_image(
@@ -168,6 +216,7 @@ async fn save_image(
     user_id: Uuid,
     upload: super::file::ActiveFileUpload,
     bytes: Bytes,
+    protected: bool,
 ) -> Result<StandardResponse, ErrorResponse> {
     let (image, width, height) = tokio::task::spawn_blocking(move || {
         let _upload = upload;
@@ -177,7 +226,11 @@ async fn save_image(
     .map_err(|error| {
         ErrorResponse::InternalError(format!("Sticker image worker failed: {error}."))
     })??;
-    let sticker_id = save_sticker_image(state, user_id, image, width, height).await?;
+    let sticker_id = if protected {
+        save_managed_image(state, user_id, image, width, height).await?
+    } else {
+        save_sticker_image(state, user_id, image, width, height).await?
+    };
     Ok(StandardResponse::success(
         StatusCode::OK,
         "Sticker saved.".to_string(),
@@ -269,30 +322,31 @@ pub(super) async fn list(
     Extension(user): Extension<AuthenticatedUser>,
 ) -> Result<StandardResponse, ErrorResponse> {
     let stickers = sqlx::query(
-        "SELECT id, width, height, pack_id, emoji FROM saved_stickers WHERE user_id = $1 ORDER BY id DESC",
+        "SELECT id, width, height, pack_id, emoji, managed_metadata FROM saved_stickers WHERE user_id = $1 ORDER BY id DESC",
     )
     .bind(user.user_id)
     .fetch_all(&state.pool)
     .await?;
-    let stickers: Vec<_> = stickers
-        .into_iter()
-        .map(|row| {
-            use sqlx::Row;
-            let identifier: Uuid = row.get("id");
-            let emoji: Option<String> = row.get("emoji");
-            let mut sticker = if let Some(emoji) = emoji {
-                json!({"id": identifier, "emoji": emoji})
-            } else {
-                sticker_response(
-                    identifier,
-                    row.get::<i32, _>("width") as u32,
-                    row.get::<i32, _>("height") as u32,
-                )
-            };
-            sticker["pack_id"] = json!(row.get::<Option<Uuid>, _>("pack_id"));
-            sticker
-        })
-        .collect();
+    let mut displayed_stickers = Vec::with_capacity(stickers.len());
+    for row in stickers {
+        let identifier: Uuid = row.get("id");
+        let width: Option<i32> = row.get("width");
+        let mut sticker = if let Some(width) = width {
+            sticker_response(identifier, width as u32, row.get::<i32, _>("height") as u32)
+        } else {
+            let emoji: String = managed::reveal(
+                &state,
+                library_context(user.user_id, identifier, "saved_emoji"),
+                row.get("managed_metadata"),
+                row.get("emoji"),
+            )
+            .await?
+            .ok_or_else(managed::integrity_failure)?;
+            json!({"id": identifier, "emoji": emoji})
+        };
+        sticker["pack_id"] = json!(row.get::<Option<Uuid>, _>("pack_id"));
+        displayed_stickers.push(sticker);
+    }
     let packs: Vec<(Uuid, String)> =
         sqlx::query_as("SELECT id, name FROM sticker_packs WHERE user_id = $1 ORDER BY name, id")
             .bind(user.user_id)
@@ -305,7 +359,7 @@ pub(super) async fn list(
     Ok(StandardResponse::success(
         StatusCode::OK,
         "Stickers retrieved.".to_string(),
-        json!({"stickers": stickers, "packs": packs}),
+        json!({"stickers": displayed_stickers, "packs": packs}),
     ))
 }
 
@@ -422,17 +476,35 @@ pub(super) async fn download(
     Extension(user): Extension<AuthenticatedUser>,
     Path(sticker_id): Path<Uuid>,
 ) -> Result<Response, ErrorResponse> {
-    let (hash, byte_size): (String, i64) = sqlx::query_as(
-        "SELECT saved_stickers.content_hash, stored_files.byte_size FROM saved_stickers
-         JOIN stored_files USING (content_hash)
+    let row = sqlx::query(
+        "SELECT saved_stickers.content_hash, saved_stickers.managed_metadata, stored_files.byte_size, saved_stickers.plaintext_bytes
+         FROM saved_stickers JOIN stored_files USING (content_hash)
          WHERE saved_stickers.id = $1 AND user_id = $2",
+    ).bind(sticker_id).bind(user.user_id).fetch_optional(&state.pool).await?.ok_or_else(sticker_unavailable)?;
+    let hash: String = row.get("content_hash");
+    if let Some(metadata) =
+        file::attachment_metadata(&state, user.user_id, sticker_id, &row).await?
+    {
+        return file::serve_managed_sticker(
+            &state,
+            EncryptedFileSource {
+                scope: user.user_id,
+                object: sticker_id,
+                metadata: &metadata,
+                storage_hash: &hash,
+                byte_size: row.get("plaintext_bytes"),
+            },
+        )
+        .await;
+    }
+    serve_stored_file(
+        &state,
+        &hash,
+        "sticker.webp",
+        "image/webp",
+        row.get("byte_size"),
     )
-    .bind(sticker_id)
-    .bind(user.user_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(sticker_unavailable)?;
-    serve_stored_file(&state, &hash, "sticker.webp", "image/webp", byte_size).await
+    .await
 }
 
 pub(super) async fn remove(
@@ -499,25 +571,59 @@ pub(super) async fn send(
         ));
     }
     validate_message_quote(
+        &state,
         &mut transaction,
         room_id,
         user.user_id,
         request.quote.as_ref(),
     )
     .await?;
+    let mut protected_image = None;
     let (image, saved_emoji) = if let Some(sticker_id) = request.sticker_id {
-        let (content_hash, byte_size, emoji): (Option<String>, Option<i64>, Option<String>) =
-            sqlx::query_as(
-                "SELECT saved_stickers.content_hash, stored_files.byte_size, saved_stickers.emoji
+        let row = sqlx::query(
+            "SELECT saved_stickers.content_hash, stored_files.byte_size, saved_stickers.emoji,
+                    saved_stickers.managed_metadata, saved_stickers.plaintext_bytes
              FROM saved_stickers LEFT JOIN stored_files USING (content_hash)
              WHERE saved_stickers.id = $1 AND user_id = $2 FOR KEY SHARE OF saved_stickers",
+        )
+        .bind(sticker_id)
+        .bind(user.user_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or_else(sticker_unavailable)?;
+        let content_hash: Option<String> = row.get("content_hash");
+        if let Some(hash) = &content_hash {
+            if let Some(metadata) =
+                file::attachment_metadata(&state, user.user_id, sticker_id, &row).await?
+            {
+                protected_image = Some(
+                    file::read_managed_attachment(
+                        &state,
+                        EncryptedFileSource {
+                            scope: user.user_id,
+                            object: sticker_id,
+                            metadata: &metadata,
+                            storage_hash: hash,
+                            byte_size: row.get("plaintext_bytes"),
+                        },
+                    )
+                    .await?,
+                );
+            }
+            (
+                content_hash.zip(row.get::<Option<i64>, _>("byte_size")),
+                None,
             )
-            .bind(sticker_id)
-            .bind(user.user_id)
-            .fetch_optional(&mut *transaction)
-            .await?
-            .ok_or_else(sticker_unavailable)?;
-        (content_hash.zip(byte_size), emoji)
+        } else {
+            let emoji: Option<String> = managed::reveal(
+                &state,
+                library_context(user.user_id, sticker_id, "saved_emoji"),
+                row.get("managed_metadata"),
+                row.get("emoji"),
+            )
+            .await?;
+            (None, emoji)
+        }
     } else {
         (None, None)
     };
@@ -534,33 +640,62 @@ pub(super) async fn send(
         StickerKind::Sticker => "sticker",
         StickerKind::Emoticon => "emoticon",
     };
-    sqlx::query(
-        "INSERT INTO messages (id, room_id, sender_id, created_at, quote, sticker_kind, sticker_target_id, sticker_position, sticker_emoji)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-    )
-    .bind(message_id)
-    .bind(room_id)
-    .bind(user.user_id)
-    .bind(created_at)
-    .bind(request.quote.map(sqlx::types::Json))
-    .bind(kind)
-    .bind(request.target_message_id)
-    .bind(request.position.map(sqlx::types::Json))
-    .bind(emoji)
-    .execute(&mut *transaction)
-    .await?;
-    if let Some((content_hash, byte_size)) = image {
-        sqlx::query(
-        "INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted)
-         VALUES ($1, $2, 'sticker.webp', 'image/webp', $3, false)",
-    )
-    .bind(message_id)
-    .bind(content_hash)
-    .bind(byte_size)
-    .execute(&mut *transaction)
-    .await?;
+    NewMessage {
+        id: message_id,
+        room_id,
+        author_id: user.user_id,
+        created_at,
+        sticker_kind: Some(kind),
+        sticker_target_id: request.target_message_id,
+        payload: ProtectedMessage {
+            quote: request.quote.map(|quote| json!(quote)),
+            sticker_position: request.position.map(|position| json!(position)),
+            sticker_emoji: emoji.map(str::to_string),
+            ..ProtectedMessage::default()
+        },
     }
-    transaction.commit().await?;
+    .insert(&state, &mut transaction)
+    .await?;
+    let mut stored = None;
+    if let Some((content_hash, byte_size)) = image {
+        let protected_room = managed::room_vault(&state, &mut transaction, room_id)
+            .await?
+            .is_some();
+        if let Some(bytes) = protected_image {
+            stored = Some(
+                store_sticker_attachment(
+                    &state,
+                    &mut transaction,
+                    room_id,
+                    message_id,
+                    bytes.len() as u64,
+                    bytes.as_ref(),
+                )
+                .await?,
+            );
+        } else if protected_room {
+            let source = tokio::fs::File::open(state.files_directory.join(content_hash.trim()))
+                .await
+                .map_err(super::file_encryption::storage_error)?;
+            stored = Some(
+                store_sticker_attachment(
+                    &state,
+                    &mut transaction,
+                    room_id,
+                    message_id,
+                    byte_size as u64,
+                    source,
+                )
+                .await?,
+            );
+        } else {
+            sqlx::query(
+                "INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted)
+                 VALUES ($1, $2, 'sticker.webp', 'image/webp', $3, false)",
+            ).bind(message_id).bind(content_hash).bind(byte_size).execute(&mut *transaction).await?;
+        }
+    }
+    file::commit_with_attachment(&state, transaction, stored).await?;
     state.connection_manager.broadcast(
         room_id,
         &json!({"type": "room_stickers_changed", "data": {"room_id": room_id}}).to_string(),
@@ -574,4 +709,148 @@ pub(super) async fn send(
 
 fn sticker_unavailable() -> ErrorResponse {
     ErrorResponse::NotFound("Sticker is unavailable.".to_string())
+}
+
+pub(super) fn library_context(user_id: Uuid, object: Uuid, kind: &'static str) -> ObjectContext {
+    ObjectContext {
+        scope: user_id,
+        object,
+        kind,
+    }
+}
+
+async fn library_index(
+    state: &ServerState,
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    value: &str,
+) -> Result<String, ErrorResponse> {
+    let vault = managed::vault(state)?;
+    let context = library_context(user_id, user_id, "sticker_library_index");
+    let entry: Option<sqlx::types::Json<WrappedDataKey>> =
+        sqlx::query_scalar("SELECT wrapped_key FROM sticker_library_keys WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    let key = if let Some(entry) = entry {
+        vault.open_data_key(context, &entry.0).await?
+    } else {
+        let (key, wrapped) = vault.create_data_key(context).await?;
+        sqlx::query("INSERT INTO sticker_library_keys (user_id, wrapped_key) VALUES ($1, $2)")
+            .bind(user_id)
+            .bind(sqlx::types::Json(wrapped))
+            .execute(&mut **transaction)
+            .await?;
+        key
+    };
+    let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, &key);
+    Ok(super::reaction::index_emoji(&key, value))
+}
+
+async fn find_managed_sticker(
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    index: &str,
+) -> Result<Option<Uuid>, ErrorResponse> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM saved_stickers WHERE user_id = $1 AND managed_index = $2",
+    )
+    .bind(user_id)
+    .bind(index)
+    .fetch_optional(&mut **transaction)
+    .await?)
+}
+
+async fn save_managed_emoji(
+    state: &ServerState,
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: Uuid,
+    emoji: &str,
+) -> Result<Uuid, ErrorResponse> {
+    let index = library_index(state, transaction, user_id, &format!("emoji:{emoji}")).await?;
+    if let Some(sticker_id) = find_managed_sticker(transaction, user_id, &index).await? {
+        return Ok(sticker_id);
+    }
+    super::require_sticker_library_capacity(transaction, user_id).await?;
+    let sticker_id = Uuid::now_v7();
+    let envelope = managed::vault(state)?
+        .seal(library_context(user_id, sticker_id, "saved_emoji"), &emoji)
+        .await?;
+    sqlx::query("INSERT INTO saved_stickers (id, user_id, managed_index, managed_metadata) VALUES ($1, $2, $3, $4)")
+        .bind(sticker_id).bind(user_id).bind(index).bind(envelope).execute(&mut **transaction).await?;
+    Ok(sticker_id)
+}
+
+async fn save_managed_image(
+    state: &ServerState,
+    user_id: Uuid,
+    image: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<Uuid, ErrorResponse> {
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user_id).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("file-user:{user_id}"))
+        .execute(&mut *transaction)
+        .await?;
+    let index = library_index(
+        state,
+        &mut transaction,
+        user_id,
+        &format!("image:{:x}", Sha256::digest(&image)),
+    )
+    .await?;
+    if let Some(sticker_id) = find_managed_sticker(&mut transaction, user_id, &index).await? {
+        return Ok(sticker_id);
+    }
+    super::require_sticker_library_capacity(&mut transaction, user_id).await?;
+    let sticker_id = Uuid::now_v7();
+    let stored = file::store_managed_attachment(
+        state,
+        &mut transaction,
+        user_id,
+        sticker_id,
+        AttachmentContents {
+            original_name: "sticker.webp".to_string(),
+            media_type: "image/webp".to_string(),
+            byte_size: image.len() as u64,
+        },
+        image.as_slice(),
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO saved_stickers (id, user_id, content_hash, width, height, managed_index, managed_metadata, plaintext_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    ).bind(sticker_id).bind(user_id).bind(&stored.storage_hash).bind(width as i32).bind(height as i32)
+        .bind(index).bind(&stored.envelope).bind(image.len() as i64).execute(&mut *transaction).await?;
+    file::commit_with_attachment(state, transaction, Some(stored)).await?;
+    Ok(sticker_id)
+}
+
+async fn store_sticker_attachment(
+    state: &ServerState,
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    message_id: Uuid,
+    byte_size: u64,
+    source: impl tokio::io::AsyncRead + Unpin,
+) -> Result<file::StoredAttachment, ErrorResponse> {
+    let stored = file::store_managed_attachment(
+        state,
+        transaction,
+        room_id,
+        message_id,
+        AttachmentContents {
+            original_name: "sticker.webp".to_string(),
+            media_type: "image/webp".to_string(),
+            byte_size,
+        },
+        source,
+    )
+    .await?;
+    stored
+        .attach(transaction, message_id, byte_size as i64)
+        .await?;
+    Ok(stored)
 }

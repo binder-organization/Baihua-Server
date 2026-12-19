@@ -1,0 +1,11 @@
+services:
+  server:
+    environment:
+      BAIHUA_VAULT_TRANSIT_SOCKET: /run/baihua-vault/transit.sock
+    volumes:
+      - type: bind
+        source: ${BAIHUA_VAULT_SOCKET_DIRECTORY:?Set the directory containing the protected Vault proxy socket}
+        target: /run/baihua-vault
+        read_only: true
+        bind:
+          create_host_path: false

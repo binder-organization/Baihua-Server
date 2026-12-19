@@ -5,9 +5,14 @@ use crate::middleware;
 use crate::websocket;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::extract::connect_info::Connected;
 use axum::routing::get;
+use axum::serve::IncomingStream;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tracing::info;
 
 pub async fn server(
@@ -20,7 +25,12 @@ pub async fn server(
         state.configuration.web.host, state.configuration.web.port
     );
 
-    info!("Server running at {}.", &address);
+    let proxy_socket = state.proxy_socket.clone();
+    if let Some(path) = &proxy_socket {
+        info!("Server using proxy socket {}.", path.display());
+    } else {
+        info!("Server running at {}.", &address);
+    }
 
     let state = Arc::new(state);
 
@@ -58,7 +68,7 @@ pub async fn server(
         ))
         .with_state(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(&address).await?;
+    let worker_state = state.clone();
 
     // Shutdown triggered by main.rs (OS signal) or console command.
     let shutdown_handler = async move {
@@ -95,15 +105,65 @@ pub async fn server(
     };
 
     // Start the server with graceful shutdown and proper error handling.
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_handler)
-    .await?;
+    let result = if let Some(path) = proxy_socket {
+        let listener = bind_proxy_socket(&path).await?;
+        let upgrade_worker = tokio::spawn(crate::chat::upgrade::worker(worker_state));
+        let result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<LocalProxyConnection>(),
+        )
+        .with_graceful_shutdown(shutdown_handler)
+        .await;
+        upgrade_worker.abort();
+        let _ = tokio::fs::remove_file(path).await;
+        result
+    } else {
+        let listener = TcpListener::bind(&address).await?;
+        let upgrade_worker = tokio::spawn(crate::chat::upgrade::worker(worker_state));
+        let result = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_handler)
+        .await;
+        upgrade_worker.abort();
+        result
+    };
+    result?;
 
     info!("Server shut down.");
     Ok(())
+}
+
+#[derive(Clone)]
+pub(crate) struct LocalProxyConnection;
+
+impl Connected<IncomingStream<'_, UnixListener>> for LocalProxyConnection {
+    fn connect_info(_stream: IncomingStream<'_, UnixListener>) -> Self {
+        Self
+    }
+}
+
+pub(crate) async fn bind_proxy_socket(path: &Path) -> anyhow::Result<UnixListener> {
+    match tokio::fs::symlink_metadata(path).await {
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.file_type().is_socket(),
+                "The proxy socket path is occupied."
+            );
+            match UnixStream::connect(path).await {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    tokio::fs::remove_file(path).await?;
+                }
+                _ => anyhow::bail!("The proxy socket is in use."),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let listener = UnixListener::bind(path)?;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)).await?;
+    Ok(listener)
 }
 
 fn api_v1(state: Arc<ServerState>) -> Router<Arc<ServerState>> {

@@ -1,13 +1,17 @@
 mod emoji;
-pub(crate) mod encrypted;
+mod encrypted;
 pub(crate) mod file;
+mod file_encryption;
 mod invitation;
+pub(crate) mod key_rotation;
+pub(crate) mod managed;
 pub(crate) mod member;
 pub(crate) mod message;
 mod reaction;
 mod request;
 mod room;
 mod sticker;
+pub(crate) mod upgrade;
 
 use crate::ServerState;
 use crate::common::error::ErrorResponse;
@@ -92,7 +96,7 @@ pub(crate) async fn lock_room(
     transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
 ) -> Result<bool, ErrorResponse> {
-    sqlx::query_scalar("SELECT is_encrypted FROM rooms WHERE id = $1 FOR UPDATE")
+    sqlx::query_scalar("SELECT encryption_mode = 'end_to_end' FROM rooms WHERE id = $1 FOR UPDATE")
         .bind(room_id)
         .fetch_optional(&mut **transaction)
         .await?
@@ -179,6 +183,7 @@ pub(crate) async fn require_room_administrator(
 }
 
 pub(crate) async fn record_room_event(
+    state: &ServerState,
     transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
     actor_id: Uuid,
@@ -191,18 +196,16 @@ pub(crate) async fn record_room_event(
         .bind(actor_id)
         .fetch_optional(&mut **transaction)
         .await?;
-    sqlx::query(
-        "INSERT INTO messages (id, room_id, sender_id, content, created_at, system_event)
-         VALUES ($1, $2, $3, $4, $5, $6::JSONB)",
-    )
-    .bind(message_id)
-    .bind(room_id)
-    .bind(actor_id)
-    .bind(content)
-    .bind(created_at)
-    .bind(event.to_string())
-    .execute(&mut **transaction)
-    .await?;
+    let mut message = message::NewMessage::text(
+        message_id,
+        room_id,
+        actor_id,
+        created_at,
+        content.to_string(),
+        None,
+    );
+    message.payload.system_event = Some(event.clone());
+    message.insert(state, transaction).await?;
     Ok(json!({"type": "new_message", "data": {
         "id": message_id, "room_id": room_id, "sender_username": username,
         "content": content, "created_at": created_at.to_rfc3339(), "system_event": event,
@@ -212,6 +215,24 @@ pub(crate) async fn record_room_event(
 
 pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
     Router::new()
+        .merge(encrypted::routes())
+        .route(
+            "/rooms/{room_id}/encryption/downgrade",
+            post(upgrade::downgrade),
+        )
+        .route(
+            "/rooms/{room_id}/encryption/downgrade/{transition_id}/confirm",
+            post(upgrade::confirm_downgrade),
+        )
+        .route(
+            "/rooms/{room_id}/encryption/downgrade/{transition_id}",
+            axum::routing::delete(upgrade::cancel_downgrade),
+        )
+        .route("/rooms/{room_id}/encryption/transition", get(upgrade::get))
+        .route(
+            "/rooms/{room_id}/encryption/upgrade",
+            get(upgrade::get).post(upgrade::start),
+        )
         .route(
             "/rooms",
             get(room::list_rooms).post(room::create_or_get_room),

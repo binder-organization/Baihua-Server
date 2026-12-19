@@ -7,6 +7,7 @@ mod console;
 mod greet;
 mod infrastructure;
 mod middleware;
+mod relay;
 mod server;
 mod user;
 mod websocket;
@@ -39,9 +40,11 @@ pub struct ServerState {
     pub(crate) invalid_account_password_hash: String,
     pub(crate) trusted_proxy_secret_digest: Option<[u8; 32]>,
     pub(crate) trusted_proxy_addresses: HashSet<IpAddr>,
+    pub(crate) proxy_socket: Option<PathBuf>,
     pub environment: Environment,
     pub(crate) require_post_quantum_transport: bool,
     pub(crate) require_post_quantum_mail: bool,
+    pub(crate) vault_transit: Option<chat::managed::VaultTransit>,
     pub(crate) mail_access_token_path: String,
     pub connection_manager: Arc<ConnectionManager>,
     pub avatars_directory: PathBuf,
@@ -63,6 +66,9 @@ pub struct ServerState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().any(|argument| argument == "--anonymous-relay") {
+        return relay::run().await;
+    }
     // Determine the production/development environment.
     let environment = Environment::from_environment();
 
@@ -85,8 +91,8 @@ async fn main() -> Result<()> {
     println!("No more war, Peace is our dream.");
 
     // Initialize the server.
-    let (state, log_system) = match initialize::initialize(environment).await {
-        Ok((server_state, log_system)) => (server_state, log_system),
+    let (state, log_system, deployment_lock) = match initialize::initialize(environment).await {
+        Ok(initialized) => initialized,
         Err(error) => {
             eprintln!(
                 "\x1b[31mInitialize Error:\x1b[0m Server initialization failed: {}",
@@ -95,6 +101,18 @@ async fn main() -> Result<()> {
             return Err(error);
         }
     };
+
+    if let Some(argument) = std::env::args().nth(1)
+        && argument == "--rewrap-managed-keys"
+    {
+        let version = std::env::args()
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("A Vault key version is required."))?
+            .parse::<u32>()?;
+        anyhow::ensure!(version > 0, "Vault key version must be positive.");
+        chat::key_rotation::rewrap(&state, version).await?;
+        return Ok(());
+    }
 
     let infrastructure::log::LogSystem {
         guard: log_guard,
@@ -154,6 +172,7 @@ async fn main() -> Result<()> {
     // restart must wait for the graceful shutdown and the log flush.
     if exit_code == 0 && state.restart_requested.load(Ordering::SeqCst) {
         println!("Restarting Baihua Server.");
+        drop(deployment_lock);
         restart_process();
     }
 

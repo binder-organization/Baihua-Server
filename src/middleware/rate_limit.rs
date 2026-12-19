@@ -114,6 +114,25 @@ fn extract_client_ip(
     trusted_proxy_addresses: &HashSet<IpAddr>,
     trusted_proxy_secret_digest: Option<&[u8; 32]>,
 ) -> Result<IpAddr, ErrorResponse> {
+    if request
+        .extensions()
+        .get::<ConnectInfo<crate::server::LocalProxyConnection>>()
+        .is_some()
+    {
+        return super::encrypted_transport::authenticate_proxy_secret(
+            request,
+            trusted_proxy_secret_digest,
+        )
+        .then(|| {
+            request
+                .headers()
+                .get("x-real-ip")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse().ok())
+        })
+        .flatten()
+        .ok_or_else(|| ErrorResponse::BadRequest("Client address unavailable.".to_string()));
+    }
     let peer_address = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()

@@ -36,3 +36,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["aws-lc-rs"] }
 rand = "0.9"
 jsonwebtoken = { version = "10.3.0", default-features = false, features = ["rust_crypto"] }
+aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
+http-body-util = "0.1.3"
+hyper = { version = "1.10.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+zeroize = "1.8"

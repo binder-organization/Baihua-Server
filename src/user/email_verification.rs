@@ -156,7 +156,7 @@ pub(crate) fn install_post_quantum_mail_provider() -> anyhow::Result<()> {
         mapping: &[(SignatureScheme::ML_DSA_44, &[ML_DSA_44])],
     };
     let mut provider = default_provider();
-    provider.kx_groups = vec![kx_group::MLKEM768];
+    provider.kx_groups = vec![kx_group::X25519MLKEM768];
     provider.cipher_suites = vec![cipher_suite::TLS13_AES_256_GCM_SHA384];
     provider.signature_verification_algorithms = SIGNATURE_VERIFICATION;
     provider

@@ -1,0 +1,77 @@
+name: baihua-anonymous-relay
+services:
+  database:
+    image: postgres:18
+    network_mode: none
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${BAIHUA_RELAY_DB_BOOTSTRAP_PASSWORD:?Set a relay DB bootstrap password}
+      POSTGRES_DB: baihua_relay
+      BAIHUA_DB_ROLE: baihua_relay
+      BAIHUA_DB_PASSWORD: ${BAIHUA_RELAY_DB_PASSWORD:?Set a relay DB role password}
+      POSTGRES_INITDB_ARGS: --auth-local=scram-sha-256
+    command: ["postgres", "-c", "listen_addresses=", "-c", "log_statement=none", "-c", "log_min_error_statement=panic"]
+    volumes:
+      - relay-database-data:/var/lib/postgresql
+      - relay-database-socket:/var/run/postgresql
+      - ./deploy/post-quantum/database-role.sql:/docker-entrypoint-initdb.d/10-baihua-role.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h /var/run/postgresql -U postgres -d baihua_relay"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  relay:
+    build: .
+    command: ["./baihua-server", "--anonymous-relay"]
+    network_mode: none
+    environment:
+      BAIHUA_ENV: production
+      BAIHUA_RELAY_DB_URL: ${BAIHUA_RELAY_DB_URL:?Set the dedicated relay DB role URL}
+      BAIHUA_RELAY_DB_SOCKET_DIRECTORY: /var/run/postgresql
+      BAIHUA_RELAY_PROXY_SOCKET: /run/baihua-origin/application.sock
+      BAIHUA_RELAY_PROXY_SECRET: ${BAIHUA_RELAY_PROXY_SECRET:?Set the separate relay proxy secret}
+      BAIHUA_RELAY_CAPABILITY_SECRET: ${BAIHUA_RELAY_CAPABILITY_SECRET:?Set the stable relay capability secret}
+      BAIHUA_RELAY_POLICY_PATH: /policy/policy.json
+      BAIHUA_RELAY_POLICY_PUBLIC_KEY_PATH: /policy/public-key.txt
+      BAIHUA_RELAY_MESSAGE_RETENTION_SECONDS: ${BAIHUA_RELAY_MESSAGE_RETENTION_SECONDS:-1814400}
+      BAIHUA_RELAY_ATTACHMENT_RETENTION_SECONDS: ${BAIHUA_RELAY_ATTACHMENT_RETENTION_SECONDS:-172800}
+    volumes:
+      - relay-database-socket:/var/run/postgresql:ro
+      - relay-origin-socket:/run/baihua-origin
+      - type: bind
+        source: ${BAIHUA_RELAY_POLICY_DIRECTORY:?Set the directory containing the signed relay policy}
+        target: /policy
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--unix-socket", "/run/baihua-origin/application.sock", "http://localhost/health"]
+    depends_on:
+      database:
+        condition: service_healthy
+    restart: unless-stopped
+
+  entry:
+    build: deploy/post-quantum
+    ports:
+      - "${BAIHUA_RELAY_PUBLIC_BIND_ADDRESS:-127.0.0.1}:${BAIHUA_RELAY_PUBLIC_PORT:-2425}:2424"
+    environment:
+      BAIHUA_DOMAIN: ${BAIHUA_RELAY_DOMAIN:?Set a relay-specific domain}
+      BAIHUA_TRUSTED_PROXY_SECRET: ${BAIHUA_RELAY_PROXY_SECRET}
+      BAIHUA_RELAY_ENTRY: "true"
+    volumes:
+      - relay-origin-socket:/run/baihua-origin:ro
+      - type: bind
+        source: ${BAIHUA_RELAY_CERTIFICATE_DIRECTORY:?Set relay certificate directory}
+        target: /certificates
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+
+volumes:
+  relay-database-data:
+  relay-database-socket:
+  relay-origin-socket:

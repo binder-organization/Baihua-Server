@@ -1,5 +1,6 @@
+use super::managed::{self, ObjectContext};
 use crate::ServerState;
-use crate::chat::room::{create_legacy_room, find_legacy_room, legacy_room_data};
+use crate::chat::room::{EncryptionMode, create_legacy_room, find_legacy_room, legacy_room_data};
 use crate::chat::validate_message_content;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
@@ -58,6 +59,7 @@ pub struct CreateRoomRequestPayload {
     // Encryption flag the sender wants for the room once accepted.
     #[serde(default)]
     pub is_encrypted: bool,
+    pub(crate) encryption_mode: Option<EncryptionMode>,
     pub message: String,
 }
 
@@ -90,6 +92,12 @@ pub async fn create_room_request(
     Extension(auth_user): Extension<AuthenticatedUser>,
     JsonBody(payload): JsonBody<CreateRoomRequestPayload>,
 ) -> Result<StandardResponse, ErrorResponse> {
+    let mode = EncryptionMode::from_request(payload.encryption_mode, payload.is_encrypted)?;
+    if mode == EncryptionMode::EndToEnd {
+        return Err(ErrorResponse::Conflict(
+            "New end-to-end sessions use the independent anonymous relay.".to_string(),
+        ));
+    }
     let cfg = &state.configuration.room_request;
 
     let receiver = crate::user::find_user_by_username(&payload.receiver_username, &state.pool)
@@ -155,18 +163,30 @@ pub async fn create_room_request(
     let message = validate_message_content(payload.message, cfg.message_max_bytes as usize)?;
 
     let request_id = Uuid::now_v7();
+    let protected_message = if mode == EncryptionMode::ServerManaged {
+        Some(
+            managed::vault(&state)?
+                .seal(request_context(request_id), &message)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let original_message = protected_message.is_none().then_some(message.as_str());
     let now = Utc::now();
 
     sqlx::query(
-        "INSERT INTO room_requests (id, sender_id, receiver_id, message, status, is_encrypted, created_at) \
-         VALUES ($1, $2, $3, $4, 'pending', $5, $6)",
+        "INSERT INTO room_requests (id, sender_id, receiver_id, message, status, is_encrypted, created_at, requested_mode, managed_message) \
+         VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)",
     )
     .bind(request_id)
     .bind(auth_user.user_id)
     .bind(receiver_id)
-    .bind(message)
-    .bind(payload.is_encrypted)
+    .bind(original_message)
+    .bind(mode == EncryptionMode::EndToEnd)
     .bind(now)
+    .bind(mode.as_str())
+    .bind(protected_message)
     .execute(&state.pool)
     .await?;
 
@@ -200,7 +220,7 @@ pub async fn list_pending_requests(
     .await?;
 
     let rows = sqlx::query(
-        "SELECT r.id, r.message, r.is_encrypted, r.created_at, \
+        "SELECT r.id, r.message, r.managed_message, r.is_encrypted, COALESCE(r.requested_mode, CASE WHEN r.is_encrypted THEN 'end_to_end' ELSE 'ordinary' END) AS requested_mode, r.created_at, \
                 u.id AS sender_user_id, u.username, u.nickname \
          FROM room_requests r \
          INNER JOIN users u ON u.id = r.sender_id \
@@ -214,21 +234,28 @@ pub async fn list_pending_requests(
     .fetch_all(&state.pool)
     .await?;
 
-    let requests: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|row| {
-            json!({
+    let mut requests = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let content: String = managed::reveal(
+            &state,
+            request_context(row.get("id")),
+            row.get("managed_message"),
+            row.get("message"),
+        )
+        .await?
+        .ok_or_else(managed::integrity_failure)?;
+        requests.push(json!({
                 "id": row.get::<Uuid, _>("id"),
-                "message": row.get::<String, _>("message"),
+                "message": content,
                 "is_encrypted": row.get::<bool, _>("is_encrypted"),
+                "encryption_mode": row.get::<&str, _>("requested_mode"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
                 "sender": {
                     "username": row.get::<String, _>("username"),
                     "nickname": row.get::<Option<String>, _>("nickname"),
                 },
-            })
-        })
-        .collect();
+        }));
+    }
 
     Ok(StandardResponse::success(
         StatusCode::OK,
@@ -258,7 +285,7 @@ pub async fn list_sent_requests(
             .await?;
 
     let rows = sqlx::query(
-        "SELECT r.id, r.message, r.is_encrypted, r.created_at, r.status, \
+        "SELECT r.id, r.message, r.managed_message, r.is_encrypted, COALESCE(r.requested_mode, CASE WHEN r.is_encrypted THEN 'end_to_end' ELSE 'ordinary' END) AS requested_mode, r.created_at, r.status, \
                 u.id AS receiver_user_id, u.username, u.nickname \
          FROM room_requests r \
          INNER JOIN users u ON u.id = r.receiver_id \
@@ -272,22 +299,29 @@ pub async fn list_sent_requests(
     .fetch_all(&state.pool)
     .await?;
 
-    let requests: Vec<serde_json::Value> = rows
-        .iter()
-        .map(|row| {
-            json!({
+    let mut requests = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let content: String = managed::reveal(
+            &state,
+            request_context(row.get("id")),
+            row.get("managed_message"),
+            row.get("message"),
+        )
+        .await?
+        .ok_or_else(managed::integrity_failure)?;
+        requests.push(json!({
                 "id": row.get::<Uuid, _>("id"),
-                "message": row.get::<String, _>("message"),
+                "message": content,
                 "is_encrypted": row.get::<bool, _>("is_encrypted"),
+                "encryption_mode": row.get::<&str, _>("requested_mode"),
                 "status": row.get::<String, _>("status"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
                 "receiver": {
                     "username": row.get::<String, _>("username"),
                     "nickname": row.get::<Option<String>, _>("nickname"),
                 },
-            })
-        })
-        .collect();
+        }));
+    }
 
     Ok(StandardResponse::success(
         StatusCode::OK,
@@ -326,7 +360,7 @@ pub async fn accept_room_request(
         super::lock_active_user(&mut transaction, participant_id).await?;
     }
     let request = sqlx::query(
-        "SELECT status, is_encrypted, accepted_room_id,
+        "SELECT status, is_encrypted, requested_mode, accepted_room_id, message,
                 created_at <= clock_timestamp() - make_interval(hours => $2) AS expired
          FROM room_requests WHERE id = $1 FOR UPDATE",
     )
@@ -335,7 +369,10 @@ pub async fn accept_room_request(
     .fetch_optional(&mut *transaction)
     .await?
     .ok_or_else(|| ErrorResponse::NotFound("Room request not found.".to_string()))?;
-    let encrypted = request.get::<bool, _>("is_encrypted");
+    let mode = match request.get::<Option<&str>, _>("requested_mode") {
+        Some("server_managed") => EncryptionMode::ServerManaged,
+        _ => EncryptionMode::from_request(None, request.get("is_encrypted"))?,
+    };
     let status = RoomRequestStatus::from_str_checked(&request.get::<String, _>("status"))?;
     let (room_id, created) = match status {
         RoomRequestStatus::Pending if !request.get::<bool, _>("expired") => {
@@ -345,21 +382,32 @@ pub async fn accept_room_request(
                     .fetch_one(&mut *transaction)
                     .await?;
             let room = create_legacy_room(
+                &state,
                 &mut transaction,
                 receiver_id,
                 sender_id,
                 &sender_username,
-                encrypted,
+                mode,
             )
             .await?;
-            sqlx::query("UPDATE room_requests SET status = 'accepted', responded_at = now(), accepted_room_id = $2 WHERE id = $1")
-                .bind(request_id).bind(room.0).execute(&mut *transaction).await?;
+            let protection = managed::room_vault(&state, &mut transaction, room.0).await?;
+            let protected_message = match (protection, request.get::<Option<String>, _>("message"))
+            {
+                (Some(vault), Some(message)) => {
+                    Some(vault.seal(request_context(request_id), &message).await?)
+                }
+                _ => None,
+            };
+            sqlx::query("UPDATE room_requests SET status = 'accepted', responded_at = now(), accepted_room_id = $2,
+                         message = CASE WHEN $3::BYTEA IS NOT NULL THEN NULL ELSE message END,
+                         managed_message = COALESCE($3, managed_message) WHERE id = $1")
+                .bind(request_id).bind(room.0).bind(protected_message).execute(&mut *transaction).await?;
             room
         }
         RoomRequestStatus::Accepted => {
             let room_id = match request.get::<Option<Uuid>, _>("accepted_room_id") {
                 Some(room_id) => room_id,
-                None => find_legacy_room(&mut transaction, receiver_id, sender_id, encrypted)
+                None => find_legacy_room(&mut transaction, receiver_id, sender_id, mode)
                     .await?
                     .ok_or_else(|| {
                         ErrorResponse::Conflict(
@@ -375,7 +423,7 @@ pub async fn accept_room_request(
             ));
         }
     };
-    let room = legacy_room_data(&mut transaction, room_id, receiver_id, sender_id).await?;
+    let room = legacy_room_data(&state, &mut transaction, room_id, receiver_id, sender_id).await?;
     transaction.commit().await?;
     if created {
         state
@@ -502,4 +550,12 @@ pub async fn cancel_room_request(
             "status": RoomRequestStatus::Cancelled.as_str(),
         }),
     ))
+}
+
+pub(super) fn request_context(request_id: Uuid) -> ObjectContext {
+    ObjectContext {
+        scope: request_id,
+        object: request_id,
+        kind: "private_room_request",
+    }
 }

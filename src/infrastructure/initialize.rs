@@ -11,9 +11,10 @@ use dirs::home_dir;
 use jsonwebtoken::crypto::{CryptoProvider, rust_crypto::DEFAULT_PROVIDER};
 use lettre::message::Mailbox;
 use sha2::{Digest, Sha256};
+use sqlx::{Connection, PgConnection};
 use std::collections::HashSet;
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::fs;
 use tracing::info;
@@ -60,7 +61,9 @@ fn transport_environment_value(primary: &str, fallback: &str) -> Result<Option<S
     Ok(None)
 }
 
-pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSystem)> {
+pub async fn initialize(
+    environment: Environment,
+) -> Result<(ServerState, LogSystem, PgConnection)> {
     println!("Initialize: Start initializing the server.");
 
     // Determine the application directory.
@@ -157,11 +160,6 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         && !domain.is_empty()
     {
         configuration.email_verification.verification_url = format!("https://{domain}:2424");
-    }
-    if let Ok(grace_period) = std::env::var("BAIHUA_ENCRYPTED_GRACE_PERIOD_SECS") {
-        configuration.websocket.encrypted_grace_period_secs = grace_period
-            .parse()
-            .context("Invalid encrypted session grace period.")?;
     }
     if let Ok(request_timeout) = std::env::var("BAIHUA_REQUEST_TIMEOUT_SECS") {
         configuration.web.request_timeout_secs = request_timeout
@@ -271,6 +269,16 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         );
     }
 
+    let proxy_socket = std::env::var_os("BAIHUA_PROXY_SOCKET").map(PathBuf::from);
+    if let Some(socket) = &proxy_socket {
+        anyhow::ensure!(
+            socket.is_absolute(),
+            "The proxy socket must be an absolute path."
+        );
+    }
+    if require_post_quantum_transport && proxy_socket.is_none() {
+        anyhow::bail!("Post-quantum deployment requires a local proxy socket.");
+    }
     let trusted_proxy_hosts = std::env::var("BAIHUA_TRUSTED_PROXY_HOSTS").unwrap_or_default();
     let trusted_proxy_secret = std::env::var("BAIHUA_TRUSTED_PROXY_SECRET").unwrap_or_default();
     if environment.is_production()
@@ -299,7 +307,9 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         }
         _ => None,
     };
-    if trusted_proxy_hosts.is_empty() != trusted_proxy_secret_digest.is_none() {
+    if (trusted_proxy_hosts.is_empty() && proxy_socket.is_none())
+        != trusted_proxy_secret_digest.is_none()
+    {
         anyhow::bail!("Trusted proxy hosts and the trusted proxy secret must both be configured.");
     }
     let mut trusted_proxy_addresses = HashSet::<IpAddr>::new();
@@ -329,6 +339,20 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         require_post_quantum_transport,
     )
     .await?;
+
+    // File cleanup and offline key maintenance require exclusive access to this account DB.
+    let mut deployment_lock = PgConnection::connect_with(&pool.connect_options())
+        .await
+        .context("Failed to connect for the deployment lock.")?;
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_lock(hashtextextended('baihua-account-deployment', 0))",
+    )
+    .fetch_one(&mut deployment_lock)
+    .await?;
+    anyhow::ensure!(
+        acquired,
+        "Another account server or maintenance operation is using this DB."
+    );
 
     let migrations_path = if environment.is_production() {
         let exe = std::env::current_exe()
@@ -386,10 +410,12 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         invalid_account_password_hash,
         trusted_proxy_secret_digest,
         trusted_proxy_addresses,
+        proxy_socket,
         environment,
         require_post_quantum_transport,
         require_post_quantum_mail,
         mail_access_token_path,
+        vault_transit: crate::chat::managed::VaultTransit::from_environment()?,
         connection_manager: Arc::new(ConnectionManager::new()),
         avatars_directory: app_directory.join("avatars"),
         files_directory: app_directory.join("files"),
@@ -407,13 +433,20 @@ pub async fn initialize(environment: Environment) -> Result<(ServerState, LogSys
         started_at: std::time::Instant::now(),
     };
 
+    // Account-linked encrypted rooms are retained as archives while new sessions use the independent relay.
+    sqlx::query(
+        "UPDATE rooms SET archived = true WHERE encryption_mode = 'end_to_end' AND NOT archived",
+    )
+    .execute(&state.pool)
+    .await
+    .context("Failed to archive legacy encrypted rooms.")?;
     crate::chat::file::cleanup_pending_files(&state)
         .await
         .context("Failed to clean pending stored files.")?;
 
     info!("Initialization completed.");
 
-    Ok((state, log_system))
+    Ok((state, log_system, deployment_lock))
 }
 
 async fn ensure_app_directories(app_directory: &Path) -> Result<()> {

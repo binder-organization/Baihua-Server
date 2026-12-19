@@ -665,47 +665,13 @@ class RoomRequestChatTest:
 
     # ── R22 ───────────────────────────────────────────────────────────
 
-    def test_gate_matches_encryption_flag(
-        self, session: requests.Session, base_url: str
-    ) -> None:
-        """An accepted encrypted request only opens the gate for an
-        encrypted room; creating a non-encrypted room is still blocked."""
-        token_a, _user_a = _register_and_login(session, base_url, prefix="rqenca")
-        token_b, user_b = _register_and_login(session, base_url, prefix="rqencb")
-
-        sent = _send_request(
-            session, base_url, token_a, user_b["username"], is_encrypted=True
-        )
-        assert sent.status_code == 201, sent.text
-        request_id = sent.json()["data"]["request_id"]
-
-        accept = session.post(
-            f"{base_url}/api/v1/chat/rooms/requests/{request_id}/accept",
-            headers=_auth(token_b),
-        )
-        assert accept.status_code == 200, accept.text
-        room_id = accept.json()["data"]["room"]["id"]
-        assert accept.json()["data"]["room"]["is_encrypted"] is True
-
-        # Non-encrypted direct creation stays blocked: the accepted
-        # request matches the encrypted flag only.
-        plain = session.post(
-            f"{base_url}/api/v1/chat/rooms",
-            json={"username": user_b["username"], "is_encrypted": False},
-            headers=_auth(token_a),
-        )
-        assert plain.status_code == 403, plain.text
-        assert plain.json()["code"] == "FORBIDDEN_ERROR"
-
-        # Encrypted direct creation returns the existing encrypted room.
-        encrypted = session.post(
-            f"{base_url}/api/v1/chat/rooms",
-            json={"username": user_b["username"], "is_encrypted": True},
-            headers=_auth(token_a),
-        )
-        assert encrypted.status_code == 200, encrypted.text
-        assert encrypted.json()["code"] == "SUCCESS"
-        assert encrypted.json()["data"]["id"] == room_id
+    def test_account_bound_encryption_requests_are_retired(self, session, base_url):
+        token_a, _ = _register_and_login(session, base_url, prefix="rqenca")
+        _, user_b = _register_and_login(session, base_url, prefix="rqencb")
+        sent = _send_request(session, base_url, token_a, user_b["username"], is_encrypted=True)
+        assert sent.status_code == 409, sent.text
+        plain = _send_request(session, base_url, token_a, user_b["username"])
+        assert plain.status_code == 201, plain.text
 
     # ── R23 ───────────────────────────────────────────────────────────
 

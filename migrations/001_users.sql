@@ -66,3 +66,33 @@ CREATE TABLE email_verification_sends (
 
 CREATE INDEX email_verification_sends_recent
     ON email_verification_sends (user_id, sent_at DESC);
+
+CREATE SEQUENCE encryption_device_directory_version;
+
+CREATE TABLE encryption_devices (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    credential_digest BYTEA NOT NULL CHECK (octet_length(credential_digest) = 32),
+    protocol TEXT NOT NULL,
+    public_identity BYTEA NOT NULL CHECK (octet_length(public_identity) BETWEEN 1 AND 8192),
+    registered_version BIGINT NOT NULL DEFAULT nextval('encryption_device_directory_version'),
+    revoked_version BIGINT,
+    revoked_at TIMESTAMPTZ,
+    next_delivery_sequence BIGINT NOT NULL DEFAULT 1 CHECK (next_delivery_sequence > 0),
+    CHECK ((revoked_version IS NULL) = (revoked_at IS NULL)),
+    CHECK (revoked_version IS NULL OR revoked_version > registered_version)
+);
+
+CREATE INDEX encryption_devices_account ON encryption_devices (user_id, id);
+
+CREATE TABLE encryption_prekeys (
+    device_id UUID NOT NULL REFERENCES encryption_devices(id) ON DELETE CASCADE,
+    id UUID NOT NULL,
+    protocol TEXT NOT NULL,
+    material BYTEA NOT NULL CHECK (octet_length(material) BETWEEN 1 AND 8192),
+    claimant_device_id UUID,
+    claim_transaction_id UUID,
+    PRIMARY KEY (device_id, id),
+    UNIQUE (device_id, claimant_device_id, claim_transaction_id),
+    CHECK ((claimant_device_id IS NULL) = (claim_transaction_id IS NULL))
+);

@@ -6,11 +6,26 @@ CREATE TABLE rooms (
     created_by UUID REFERENCES users(id) ON DELETE SET NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     legacy_direct BOOLEAN NOT NULL DEFAULT false,
-    is_encrypted BOOLEAN NOT NULL DEFAULT false,
+    encryption_mode TEXT NOT NULL DEFAULT 'ordinary'
+        CHECK (encryption_mode IN ('ordinary', 'server_managed', 'end_to_end')),
+    archived BOOLEAN NOT NULL DEFAULT false,
+    fixed_first_account UUID,
+    fixed_second_account UUID,
+    next_event_sequence BIGINT NOT NULL DEFAULT 1 CHECK (next_event_sequence > 0),
     history_visibility TEXT NOT NULL DEFAULT 'all'
         CHECK (history_visibility IN ('all', 'since_join')),
-    CONSTRAINT rooms_name_not_blank CHECK (btrim(name) <> '')
+    CONSTRAINT rooms_name_not_blank CHECK (btrim(name) <> ''),
+    CHECK (fixed_second_account IS NULL OR fixed_first_account < fixed_second_account),
+    CHECK (
+        (encryption_mode = 'end_to_end' AND (archived OR fixed_first_account IS NOT NULL))
+        OR (encryption_mode <> 'end_to_end' AND NOT archived
+            AND fixed_first_account IS NULL AND fixed_second_account IS NULL)
+    )
 );
+
+CREATE UNIQUE INDEX rooms_end_to_end_accounts
+    ON rooms (fixed_first_account, fixed_second_account) NULLS NOT DISTINCT
+    WHERE encryption_mode = 'end_to_end' AND NOT archived;
 
 CREATE TABLE room_members (
     room_id UUID NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
@@ -23,6 +38,25 @@ CREATE TABLE room_members (
 
 -- Rooms of a user: list_rooms joins room_members on user_id (src/chat/room.rs).
 CREATE INDEX idx_room_members_user ON room_members (user_id);
+
+CREATE FUNCTION enforce_fixed_room_accounts()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    room rooms%ROWTYPE;
+BEGIN
+    SELECT * INTO room FROM rooms WHERE id = NEW.room_id FOR UPDATE;
+    IF room.encryption_mode = 'end_to_end' AND
+       (room.archived OR (NEW.user_id IS DISTINCT FROM room.fixed_first_account
+                          AND NEW.user_id IS DISTINCT FROM room.fixed_second_account)) THEN
+        RAISE EXCEPTION 'End-to-end room membership is fixed' USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER room_members_fixed_accounts
+BEFORE INSERT OR UPDATE OF room_id, user_id ON room_members
+FOR EACH ROW EXECUTE FUNCTION enforce_fixed_room_accounts();
 
 -- Room lists are sorted by created_at DESC (src/chat/room.rs).
 CREATE INDEX idx_rooms_created_at ON rooms (created_at DESC);
@@ -70,3 +104,38 @@ CREATE INDEX room_invitations_receiver
     ON room_invitations (receiver_id, created_at DESC, id DESC);
 CREATE INDEX room_invitations_sender
     ON room_invitations (sender_id, created_at DESC);
+
+CREATE TABLE room_encryption_upgrades (
+    room_id UUID PRIMARY KEY REFERENCES rooms(id) ON DELETE CASCADE,
+    id UUID NOT NULL UNIQUE,
+    requested_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    direction TEXT NOT NULL DEFAULT 'upgrade' CHECK (direction IN ('upgrade', 'downgrade')),
+    status TEXT NOT NULL CHECK (status IN ('awaiting_confirmation', 'running', 'failed', 'completed')),
+    confirmation_expires_at TIMESTAMPTZ,
+    member_snapshot JSONB,
+    remaining_confirmations UUID[] NOT NULL DEFAULT '{}',
+    notice_id UUID,
+    converted_objects BIGINT NOT NULL DEFAULT 0 CHECK (converted_objects >= 0),
+    switched_at TIMESTAMPTZ,
+    completed_at TIMESTAMPTZ,
+    retry_at TIMESTAMPTZ,
+    failure_reason TEXT,
+    CHECK ((status = 'completed') = (completed_at IS NOT NULL)),
+    CHECK ((status = 'awaiting_confirmation') = (switched_at IS NULL))
+);
+
+ALTER TABLE rooms ADD COLUMN managed_writes BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE rooms ADD COLUMN managed_name BYTEA;
+ALTER TABLE rooms ADD COLUMN managed_reaction_key JSONB;
+ALTER TABLE rooms ALTER COLUMN name DROP NOT NULL;
+ALTER TABLE rooms ADD CHECK ((name IS NULL) <> (managed_name IS NULL));
+ALTER TABLE rooms ADD CHECK (NOT managed_writes OR (encryption_mode <> 'end_to_end' AND managed_reaction_key IS NOT NULL));
+ALTER TABLE rooms ADD CHECK (encryption_mode <> 'server_managed' OR managed_reaction_key IS NOT NULL);
+ALTER TABLE room_invitations ADD COLUMN managed_message BYTEA;
+ALTER TABLE room_invitations ADD CHECK (message IS NULL OR managed_message IS NULL);
+
+ALTER TABLE room_requests ADD COLUMN managed_message BYTEA;
+ALTER TABLE room_requests ALTER COLUMN message DROP NOT NULL;
+ALTER TABLE room_requests ADD CHECK ((message IS NULL) <> (managed_message IS NULL));
+ALTER TABLE room_requests ADD COLUMN requested_mode TEXT
+    CHECK (requested_mode IN ('ordinary', 'server_managed', 'end_to_end'));

@@ -74,6 +74,7 @@ pub async fn delete_account(
     let mut departures = Vec::with_capacity(room_ids.len());
     for room_id in room_ids {
         let departure = crate::chat::member::depart_room(
+            &state,
             &mut transaction,
             room_id,
             auth_user.user_id,

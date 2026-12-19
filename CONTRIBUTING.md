@@ -72,7 +72,7 @@ Baihua uses **Python pytest** for HTTP integration tests against a running serve
 
 - **Docker** (for the isolated PostgreSQL database and container mail server)
 - **Python 3.10+** with `pip install -r tests/requirements.txt`
-- **OpenSSL** (to create the isolated test mail certificate)
+- **OpenSSL 3.5 or newer** (to generate isolated mail certificates and sign the anonymous relay test policy)
 
 ### Run Tests
 
@@ -104,7 +104,7 @@ python3 tests/run_tests.py --keep
 
 The runner creates a unique Docker Compose project and database for each run.
 Local mode requires an explicitly named test database and never selects an
-existing application database automatically. Run a small subset with
+existing application database automatically. Local server tests also start a Transit contract fixture and a separate anonymous relay. Add `--verify-rewrap` to exercise offline key maintenance after the integration suite. Run a small subset with
 `--smoke`, or repeat `--test` to select individual test paths or cases.
 
 ### CI Pipeline

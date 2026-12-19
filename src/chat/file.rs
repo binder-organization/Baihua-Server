@@ -1,3 +1,6 @@
+use super::file_encryption::{self, OpeningFile, SealingFile};
+use super::managed::{self, ObjectContext, VaultTransit, WrappedDataKey};
+use super::message::{NewMessage, ProtectedMessage};
 use crate::ServerState;
 use crate::chat::message::{MessageQuote, validate_message_quote};
 use crate::chat::{find_room_by_id, is_room_member};
@@ -9,20 +12,19 @@ use axum::body::{Body, Bytes};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::multipart::Field;
 use axum::extract::{Multipart, Path, State};
-use axum::http::{StatusCode, header};
-use axum::response::Response;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use chrono::Utc;
 use futures_util::stream;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::OwnedSemaphorePermit;
 use tracing::warn;
 use uuid::Uuid;
@@ -31,6 +33,7 @@ struct PendingUploadedFile {
     path: PathBuf,
     content_hash: String,
     byte_size: u64,
+    wrapped_key: Option<WrappedDataKey>,
     _temporary_reservation: TemporaryUploadReservation,
 }
 
@@ -113,6 +116,12 @@ impl Drop for ActiveFileUpload {
     }
 }
 
+fn device_attachment_required() -> ErrorResponse {
+    ErrorResponse::Conflict(
+        "End-to-end attachments require the device-scoped endpoint.".to_string(),
+    )
+}
+
 pub async fn upload_file(
     State(state): State<Arc<ServerState>>,
     Extension(authenticated_user): Extension<AuthenticatedUser>,
@@ -128,11 +137,28 @@ pub async fn upload_file(
             "You are not a member of this room.".to_string(),
         ));
     }
+    // Hold the shared upload lock until commit so cutover cannot leave a plaintext upload in flight.
+    let mut transaction = state.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))")
+        .bind(format!("room-encryption-upload:{room_id}"))
+        .execute(&mut *transaction)
+        .await?;
+    let end_to_end: bool =
+        sqlx::query_scalar("SELECT encryption_mode = 'end_to_end' FROM rooms WHERE id = $1")
+            .bind(room_id)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if end_to_end {
+        return Err(device_attachment_required());
+    }
+    let message_id = Uuid::now_v7();
+    let storage_context = file_context(room_id, message_id);
+    let vault = managed::room_vault(&state, &mut transaction, room_id).await?;
     let current_file_bytes = sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(SUM(file_attachments.byte_size), 0)::BIGINT FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id WHERE messages.sender_id = $1",
     )
     .bind(authenticated_user.user_id)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *transaction)
     .await?;
     let available_quota_before_upload = state
         .configuration
@@ -148,7 +174,6 @@ pub async fn upload_file(
         Duration::from_secs(state.configuration.file.upload_idle_timeout_secs);
 
     let mut supplied_hash = None;
-    let mut encrypted_metadata = None;
     let mut quote = None;
     let mut uploaded_file: Option<PendingUploadedFile> = None;
     let mut original_name = None;
@@ -204,32 +229,13 @@ pub async fn upload_file(
                     );
                 }
                 Some("encrypted_metadata") => {
-                    encrypted_metadata = Some(
-                        match read_bounded_text(
-                            &mut field,
-                            8192,
-                            "Encrypted metadata",
-                            upload_idle_timeout,
-                        )
-                        .await
-                        {
-                            Ok(metadata) => metadata,
-                            Err(error @ ErrorResponse::RequestTimeout(_)) => {
-                                if let Some(uploaded_file) = &uploaded_file {
-                                    remove_file_if_exists(&uploaded_file.path).await;
-                                }
-                                return Err(error);
-                            }
-                            Err(error) => {
-                                if let Some(uploaded_file) = &uploaded_file {
-                                    remove_file_if_exists(&uploaded_file.path).await;
-                                }
-                                return Err(ErrorResponse::BadRequest(format!(
-                                    "Failed to read encrypted metadata: {error}."
-                                )));
-                            }
-                        },
-                    );
+                    read_bounded_text(
+                        &mut field,
+                        8192,
+                        "Encrypted file metadata",
+                        upload_idle_timeout,
+                    )
+                    .await?;
                 }
                 Some("quote") => {
                     if quote.is_some() {
@@ -258,8 +264,13 @@ pub async fn upload_file(
                     original_name = field.file_name().map(str::to_string);
                     media_type = field.content_type().map(str::to_string);
                     uploaded_file = Some(
-                        receive_uploaded_file(&state, &mut field, available_quota_before_upload)
-                            .await?,
+                        receive_uploaded_file(
+                            &state,
+                            &mut field,
+                            available_quota_before_upload,
+                            vault.zip(Some(storage_context)),
+                        )
+                        .await?,
                     );
                 }
                 _ => {}
@@ -301,13 +312,6 @@ pub async fn upload_file(
         ));
     }
 
-    let mut transaction = match state.pool.begin().await {
-        Ok(transaction) => transaction,
-        Err(error) => {
-            remove_file_if_exists(&uploaded_file.path).await;
-            return Err(error.into());
-        }
-    };
     let sender_username =
         match super::lock_active_user(&mut transaction, authenticated_user.user_id).await {
             Ok(username) => username,
@@ -316,7 +320,7 @@ pub async fn upload_file(
                 return Err(error);
             }
         };
-    let room = match sqlx::query("SELECT is_encrypted FROM rooms WHERE id = $1 FOR UPDATE")
+    let room = match sqlx::query("SELECT encryption_mode FROM rooms WHERE id = $1 FOR UPDATE")
         .bind(room_id)
         .fetch_optional(&mut *transaction)
         .await
@@ -351,82 +355,38 @@ pub async fn upload_file(
             "You are not a member of this room.".to_string(),
         ));
     }
-    let encrypted: bool = room.get("is_encrypted");
-    if encrypted && !state.connection_manager.is_session_active(room_id) {
+    if room.get::<&str, _>("encryption_mode") == "end_to_end" {
         remove_file_if_exists(&uploaded_file.path).await;
-        return Err(ErrorResponse::Conflict(
-            "No active encrypted session in this room.".to_string(),
-        ));
+        return Err(device_attachment_required());
     }
     validate_message_quote(
+        &state,
         &mut transaction,
         room_id,
         authenticated_user.user_id,
         quote.as_ref(),
     )
     .await?;
-    let encrypted_metadata = if encrypted {
-        let metadata = match encrypted_metadata {
-            Some(metadata) => metadata,
-            None => {
-                remove_file_if_exists(&uploaded_file.path).await;
-                return Err(ErrorResponse::Validation(
-                    "Encrypted metadata is required for encrypted files.".to_string(),
-                ));
-            }
-        };
-        if metadata.len() > 8192
-            || BASE64
-                .decode(metadata.as_bytes())
-                .map_or(true, |value| value.len() < 28)
-        {
-            remove_file_if_exists(&uploaded_file.path).await;
-            return Err(ErrorResponse::Validation(
-                "Encrypted metadata must be base64-encoded ciphertext.".to_string(),
-            ));
-        }
-        Some(metadata)
-    } else {
-        None
-    };
-    if encrypted && uploaded_file.byte_size < 28 {
+    let original_name = original_name.unwrap_or_default();
+    if original_name.is_empty()
+        || original_name.len() > 255
+        || original_name
+            .chars()
+            .any(|character| character.is_control() || character == '/' || character == '\\')
+    {
         remove_file_if_exists(&uploaded_file.path).await;
         return Err(ErrorResponse::Validation(
-            "Encrypted file is too short.".to_string(),
+            "File name is invalid.".to_string(),
         ));
     }
-    let original_name = if encrypted {
-        "encrypted-file".to_string()
-    } else {
-        let name = original_name.unwrap_or_default();
-        if name.is_empty()
-            || name.len() > 255
-            || name
-                .chars()
-                .any(|character| character.is_control() || character == '/' || character == '\\')
-        {
-            remove_file_if_exists(&uploaded_file.path).await;
-            return Err(ErrorResponse::Validation(
-                "File name is invalid.".to_string(),
-            ));
-        }
-        name
-    };
-    let media_type = if encrypted {
-        "application/octet-stream".to_string()
-    } else {
-        let supplied_type = media_type.unwrap_or_else(|| "application/octet-stream".to_string());
-        if supplied_type.len() > 127
-            || !supplied_type.is_ascii()
-            || supplied_type.chars().any(char::is_control)
-        {
-            remove_file_if_exists(&uploaded_file.path).await;
-            return Err(ErrorResponse::Validation(
-                "File media type is invalid.".to_string(),
-            ));
-        }
-        supplied_type
-    };
+    let media_type = media_type.unwrap_or_else(|| "application/octet-stream".to_string());
+    if media_type.len() > 127 || !media_type.is_ascii() || media_type.chars().any(char::is_control)
+    {
+        remove_file_if_exists(&uploaded_file.path).await;
+        return Err(ErrorResponse::Validation(
+            "File media type is invalid.".to_string(),
+        ));
+    }
 
     if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("file-user:{}", authenticated_user.user_id))
@@ -483,15 +443,42 @@ pub async fn upload_file(
     };
 
     let actual_hash = uploaded_file.content_hash.clone();
+    let managed_metadata = match (vault, uploaded_file.wrapped_key.as_ref()) {
+        (Some(vault), Some(wrapped_key)) => Some(
+            vault
+                .seal(
+                    file_metadata_context(room_id, message_id),
+                    &ProtectedAttachment {
+                        sha256: actual_hash.clone(),
+                        original_name: original_name.clone(),
+                        media_type: media_type.clone(),
+                        wrapped_key: wrapped_key.clone(),
+                    },
+                )
+                .await?,
+        ),
+        (None, None) => None,
+        _ => return Err(managed::integrity_failure()),
+    };
+    let storage_hash = if managed_metadata.is_some() {
+        random_storage_hash()
+    } else {
+        actual_hash.clone()
+    };
+    let stored_size = if managed_metadata.is_some() {
+        file_encryption::storage_size(uploaded_file.byte_size)
+    } else {
+        uploaded_file.byte_size
+    };
     if let Err(error) = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("stored-file:{actual_hash}"))
+        .bind(format!("stored-file:{storage_hash}"))
         .execute(&mut *transaction)
         .await
     {
         remove_file_if_exists(&uploaded_file.path).await;
         return Err(error.into());
     }
-    let file_path = state.files_directory.join(&actual_hash);
+    let file_path = state.files_directory.join(&storage_hash);
     let target_exists = match tokio::fs::try_exists(&file_path).await {
         Ok(target_exists) => target_exists,
         Err(error) => {
@@ -505,7 +492,7 @@ pub async fn upload_file(
         remove_file_if_exists(&uploaded_file.path).await;
         false
     } else {
-        if stored_file_bytes.saturating_add(uploaded_file.byte_size)
+        if stored_file_bytes.saturating_add(stored_size)
             > state.configuration.file.maximum_stored_file_bytes
         {
             remove_file_if_exists(&uploaded_file.path).await;
@@ -526,27 +513,27 @@ pub async fn upload_file(
         true
     };
 
-    let message_id = Uuid::now_v7();
     let now = Utc::now();
     let save_result = async {
         sqlx::query("INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2) ON CONFLICT (content_hash) DO NOTHING")
-            .bind(&actual_hash).bind(uploaded_file.byte_size as i64)
+            .bind(&storage_hash).bind(stored_size as i64)
             .execute(&mut *transaction).await?;
-        sqlx::query("INSERT INTO messages (id, room_id, sender_id, content, created_at, quote) VALUES ($1, $2, $3, NULL, $4, $5)")
-            .bind(message_id).bind(room_id).bind(authenticated_user.user_id).bind(now)
-            .bind(quote.as_ref().map(sqlx::types::Json))
-            .execute(&mut *transaction).await?;
-        sqlx::query("INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted, encrypted_metadata) VALUES ($1, $2, $3, $4, $5, $6, $7)")
-            .bind(message_id).bind(&actual_hash).bind(&original_name).bind(&media_type)
-            .bind(uploaded_file.byte_size as i64).bind(encrypted).bind(&encrypted_metadata)
-            .execute(&mut *transaction).await?;
+        NewMessage {
+            id: message_id, room_id, author_id: authenticated_user.user_id, created_at: now,
+            sticker_kind: None, sticker_target_id: None,
+            payload: ProtectedMessage { quote: quote.as_ref().map(|quote| json!(quote)), ..ProtectedMessage::default() },
+        }.insert(&state, &mut transaction).await?;
+        insert_attachment(&mut transaction, AttachmentWrite {
+            message_id, storage_hash: &storage_hash, original_name: &original_name, media_type: &media_type,
+            byte_size: uploaded_file.byte_size as i64, managed_metadata: managed_metadata.as_deref(),
+        }).await?;
         transaction.commit().await?;
         Ok::<(), ErrorResponse>(())
     }.await;
     if let Err(error) = save_result {
         if newly_saved
             && let Err(cleanup_error) =
-                remove_newly_saved_file_if_unreferenced(&state, &actual_hash, &file_path).await
+                remove_newly_saved_file_if_unreferenced(&state, &storage_hash, &file_path).await
         {
             warn!("Failed to inspect file after database write error: {cleanup_error}");
         }
@@ -563,8 +550,8 @@ pub async fn upload_file(
             "name": original_name,
             "media_type": media_type,
             "byte_size": uploaded_file.byte_size,
-            "encrypted": encrypted,
-            "encrypted_metadata": encrypted_metadata,
+            "encrypted": false,
+            "encrypted_metadata": null,
             "download_url": format!("/api/v1/chat/rooms/{room_id}/files/{message_id}"),
         },
         "created_at": now.to_rfc3339(),
@@ -581,10 +568,113 @@ pub async fn upload_file(
     ))
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) struct ProtectedAttachment {
+    pub(super) sha256: String,
+    pub(super) original_name: String,
+    pub(super) media_type: String,
+    pub(super) wrapped_key: WrappedDataKey,
+}
+
+pub(super) fn file_context(room_id: Uuid, message_id: Uuid) -> ObjectContext {
+    ObjectContext {
+        scope: room_id,
+        object: message_id,
+        kind: "attachment_bytes",
+    }
+}
+
+pub(super) fn file_metadata_context(room_id: Uuid, message_id: Uuid) -> ObjectContext {
+    ObjectContext {
+        scope: room_id,
+        object: message_id,
+        kind: "attachment_metadata",
+    }
+}
+
+fn random_storage_hash() -> String {
+    let random: [u8; 32] = rand::random();
+    format!("{:x}", Sha256::digest(random))
+}
+
+struct AttachmentWrite<'value> {
+    message_id: Uuid,
+    storage_hash: &'value str,
+    original_name: &'value str,
+    media_type: &'value str,
+    byte_size: i64,
+    managed_metadata: Option<&'value [u8]>,
+}
+
+async fn insert_attachment(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    attachment: AttachmentWrite<'_>,
+) -> Result<(), ErrorResponse> {
+    let plain = attachment.managed_metadata.is_none();
+    sqlx::query(
+        "INSERT INTO file_attachments (message_id, content_hash, original_name, media_type,
+                                       byte_size, encrypted, managed_metadata)
+         VALUES ($1, $2, $3, $4, $5, false, $6)",
+    )
+    .bind(attachment.message_id)
+    .bind(attachment.storage_hash)
+    .bind(plain.then_some(attachment.original_name))
+    .bind(plain.then_some(attachment.media_type))
+    .bind(attachment.byte_size)
+    .bind(attachment.managed_metadata)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn attachment_metadata(
+    state: &ServerState,
+    room_id: Uuid,
+    message_id: Uuid,
+    row: &sqlx::postgres::PgRow,
+) -> Result<Option<ProtectedAttachment>, ErrorResponse> {
+    managed::reveal(
+        state,
+        file_metadata_context(room_id, message_id),
+        row.get("managed_metadata"),
+        None,
+    )
+    .await
+}
+
+pub(super) async fn message_file_summary(
+    state: &ServerState,
+    room_id: Uuid,
+    message_id: Uuid,
+    row: &sqlx::postgres::PgRow,
+) -> Result<Option<Value>, ErrorResponse> {
+    let Some(storage_hash) = row.get::<Option<String>, _>("content_hash") else {
+        return Ok(None);
+    };
+    let (sha256, name, media_type) =
+        if let Some(metadata) = attachment_metadata(state, room_id, message_id, row).await? {
+            (metadata.sha256, metadata.original_name, metadata.media_type)
+        } else {
+            (
+                storage_hash.trim().to_string(),
+                row.get("original_name"),
+                row.get("media_type"),
+            )
+        };
+    Ok(Some(json!({
+        "sha256": sha256, "name": name, "media_type": media_type,
+        "byte_size": row.get::<i64, _>("byte_size"),
+        "encrypted": row.get::<bool, _>("encrypted"),
+        "encrypted_metadata": row.get::<Option<String>, _>("encrypted_metadata"),
+        "download_url": format!("/api/v1/chat/rooms/{room_id}/files/{message_id}"),
+    })))
+}
+
 pub async fn download_file(
     State(state): State<Arc<ServerState>>,
     Extension(authenticated_user): Extension<AuthenticatedUser>,
     Path((room_id, message_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
 ) -> Result<Response, ErrorResponse> {
     find_room_by_id(&state.pool, room_id).await?;
     if !is_room_member(&state.pool, room_id, authenticated_user.user_id).await? {
@@ -592,33 +682,75 @@ pub async fn download_file(
             "You are not a member of this room.".to_string(),
         ));
     }
+    let mut transaction = state.pool.begin().await?;
     let row = sqlx::query(
-        "SELECT file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id JOIN rooms ON rooms.id = messages.room_id
+        "SELECT file_attachments.content_hash, file_attachments.original_name, file_attachments.media_type, file_attachments.byte_size, file_attachments.encrypted, file_attachments.managed_metadata FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id JOIN rooms ON rooms.id = messages.room_id
          JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
          LEFT JOIN messages AS sticker_target ON sticker_target.id = messages.sticker_target_id
          WHERE messages.id = $1 AND messages.room_id = $2
            AND (rooms.history_visibility = 'all' OR
                 (messages.created_at >= room_members.joined_at AND
-                 (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at)))",
+                 (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at))) FOR KEY SHARE OF rooms",
     )
-    .bind(message_id).bind(room_id).bind(authenticated_user.user_id).fetch_optional(&state.pool).await?
+    .bind(message_id).bind(room_id).bind(authenticated_user.user_id).fetch_optional(&mut *transaction).await?
     .ok_or_else(|| ErrorResponse::NotFound("File not found.".to_string()))?;
     let content_hash = row.get::<String, _>("content_hash");
+    let byte_size = row.get::<i64, _>("byte_size");
+    let range = match DownloadRange::parse(&headers, byte_size as u64) {
+        Ok(range) => range,
+        Err(response) => return Ok(*response),
+    };
+    let authorization = Some(DownloadAuthorization {
+        pool: state.pool.clone(),
+        room_id,
+        user_id: authenticated_user.user_id,
+        token_version: authenticated_user.token_version,
+        message_id,
+    });
+    if let Some(metadata) = attachment_metadata(&state, room_id, message_id, &row).await? {
+        let vault = state
+            .vault_transit
+            .as_ref()
+            .ok_or_else(managed::unavailable)?;
+        let file = open_storage_file(&state, &content_hash).await?;
+        let reader = OpeningFile::start(
+            file,
+            vault,
+            file_context(room_id, message_id),
+            &metadata.wrapped_key,
+            byte_size as u64,
+        )
+        .await?;
+        transaction.commit().await?;
+        return serve_file_reader(
+            &state,
+            DownloadReader::Managed(reader),
+            &metadata.original_name,
+            &metadata.media_type,
+            byte_size,
+            authorization,
+            range,
+        )
+        .await;
+    }
     let original_name = row.get::<String, _>("original_name");
     let media_type = row.get::<String, _>("media_type");
-    let byte_size = row.get::<i64, _>("byte_size");
     let encrypted = row.get::<bool, _>("encrypted");
     let content_type = if encrypted {
         "application/octet-stream"
     } else {
         &media_type
     };
-    serve_stored_file(
+    let file = open_storage_file(&state, &content_hash).await?;
+    transaction.commit().await?;
+    serve_file_reader(
         &state,
-        &content_hash,
+        DownloadReader::Ordinary(file),
         &original_name,
         content_type,
         byte_size,
+        authorization,
+        range,
     )
     .await
 }
@@ -630,6 +762,180 @@ pub(super) async fn serve_stored_file(
     content_type: &str,
     byte_size: i64,
 ) -> Result<Response, ErrorResponse> {
+    let file = open_storage_file(state, content_hash).await?;
+    serve_file_reader(
+        state,
+        DownloadReader::Ordinary(file),
+        original_name,
+        content_type,
+        byte_size,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn open_storage_file(
+    state: &ServerState,
+    storage_hash: &str,
+) -> Result<tokio::fs::File, ErrorResponse> {
+    tokio::fs::File::open(state.files_directory.join(storage_hash.trim()))
+        .await
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => ErrorResponse::NotFound("File not found.".to_string()),
+            _ => ErrorResponse::InternalError(format!("Failed to read file: {error}.")),
+        })
+}
+
+#[derive(Clone, Copy)]
+struct DownloadRange {
+    start: u64,
+    end: u64,
+}
+
+impl DownloadRange {
+    fn parse(headers: &HeaderMap, total: u64) -> Result<Option<Self>, Box<Response>> {
+        let Some(value) = headers.get(header::RANGE) else {
+            return Ok(None);
+        };
+        if headers.contains_key(header::IF_RANGE) {
+            return Ok(None);
+        }
+        let parsed = (|| {
+            let bytes = value.to_str().ok()?.strip_prefix("bytes=")?;
+            let (start, end) = bytes.split_once('-')?;
+            let (start, end) = if start.is_empty() {
+                let suffix = end.parse::<u64>().ok()?.min(total);
+                if suffix == 0 {
+                    return None;
+                }
+                (total - suffix, total.checked_sub(1)?)
+            } else {
+                let start = start.parse::<u64>().ok()?;
+                let end = if end.is_empty() {
+                    total.checked_sub(1)?
+                } else {
+                    end.parse::<u64>().ok()?.min(total.checked_sub(1)?)
+                };
+                (start, end)
+            };
+            (start <= end && end < total).then_some(Self { start, end })
+        })();
+        parsed.map(Some).ok_or_else(|| {
+            let mut response = StandardResponse::error(
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                "VALIDATION_ERROR".to_string(),
+                "Requested attachment range is unavailable.".to_string(),
+            )
+            .into_response();
+            if let Ok(value) = format!("bytes */{total}").parse() {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            Box::new(response)
+        })
+    }
+}
+
+struct DownloadStream {
+    reader: DownloadReader,
+    remaining: u64,
+}
+
+impl DownloadStream {
+    async fn next(&mut self) -> std::io::Result<Option<Bytes>> {
+        if self.remaining == 0 {
+            return Ok(None);
+        }
+        let Some(mut bytes) = self.reader.next().await? else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Attachment ended before its expected size.",
+            ));
+        };
+        if bytes.len() as u64 > self.remaining {
+            bytes.truncate(self.remaining as usize);
+        }
+        self.remaining -= bytes.len() as u64;
+        Ok(Some(bytes))
+    }
+}
+
+enum DownloadReader {
+    Ordinary(tokio::fs::File),
+    Managed(OpeningFile),
+}
+
+impl DownloadReader {
+    async fn seek(&mut self, offset: u64) -> std::io::Result<()> {
+        match self {
+            Self::Ordinary(file) => {
+                file.seek(std::io::SeekFrom::Start(offset)).await?;
+                Ok(())
+            }
+            Self::Managed(file) => file.seek(offset).await,
+        }
+    }
+
+    async fn next(&mut self) -> std::io::Result<Option<Bytes>> {
+        match self {
+            Self::Ordinary(file) => {
+                let mut buffer = vec![0_u8; 64 * 1024];
+                let length = file.read(&mut buffer).await?;
+                buffer.truncate(length);
+                Ok((length != 0).then(|| Bytes::from(buffer)))
+            }
+            Self::Managed(file) => Ok(file.read().await?.map(Bytes::from)),
+        }
+    }
+}
+
+struct DownloadAuthorization {
+    pool: sqlx::PgPool,
+    room_id: Uuid,
+    user_id: Uuid,
+    token_version: i64,
+    message_id: Uuid,
+}
+
+impl DownloadAuthorization {
+    async fn check(&self) -> std::io::Result<()> {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM messages
+             JOIN rooms ON rooms.id = messages.room_id
+             JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
+             JOIN users ON users.id = room_members.user_id AND users.is_enabled AND users.token_version = $4
+             LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
+             WHERE messages.id = $1 AND messages.room_id = $2
+             AND (rooms.history_visibility = 'all' OR
+                  (messages.created_at >= room_members.joined_at
+                   AND (target.id IS NULL OR target.created_at >= room_members.joined_at))))",
+        )
+        .bind(self.message_id)
+        .bind(self.room_id)
+        .bind(self.user_id)
+        .bind(self.token_version)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(std::io::Error::other)?;
+        if !allowed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Attachment access changed.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+async fn serve_file_reader(
+    state: &ServerState,
+    mut file: DownloadReader,
+    original_name: &str,
+    content_type: &str,
+    byte_size: i64,
+    authorization: Option<DownloadAuthorization>,
+    range: Option<DownloadRange>,
+) -> Result<Response, ErrorResponse> {
     let download_slot = state
         .download_slots
         .clone()
@@ -637,36 +943,52 @@ pub(super) async fn serve_stored_file(
         .map_err(|_| {
             ErrorResponse::TooManyRequests("Too many file downloads are in progress.".to_string())
         })?;
-    let file = tokio::fs::File::open(state.files_directory.join(content_hash.trim()))
-        .await
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => ErrorResponse::NotFound("File not found.".to_string()),
-            _ => ErrorResponse::InternalError(format!("Failed to read file: {error}.")),
-        })?;
     let content_disposition = format!(
         "attachment; filename*=UTF-8''{}",
         percent_encode_filename(original_name)
     );
+    if let Some(range) = range {
+        file.seek(range.start)
+            .await
+            .map_err(file_encryption::storage_error)?;
+    }
+    let length = range.map_or(byte_size as u64, |range| range.end - range.start + 1);
     let stream = stream_file(
-        file,
+        DownloadStream {
+            reader: file,
+            remaining: length,
+        },
         state.configuration.file.transfer_rate_limit_enabled,
         state.configuration.file.download_mibps,
         state.configuration.file.maximum_total_download_mibps,
         state.download_bandwidth_schedule.clone(),
         download_slot,
+        authorization.map(Arc::new),
     );
     let body = Body::from_stream(stream);
-    Response::builder()
-        .status(StatusCode::OK)
+    let builder = Response::builder()
+        .status(if range.is_some() {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        })
+        .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_TYPE, content_type)
         .header(header::CONTENT_DISPOSITION, content_disposition)
-        .header(header::CONTENT_LENGTH, byte_size)
+        .header(header::CONTENT_LENGTH, length)
         .header(header::CACHE_CONTROL, "no-store")
-        .header("x-content-type-options", "nosniff")
-        .body(body)
-        .map_err(|error| {
-            ErrorResponse::InternalError(format!("Failed to build response: {error}."))
-        })
+        .header("x-content-type-options", "nosniff");
+    let builder = if let Some(range) = range {
+        builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", range.start, range.end, byte_size),
+        )
+    } else {
+        builder
+    };
+    builder.body(body).map_err(|error| {
+        ErrorResponse::InternalError(format!("Failed to build response: {error}."))
+    })
 }
 
 pub(super) async fn save_sticker_image(
@@ -906,6 +1228,7 @@ async fn receive_uploaded_file(
     state: &ServerState,
     field: &mut Field<'_>,
     available_quota_before_upload: u64,
+    protection: Option<(&VaultTransit, ObjectContext)>,
 ) -> Result<PendingUploadedFile, ErrorResponse> {
     let temporary_path = state
         .file_uploads_directory
@@ -923,6 +1246,15 @@ async fn receive_uploaded_file(
         .map_err(|error| {
             ErrorResponse::InternalError(format!("Failed to create upload file: {error}."))
         })?;
+    let mut protection = if let Some((vault, context)) = protection {
+        temporary_reservation.reserve(
+            file_encryption::storage_size(0),
+            state.configuration.file.maximum_temporary_upload_bytes,
+        )?;
+        Some(SealingFile::start(&mut file, vault, context).await?)
+    } else {
+        None
+    };
     let mut hasher = Sha256::new();
     let mut byte_size = 0_u64;
     let started_at = Instant::now();
@@ -948,6 +1280,7 @@ async fn receive_uploaded_file(
                 ));
             }
         };
+        let previous_size = byte_size;
         byte_size = byte_size.saturating_add(chunk.len() as u64);
         if byte_size > state.configuration.file.max_bytes {
             remove_file_if_exists(&temporary_path).await;
@@ -961,15 +1294,21 @@ async fn receive_uploaded_file(
                 "File storage quota exceeded.".to_string(),
             ));
         }
+        let disk_bytes = if protection.is_some() {
+            file_encryption::storage_size(byte_size) - file_encryption::storage_size(previous_size)
+        } else {
+            chunk.len() as u64
+        };
         temporary_reservation.reserve(
-            chunk.len() as u64,
+            disk_bytes,
             state.configuration.file.maximum_temporary_upload_bytes,
         )?;
-        if let Err(error) = file.write_all(&chunk).await {
-            remove_file_if_exists(&temporary_path).await;
-            return Err(ErrorResponse::InternalError(format!(
-                "Failed to write upload file: {error}."
-            )));
+        if let Some(protection) = &mut protection {
+            protection.write(&mut file, &chunk).await?;
+        } else {
+            file.write_all(&chunk)
+                .await
+                .map_err(file_encryption::storage_error)?;
         }
         hasher.update(&chunk);
         throttle_transfer(
@@ -980,6 +1319,11 @@ async fn receive_uploaded_file(
         )
         .await;
     }
+    let wrapped_key = if let Some(protection) = protection {
+        Some(protection.finish(&mut file).await?)
+    } else {
+        None
+    };
     if let Err(error) = file.flush().await {
         remove_file_if_exists(&temporary_path).await;
         return Err(ErrorResponse::InternalError(format!(
@@ -996,6 +1340,7 @@ async fn receive_uploaded_file(
         path: temporary_path,
         content_hash: format!("{:x}", hasher.finalize()),
         byte_size,
+        wrapped_key,
         _temporary_reservation: temporary_reservation,
     })
 }
@@ -1074,46 +1419,40 @@ async fn cleanup_temporary_uploads(state: &ServerState) {
 }
 
 fn stream_file(
-    file: tokio::fs::File,
+    file: DownloadStream,
     limit_enabled: bool,
     mibps: u32,
     maximum_total_download_mibps: u32,
     download_bandwidth_schedule: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
     download_slot: OwnedSemaphorePermit,
+    authorization: Option<Arc<DownloadAuthorization>>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     stream::unfold(
-        (
-            file,
-            vec![0_u8; 64 * 1024],
-            0_u64,
-            Instant::now(),
-            download_slot,
-        ),
-        move |(mut file, mut buffer, mut sent_bytes, started_at, download_slot)| {
-            let download_bandwidth_schedule = download_bandwidth_schedule.clone();
+        (Some(file), 0_u64, Instant::now(), download_slot),
+        move |(file, mut sent_bytes, started_at, download_slot)| {
+            let schedule = download_bandwidth_schedule.clone();
+            let authorization = authorization.clone();
             async move {
-                match file.read(&mut buffer).await {
-                    Ok(0) => None,
-                    Ok(read_bytes) => {
-                        sent_bytes = sent_bytes.saturating_add(read_bytes as u64);
-                        throttle_transfer(limit_enabled, mibps, sent_bytes, started_at).await;
-                        throttle_total_download(
-                            &download_bandwidth_schedule,
-                            maximum_total_download_mibps,
-                            read_bytes,
-                        )
-                        .await;
-                        let chunk = Bytes::copy_from_slice(&buffer[..read_bytes]);
-                        Some((
-                            Ok(chunk),
-                            (file, buffer, sent_bytes, started_at, download_slot),
-                        ))
+                let mut file = file?;
+                let chunk = match file.next().await {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => return None,
+                    Err(error) => {
+                        return Some((Err(error), (None, sent_bytes, started_at, download_slot)));
                     }
-                    Err(error) => Some((
-                        Err(error),
-                        (file, buffer, sent_bytes, started_at, download_slot),
-                    )),
+                };
+                sent_bytes = sent_bytes.saturating_add(chunk.len() as u64);
+                throttle_transfer(limit_enabled, mibps, sent_bytes, started_at).await;
+                throttle_total_download(&schedule, maximum_total_download_mibps, chunk.len()).await;
+                if let Some(authorization) = authorization
+                    && let Err(error) = authorization.check().await
+                {
+                    return Some((Err(error), (None, sent_bytes, started_at, download_slot)));
                 }
+                Some((
+                    Ok(chunk),
+                    (Some(file), sent_bytes, started_at, download_slot),
+                ))
             }
         },
     )
@@ -1208,4 +1547,448 @@ fn percent_encode_filename(filename: &str) -> String {
         }
     }
     encoded
+}
+
+pub(super) struct EncryptedFileSource<'data> {
+    pub(super) scope: Uuid,
+    pub(super) object: Uuid,
+    pub(super) metadata: &'data ProtectedAttachment,
+    pub(super) storage_hash: &'data str,
+    pub(super) byte_size: i64,
+}
+
+pub(super) struct AttachmentContents {
+    pub(super) original_name: String,
+    pub(super) media_type: String,
+    pub(super) byte_size: u64,
+}
+
+pub(super) struct StoredAttachment {
+    pub(super) storage_hash: String,
+    pub(super) envelope: Vec<u8>,
+    reservation: TemporaryUploadReservation,
+}
+
+impl StoredAttachment {
+    fn preserve(mut self) -> String {
+        self.reservation.mark_saved();
+        self.storage_hash
+    }
+
+    pub(super) async fn attach(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        message_id: Uuid,
+        byte_size: i64,
+    ) -> Result<(), ErrorResponse> {
+        insert_attachment(
+            transaction,
+            AttachmentWrite {
+                message_id,
+                storage_hash: &self.storage_hash,
+                original_name: "",
+                media_type: "",
+                byte_size,
+                managed_metadata: Some(&self.envelope),
+            },
+        )
+        .await
+    }
+}
+
+pub(super) async fn commit_with_attachment(
+    state: &ServerState,
+    transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    attachment: Option<StoredAttachment>,
+) -> Result<(), ErrorResponse> {
+    // Retain the file during an ambiguous commit and reclaim it only after checking DB references.
+    let preserved = attachment.map(StoredAttachment::preserve);
+    if let Err(error) = transaction.commit().await {
+        if let Some(storage_hash) = preserved {
+            let path = state.files_directory.join(&storage_hash);
+            if let Err(cleanup_error) =
+                remove_newly_saved_file_if_unreferenced(state, &storage_hash, &path).await
+            {
+                warn!("Failed to reconcile an attachment after DB commit failure: {cleanup_error}");
+            }
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+pub(super) async fn store_managed_attachment(
+    state: &ServerState,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    scope: Uuid,
+    object: Uuid,
+    contents: AttachmentContents,
+    mut source: impl tokio::io::AsyncRead + Unpin,
+) -> Result<StoredAttachment, ErrorResponse> {
+    let vault = managed::vault(state)?;
+    let storage_hash = random_storage_hash();
+    let path = state.files_directory.join(&storage_hash);
+    let temporary = state
+        .file_uploads_directory
+        .join(format!("{}.part", Uuid::now_v7()));
+    let mut reservation = TemporaryUploadReservation {
+        budget: state.upload_resource_budget.clone(),
+        path: Some(temporary.clone()),
+        bytes: 0,
+    };
+    let physical_bytes = file_encryption::storage_size(contents.byte_size);
+    reservation.reserve(
+        physical_bytes,
+        state.configuration.file.maximum_temporary_upload_bytes,
+    )?;
+    let mut output = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .await
+        .map_err(file_encryption::storage_error)?;
+    let mut sealing = SealingFile::start(&mut output, vault, file_context(scope, object)).await?;
+    let mut digest = Sha256::new();
+    let mut buffer = zeroize::Zeroizing::new(vec![0_u8; 64 * 1024]);
+    let mut remaining = contents.byte_size;
+    while remaining != 0 {
+        let read_length = remaining.min(buffer.len() as u64) as usize;
+        source
+            .read_exact(&mut buffer[..read_length])
+            .await
+            .map_err(file_encryption::storage_error)?;
+        digest.update(&buffer[..read_length]);
+        sealing.write(&mut output, &buffer[..read_length]).await?;
+        remaining -= read_length as u64;
+    }
+    if source
+        .read(&mut buffer[..1])
+        .await
+        .map_err(file_encryption::storage_error)?
+        != 0
+    {
+        return Err(managed::integrity_failure());
+    }
+    let wrapped_key = sealing.finish(&mut output).await?;
+    output
+        .sync_all()
+        .await
+        .map_err(file_encryption::storage_error)?;
+    drop(output);
+    let sha256 = format!("{:x}", digest.finalize());
+    let metadata = ProtectedAttachment {
+        sha256,
+        original_name: contents.original_name,
+        media_type: contents.media_type,
+        wrapped_key,
+    };
+    let envelope = vault
+        .seal(file_metadata_context(scope, object), &metadata)
+        .await?;
+
+    // Verify the replacement before switching references, including every segment and its plaintext digest.
+    let check = tokio::fs::File::open(&temporary)
+        .await
+        .map_err(file_encryption::storage_error)?;
+    let mut opening = OpeningFile::start(
+        check,
+        vault,
+        file_context(scope, object),
+        &metadata.wrapped_key,
+        contents.byte_size,
+    )
+    .await?;
+    let mut verified_digest = Sha256::new();
+    while let Some(bytes) = opening
+        .read()
+        .await
+        .map_err(file_encryption::storage_error)?
+    {
+        verified_digest.update(zeroize::Zeroizing::new(bytes).as_slice());
+    }
+    if format!("{:x}", verified_digest.finalize()) != metadata.sha256 {
+        return Err(managed::integrity_failure());
+    }
+
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('stored-files-total', 0))")
+        .execute(&mut **transaction)
+        .await?;
+    let total: i64 =
+        sqlx::query_scalar("SELECT COALESCE(sum(byte_size), 0)::BIGINT FROM stored_files")
+            .fetch_one(&mut **transaction)
+            .await?;
+    if (total as u64).saturating_add(physical_bytes)
+        > state.configuration.file.maximum_stored_file_bytes
+    {
+        return Err(ErrorResponse::PayloadTooLarge(
+            "Server file storage is at capacity.".to_string(),
+        ));
+    }
+    sqlx::query("INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2)")
+        .bind(&storage_hash)
+        .bind(physical_bytes as i64)
+        .execute(&mut **transaction)
+        .await?;
+    tokio::fs::rename(&temporary, &path)
+        .await
+        .map_err(file_encryption::storage_error)?;
+    reservation.path = Some(path);
+    Ok(StoredAttachment {
+        storage_hash,
+        envelope,
+        reservation,
+    })
+}
+
+pub(super) async fn read_managed_attachment(
+    state: &ServerState,
+    source: EncryptedFileSource<'_>,
+) -> Result<Bytes, ErrorResponse> {
+    if !(1..=super::sticker::MAXIMUM_INPUT_BYTES as i64).contains(&source.byte_size) {
+        return Err(ErrorResponse::PayloadTooLarge(
+            "Sticker source exceeds two mebibytes.".to_string(),
+        ));
+    }
+    let file = open_storage_file(state, source.storage_hash).await?;
+    let mut opening = OpeningFile::start(
+        file,
+        managed::vault(state)?,
+        file_context(source.scope, source.object),
+        &source.metadata.wrapped_key,
+        source.byte_size as u64,
+    )
+    .await?;
+    let mut image = Vec::with_capacity(source.byte_size as usize);
+    while let Some(bytes) = opening
+        .read()
+        .await
+        .map_err(file_encryption::storage_error)?
+    {
+        image.extend_from_slice(&bytes);
+    }
+    Ok(Bytes::from(image))
+}
+
+pub(super) async fn serve_managed_sticker(
+    state: &ServerState,
+    source: EncryptedFileSource<'_>,
+) -> Result<Response, ErrorResponse> {
+    let file = open_storage_file(state, source.storage_hash).await?;
+    let opening = OpeningFile::start(
+        file,
+        managed::vault(state)?,
+        file_context(source.scope, source.object),
+        &source.metadata.wrapped_key,
+        source.byte_size as u64,
+    )
+    .await?;
+    serve_file_reader(
+        state,
+        DownloadReader::Managed(opening),
+        "sticker.webp",
+        "image/webp",
+        source.byte_size,
+        None,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn convert_one_attachment(
+    state: &ServerState,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    room_id: Uuid,
+) -> Result<Option<(String, StoredAttachment)>, ErrorResponse> {
+    let row = sqlx::query(
+        "SELECT file_attachments.message_id, content_hash, original_name, media_type, byte_size
+         FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id
+         WHERE messages.room_id = $1 AND file_attachments.managed_metadata IS NULL
+         ORDER BY messages.room_sequence LIMIT 1 FOR UPDATE OF file_attachments",
+    )
+    .bind(room_id)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let message_id = row.get("message_id");
+    let previous_hash: String = row.get("content_hash");
+    let byte_size: i64 = row.get("byte_size");
+    let source = open_storage_file(state, &previous_hash).await?;
+    let stored = store_managed_attachment(
+        state,
+        transaction,
+        room_id,
+        message_id,
+        AttachmentContents {
+            original_name: row.get("original_name"),
+            media_type: row.get("media_type"),
+            byte_size: byte_size as u64,
+        },
+        source,
+    )
+    .await?;
+    sqlx::query("DELETE FROM file_attachments WHERE message_id = $1")
+        .bind(message_id)
+        .execute(&mut **transaction)
+        .await?;
+    stored.attach(transaction, message_id, byte_size).await?;
+    Ok(Some((previous_hash, stored)))
+}
+
+pub(super) async fn restore_one_attachment(
+    state: &ServerState,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    room_id: Uuid,
+) -> Result<Option<(String, StoredAttachment)>, ErrorResponse> {
+    let row = sqlx::query(
+        "SELECT file_attachments.message_id, file_attachments.content_hash, file_attachments.byte_size,
+                file_attachments.managed_metadata
+         FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id
+         WHERE messages.room_id = $1 AND file_attachments.managed_metadata IS NOT NULL
+         ORDER BY messages.room_sequence LIMIT 1 FOR UPDATE OF file_attachments",
+    ).bind(room_id).fetch_optional(&mut **transaction).await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let message_id: Uuid = row.get("message_id");
+    let previous_hash: String = row.get("content_hash");
+    let byte_size: i64 = row.get("byte_size");
+    let metadata = attachment_metadata(state, room_id, message_id, &row)
+        .await?
+        .ok_or_else(managed::integrity_failure)?;
+    let input = open_storage_file(state, &previous_hash).await?;
+    let mut opening = OpeningFile::start(
+        input,
+        managed::vault(state)?,
+        file_context(room_id, message_id),
+        &metadata.wrapped_key,
+        byte_size as u64,
+    )
+    .await?;
+    let temporary = state
+        .file_uploads_directory
+        .join(format!("{}.part", Uuid::now_v7()));
+    let mut reservation = TemporaryUploadReservation {
+        budget: state.upload_resource_budget.clone(),
+        path: Some(temporary.clone()),
+        bytes: 0,
+    };
+    reservation.reserve(
+        byte_size as u64,
+        state.configuration.file.maximum_temporary_upload_bytes,
+    )?;
+    let mut output = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)
+        .await
+        .map_err(file_encryption::storage_error)?;
+    let mut digest = Sha256::new();
+    while let Some(bytes) = opening
+        .read()
+        .await
+        .map_err(file_encryption::storage_error)?
+    {
+        let bytes = zeroize::Zeroizing::new(bytes);
+        digest.update(&*bytes);
+        output
+            .write_all(&bytes)
+            .await
+            .map_err(file_encryption::storage_error)?;
+    }
+    output
+        .sync_all()
+        .await
+        .map_err(file_encryption::storage_error)?;
+    drop(output);
+    let storage_hash = format!("{:x}", digest.finalize());
+    if storage_hash != metadata.sha256 {
+        return Err(managed::integrity_failure());
+    }
+    for key in [
+        "stored-files-total".to_string(),
+        format!("stored-file:{storage_hash}"),
+    ] {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut **transaction)
+            .await?;
+    }
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT byte_size FROM stored_files WHERE content_hash = $1")
+            .bind(&storage_hash)
+            .fetch_optional(&mut **transaction)
+            .await?;
+    let path = state.files_directory.join(&storage_hash);
+    if let Some(existing_size) = existing {
+        if existing_size != byte_size {
+            return Err(managed::integrity_failure());
+        }
+        let mut existing_file = open_storage_file(state, &storage_hash).await?;
+        let mut existing_digest = Sha256::new();
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            let length = existing_file
+                .read(&mut buffer)
+                .await
+                .map_err(file_encryption::storage_error)?;
+            if length == 0 {
+                break;
+            }
+            existing_digest.update(&buffer[..length]);
+        }
+        if format!("{:x}", existing_digest.finalize()) != storage_hash {
+            return Err(managed::integrity_failure());
+        }
+        tokio::fs::remove_file(&temporary)
+            .await
+            .map_err(file_encryption::storage_error)?;
+        reservation.mark_saved();
+    } else {
+        let total: i64 =
+            sqlx::query_scalar("SELECT COALESCE(sum(byte_size), 0)::BIGINT FROM stored_files")
+                .fetch_one(&mut **transaction)
+                .await?;
+        if (total as u64).saturating_add(byte_size as u64)
+            > state.configuration.file.maximum_stored_file_bytes
+        {
+            return Err(ErrorResponse::PayloadTooLarge(
+                "Server file storage is at capacity.".to_string(),
+            ));
+        }
+        sqlx::query("INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2)")
+            .bind(&storage_hash)
+            .bind(byte_size)
+            .execute(&mut **transaction)
+            .await?;
+        tokio::fs::rename(&temporary, &path)
+            .await
+            .map_err(file_encryption::storage_error)?;
+        reservation.path = Some(path);
+    }
+    sqlx::query("DELETE FROM file_attachments WHERE message_id = $1")
+        .bind(message_id)
+        .execute(&mut **transaction)
+        .await?;
+    insert_attachment(
+        transaction,
+        AttachmentWrite {
+            message_id,
+            storage_hash: &storage_hash,
+            original_name: &metadata.original_name,
+            media_type: &metadata.media_type,
+            byte_size,
+            managed_metadata: None,
+        },
+    )
+    .await?;
+    Ok(Some((
+        previous_hash,
+        StoredAttachment {
+            storage_hash,
+            envelope: Vec::new(),
+            reservation,
+        },
+    )))
 }
