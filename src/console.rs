@@ -118,7 +118,7 @@ async fn dispatch_command(
             true
         }
         _ => {
-            println!("Unknown command: '{}'. Type 'help' to see help.", command);
+            println!("Unknown command: '{command}'. Type 'help' to see help.");
             false
         }
     }
@@ -196,7 +196,7 @@ fn print_help() {
 
     println!("Available commands:");
     for (command, description) in commands {
-        println!("  {:<28}- {}", command, description);
+        println!("  {command:<28}- {description}");
     }
 }
 
@@ -218,7 +218,7 @@ async fn dispatch_user_command(arguments: &[&str], state: &ServerState) {
                         "disabled"
                     }
                 ),
-                Ok(None) => println!("User '{}' was not found.", username),
+                Ok(None) => println!("User '{username}' was not found."),
                 Err(database_error) => {
                     error!("Failed to inspect user '{}': {}", username, database_error)
                 }
@@ -250,7 +250,7 @@ async fn dispatch_user_command(arguments: &[&str], state: &ServerState) {
                         if enabled { "enabled" } else { "disabled" }
                     );
                 }
-                Ok(None) => println!("User '{}' was not found.", username),
+                Ok(None) => println!("User '{username}' was not found."),
                 Err(database_error) => {
                     error!("Failed to update user '{}': {}", username, database_error)
                 }
@@ -307,7 +307,7 @@ async fn print_status(state: &ServerState) {
         connection_manager.online_user_count(),
         connection_manager.total_connection_count()
     );
-    println!("File uploads: {} in progress", active_uploads);
+    println!("File uploads: {active_uploads} in progress");
 }
 
 // Report live room subscriptions for diagnosing connection load.
@@ -329,13 +329,13 @@ fn print_connections(state: &ServerState) {
         println!("Room subscriptions:");
         const MAXIMUM_LISTED_ROOMS: usize = 20;
         for (room_id, subscribers) in room_subscriptions.iter().take(MAXIMUM_LISTED_ROOMS) {
-            println!("  {}: {} subscriber(s).", room_id, subscribers);
+            println!("  {room_id}: {subscribers} subscriber(s).");
         }
         let remaining_rooms = room_subscriptions
             .len()
             .saturating_sub(MAXIMUM_LISTED_ROOMS);
         if remaining_rooms > 0 {
-            println!("  ... and {} more room(s).", remaining_rooms);
+            println!("  ... and {remaining_rooms} more room(s).");
         }
     }
 }
@@ -347,7 +347,7 @@ async fn dispatch_rate_limit_command(arguments: &[&str], state: &ServerState) {
         ["clear"] => clear_rate_limiters(state, None).await,
         ["clear", address] => match address.parse::<IpAddr>() {
             Ok(parsed_address) => clear_rate_limiters(state, Some(parsed_address)).await,
-            Err(_) => println!("'{}' is not a valid address.", address),
+            Err(_) => println!("'{address}' is not a valid address."),
         },
         _ => println!("Usage: ratelimit [show] | ratelimit clear [<address>]"),
     }
@@ -385,7 +385,7 @@ async fn clear_rate_limiters(state: &ServerState, address: Option<IpAddr>) {
     state.login_rate_limiter.clear(address).await;
     state.register_rate_limiter.clear(address).await;
     match address {
-        Some(address) => println!("Cleared rate limiter records for {}.", address),
+        Some(address) => println!("Cleared rate limiter records for {address}."),
         None => println!("Cleared rate limiter records for every address."),
     }
 }
@@ -400,7 +400,7 @@ fn dispatch_log_command(
 ) {
     match arguments {
         ["level"] => {
-            println!("Current log filter: {}.", current_filter);
+            println!("Current log filter: {current_filter}.");
             println!(
                 "Usage: log level <filter>, for example 'log level debug' \
                  or 'log level baihua_server=trace,sqlx=warn'."
@@ -413,17 +413,17 @@ fn dispatch_log_command(
             let filter = match EnvFilter::try_new(&directives) {
                 Ok(filter) => filter,
                 Err(parse_error) => {
-                    println!("Invalid log filter '{}': {}.", directives, parse_error);
+                    println!("Invalid log filter '{directives}': {parse_error}.");
                     return;
                 }
             };
             match log_filter_handle.reload(filter) {
                 Ok(()) => {
                     *current_filter = directives;
-                    println!("Log filter set to {}.", current_filter);
+                    println!("Log filter set to {current_filter}.");
                 }
                 Err(reload_error) => {
-                    println!("Failed to replace the log filter: {}.", reload_error);
+                    println!("Failed to replace the log filter: {reload_error}.");
                 }
             }
         }
@@ -448,11 +448,11 @@ fn format_duration(duration: Duration) -> String {
     let minutes = (total_seconds % 3600) / 60;
     let seconds = total_seconds % 60;
     if hours > 0 {
-        format!("{}h {}m {}s", hours, minutes, seconds)
+        format!("{hours}h {minutes}m {seconds}s")
     } else if minutes > 0 {
-        format!("{}m {}s", minutes, seconds)
+        format!("{minutes}m {seconds}s")
     } else {
-        format!("{}s", seconds)
+        format!("{seconds}s")
     }
 }
 

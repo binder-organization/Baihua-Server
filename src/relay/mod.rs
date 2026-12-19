@@ -363,14 +363,14 @@ async fn enforce_transport(
             verify_slices_are_equal(Sha256::digest(value.as_bytes()).as_slice(), expected).is_ok()
         });
         if !valid
-            || !request
+            || request
                 .headers()
                 .get("x-forwarded-proto")
-                .is_some_and(|value| value == "https")
-            || !request
+                .is_none_or(|value| value != "https")
+            || request
                 .headers()
                 .get("x-baihua-post-quantum")
-                .is_some_and(|value| value == "required")
+                .is_none_or(|value| value != "required")
         {
             return RelayError::unauthorized().into_response();
         }

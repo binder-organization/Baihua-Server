@@ -10,7 +10,7 @@ repository = "https://github.com/Binder-organize/Baihua-Server"
 axum = {version = "0.8.8", features = ["macros", "ws", "multipart"]}
 futures-util = "0.3"
 rustyline = "17.0.2"
-tokio = { version = "1.49.0", features = ["full"] }
+tokio = { version = "1.53.3", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 tracing-appender = "0.2.4"
@@ -19,9 +19,11 @@ toml = "0.9.12"
 serde = { version = "1.0.228", features = ["derive"] }
 anyhow = "1.0.102"
 chrono = { version = "0.4.43", features = ["serde"] }
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 thiserror = "2.0.18"
-sqlx = { version = "0.8.6", features = ["runtime-tokio-native-tls", "postgres", "uuid", "chrono"]}
+sqlx = { version = "=0.8.6", default-features = false, features = ["postgres", "runtime-tokio-native-tls"]}
+sqlx-core = { version = "=0.8.6", default-features = false, features = ["migrate", "json"] }
+sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["uuid", "chrono", "json", "migrate"] }
 dotenvy = "0.15.7"
 uuid = { version = "1.21.0", features = [ "serde", "v7"] }
 bcrypt = "0.18.0"
@@ -31,7 +33,7 @@ lazy_static = "1.5.0"
 base64 = "0.22"
 sha2 = "0.10"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
-lettre = { version = "0.11.23", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
+lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["aws-lc-rs"] }
 rand = "0.9"

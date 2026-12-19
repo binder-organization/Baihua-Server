@@ -255,7 +255,7 @@ pub async fn initialize(
     };
 
     let log_system = log::init_log(&directory, &configuration, environment)
-        .map_err(|error| anyhow!("Failed to initialize logging system: {}.", error))?;
+        .map_err(|error| anyhow!("Failed to initialize logging system: {error}."))?;
 
     let session_retry_secret = std::env::var("BAIHUA_SESSION_RETRY_ENCRYPTION_KEY")
         .ok()
@@ -378,7 +378,7 @@ pub async fn initialize(
         unreachable!()
     };
 
-    let migrator = sqlx::migrate::Migrator::new(migrations_path)
+    let migrator = sqlx_core::migrate::Migrator::new(migrations_path)
         .await
         .context("Failed to load migrations.")?;
 
@@ -473,8 +473,8 @@ async fn ensure_app_directories(app_directory: &Path) -> Result<()> {
         if !directory_path.exists() {
             fs::create_dir_all(&directory_path)
                 .await
-                .with_context(|| format!("Failed to create a directory:{:?}", directory_path))?;
-            println!("Initialize: Create a directory: {:?}.", directory_path);
+                .with_context(|| format!("Failed to create a directory:{directory_path:?}"))?;
+            println!("Initialize: Create a directory: {directory_path:?}.");
         }
     }
 
@@ -503,7 +503,7 @@ async fn load_or_create_profile(app_directory: &Path) -> Result<ServerConfigurat
             .await
             .context("Write to the profile failed.")?;
 
-        println!("Initialize: Create a profile: {:?}.", profile_path);
+        println!("Initialize: Create a profile: {profile_path:?}.");
 
         configuration
     };

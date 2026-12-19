@@ -46,8 +46,7 @@ impl RoomRequestStatus {
             "expired" => Ok(RoomRequestStatus::Expired),
             "cancelled" => Ok(RoomRequestStatus::Cancelled),
             other => Err(ErrorResponse::InternalError(format!(
-                "Unknown room request status stored in database: '{}'.",
-                other
+                "Unknown room request status stored in database: '{other}'."
             ))),
         }
     }

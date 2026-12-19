@@ -90,7 +90,7 @@ pub async fn upload_avatar(
     // processed inside the loop because a Field borrows the Multipart stream
     // mutably for its whole lifetime.
     while let Some(mut field) = multipart.next_field().await.map_err(|err| {
-        ErrorResponse::BadRequest(format!("Failed to read multipart field: {}.", err))
+        ErrorResponse::BadRequest(format!("Failed to read multipart field: {err}."))
     })? {
         if field.name() == Some("file") {
             return process_avatar_field(&state, &auth_user, &mut field).await;
@@ -130,7 +130,7 @@ async fn process_avatar_field(
     let mut total: usize = 0;
     loop {
         let chunk = field.chunk().await.map_err(|err| {
-            ErrorResponse::BadRequest(format!("Failed to read multipart field: {}.", err))
+            ErrorResponse::BadRequest(format!("Failed to read multipart field: {err}."))
         })?;
         let Some(chunk) = chunk else {
             break;
@@ -213,7 +213,7 @@ async fn process_avatar_field(
         return Err(upload_retry_error(error));
     }
 
-    let avatar_url = format!("{}{}", AVATAR_URL_PREFIX, filename);
+    let avatar_url = format!("{AVATAR_URL_PREFIX}{filename}");
     let save_result = sqlx::query("UPDATE users SET avatar = $1 WHERE id = $2")
         .bind(&avatar_url)
         .bind(auth_user.user_id)
@@ -297,8 +297,7 @@ pub async fn serve_avatar_file(
         }
         Err(err) => {
             return Err(ErrorResponse::InternalError(format!(
-                "Failed to read avatar file: {}.",
-                err
+                "Failed to read avatar file: {err}."
             )));
         }
     };

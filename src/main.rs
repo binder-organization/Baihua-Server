@@ -99,10 +99,7 @@ async fn main() -> Result<()> {
     let (state, log_system, deployment_lock) = match initialize::initialize(environment).await {
         Ok(initialized) => initialized,
         Err(error) => {
-            eprintln!(
-                "\x1b[31mInitialize Error:\x1b[0m Server initialization failed: {}",
-                error
-            );
+            eprintln!("\x1b[31mInitialize Error:\x1b[0m Server initialization failed: {error}");
             return Err(error);
         }
     };

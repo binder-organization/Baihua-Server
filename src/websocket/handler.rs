@@ -487,7 +487,7 @@ async fn handle_incoming(
     claims.require_active_session(&state.pool).await?;
 
     let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| ErrorResponse::Json(format!("Invalid WS message JSON: {}", error)))?;
+        .map_err(|error| ErrorResponse::Json(format!("Invalid WS message JSON: {error}")))?;
 
     let msg_type = value.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
         ErrorResponse::Validation("Missing 'type' field in WS message.".to_string())
@@ -612,8 +612,7 @@ async fn handle_incoming(
         )),
 
         _ => Err(ErrorResponse::Validation(format!(
-            "Unknown WS message type: '{}'.",
-            msg_type
+            "Unknown WS message type: '{msg_type}'."
         ))),
     }
 }

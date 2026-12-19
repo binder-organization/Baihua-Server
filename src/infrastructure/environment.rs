@@ -31,8 +31,7 @@ impl Environment {
             Err(_) => {
                 if self.is_production() {
                     Err(anyhow::anyhow!(
-                        "Required environment variable '{}' is not set.",
-                        name
+                        "Required environment variable '{name}' is not set."
                     ))
                 } else {
                     Ok(development_default.to_string())

@@ -48,8 +48,7 @@ pub(crate) fn validate_message_content(
 
     if trimmed.len() > max_bytes {
         return Err(ErrorResponse::Validation(format!(
-            "Message content exceeds {} bytes.",
-            max_bytes
+            "Message content exceeds {max_bytes} bytes."
         )));
     }
 
