@@ -105,11 +105,11 @@ networks:
 
 volumes:
   data:
-    name: ${BAIHUA_DATABASE_VOLUME:-baihua-postgres-data}
+    name: ${BAIHUA_DATABASE_VOLUME:-baihua-account-postgres-data}
   avatars:
-    name: ${BAIHUA_AVATAR_VOLUME:-baihua-avatar-data}
+    name: ${BAIHUA_AVATAR_VOLUME:-baihua-account-avatar-data}
   files:
-    name: ${BAIHUA_FILE_VOLUME:-baihua-file-data}
+    name: ${BAIHUA_FILE_VOLUME:-baihua-account-file-data}
   certificates:
-    name: ${BAIHUA_CERTIFICATE_VOLUME:-baihua-nginx-certificates}
+    name: ${BAIHUA_CERTIFICATE_VOLUME:-baihua-account-nginx-certificates}
   origin_socket:

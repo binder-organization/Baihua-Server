@@ -104,7 +104,7 @@ impl ErrorResponse {
     // Message shown to the client.
     // In production, internal and database errors return a generic message
     // to avoid leaking implementation details.
-    fn client_message(&self) -> String {
+    pub(crate) fn client_message(&self) -> String {
         match self {
             ErrorResponse::InternalError(_) | ErrorResponse::Database(_) => {
                 if Environment::from_environment().is_production() {

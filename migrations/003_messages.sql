@@ -76,6 +76,13 @@ CREATE TABLE message_reactions (
 
 CREATE INDEX message_reactions_user_index ON message_reactions (user_id);
 
+CREATE TABLE file_storage_identity (
+    singleton BOOLEAN PRIMARY KEY CHECK (singleton),
+    identifier UUID NOT NULL DEFAULT gen_random_uuid()
+);
+
+INSERT INTO file_storage_identity (singleton) VALUES (true);
+
 CREATE TABLE stored_files (
     content_hash CHAR(64) PRIMARY KEY,
     byte_size BIGINT NOT NULL CHECK (byte_size > 0),

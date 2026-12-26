@@ -649,7 +649,7 @@ pub(super) async fn send(
         StickerKind::Sticker => "sticker",
         StickerKind::Emoticon => "emoticon",
     };
-    let room_sequence = NewMessage {
+    let (room_sequence, created_at) = NewMessage {
         id: message_id,
         room_id,
         author_id: user.user_id,

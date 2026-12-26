@@ -31,12 +31,14 @@ def certificates(directory, environment, algorithm="ML-DSA-44"):
     request = directory / "server.request"
     extensions = directory / "server.extensions"
     extensions.write_text("basicConstraints=critical,CA:FALSE\n"
+                          "authorityKeyIdentifier=keyid:always\n"
                           "keyUsage=critical,digitalSignature\n"
                           "extendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n")
     commands = (
         ["req", "-x509", "-newkey", algorithm, "-noenc", "-days", "1",
          "-subj", "/CN=Deployment Test Root", "-keyout", str(root_key), "-out", str(root),
          "-addext", "basicConstraints=critical,CA:TRUE",
+         "-addext", "subjectKeyIdentifier=hash",
          "-addext", "keyUsage=critical,keyCertSign,cRLSign"],
         ["req", "-new", "-newkey", algorithm, "-noenc", "-subj", "/CN=localhost",
          "-keyout", str(key), "-out", str(request)],

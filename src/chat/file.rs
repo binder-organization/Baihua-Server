@@ -321,7 +321,7 @@ pub async fn upload_file(
             }
         };
     if let Err(error) = authenticated_user
-        .require_active_session(&mut *transaction)
+        .require_upload_session(&mut transaction)
         .await
     {
         remove_file_if_exists(&uploaded_file.path).await;
@@ -525,7 +525,7 @@ pub async fn upload_file(
         sqlx::query("INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2) ON CONFLICT (content_hash) DO NOTHING")
             .bind(&storage_hash).bind(stored_size as i64)
             .execute(&mut *transaction).await?;
-        let room_sequence = NewMessage {
+        let inserted = NewMessage {
             id: message_id, room_id, author_id: authenticated_user.user_id, created_at: now,
             sticker_kind: None, sticker_target_id: None,
             payload: ProtectedMessage { quote: quote.as_ref().map(|quote| json!(quote)), ..ProtectedMessage::default() },
@@ -535,9 +535,9 @@ pub async fn upload_file(
             byte_size: uploaded_file.byte_size as i64, managed_metadata: managed_metadata.as_deref(),
         }).await?;
         transaction.commit().await?;
-        Ok::<i64, ErrorResponse>(room_sequence)
+        Ok::<_, ErrorResponse>(inserted)
     }.await;
-    let room_sequence = match save_result {
+    let (room_sequence, created_at) = match save_result {
         Ok(sequence) => sequence,
         Err(error) => {
             if newly_saved
@@ -565,7 +565,7 @@ pub async fn upload_file(
             "encrypted_metadata": null,
             "download_url": format!("/api/v1/chat/rooms/{room_id}/files/{message_id}"),
         },
-        "created_at": now.to_rfc3339(),
+        "created_at": created_at.to_rfc3339(),
         "quote": quote,
         "edited_at": null,
         "deleted_at": null,

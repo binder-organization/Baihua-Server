@@ -44,10 +44,16 @@ Baihua is born to end this fragmented experience. It is a team communication too
 
 ### Development
 
+This development baseline supports fresh installations only. Use an empty DB, a new application directory (`BAIHUA_DIR`) and new volumes. Earlier releases cannot be upgraded in place.
+
 ```bash
 # 1. Set up environment variables
 cp .env.example .env
+```
 
+Before starting the server, edit `.env` to set `BAIHUA_MAIL_SENDER_ADDRESS`, `BAIHUA_MAIL_SERVER_ADDRESS` and `BAIHUA_VERIFICATION_BASE_URL`. For authenticated mail, set `BAIHUA_MAIL_USERNAME` and `BAIHUA_MAIL_PASSWORD`.
+
+```bash
 # 2. Start PostgreSQL via Docker
 docker compose up -d database
 
@@ -105,15 +111,19 @@ This starts the database, server, and encrypted public entry point:
 | **server** | Compose-managed | Protected Unix socket only |
 | **reverse proxy** | Compose-managed | 80 for the plaintext greeting, certificate verification, and redirects; 2424 for encrypted connections |
 
-The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Nginx reaches it through a protected shared Unix socket. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-avatar-data` volume; file message bytes are stored in `baihua-file-data`; database records are stored in `baihua-postgres-data`.
+The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Nginx reaches it through a protected shared Unix socket. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-account-avatar-data` volume; file message bytes are stored in `baihua-account-file-data`; database records are stored in `baihua-account-postgres-data`.
 
 When encrypted transport is required in production, the server accepts encrypted requests only when they arrive through the configured protected proxy socket and carry the matching proxy secret. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. All deployment entries serve it on port 80; the greeting port can be changed with `BAIHUA_GREETING_PORT`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection, set `X-Real-IP` to the client address, and send the matching proxy secret. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
 
 The strict post-quantum deployment uses [a separate Compose file](compose.post-quantum.yml) and [environment template](.env.post-quantum.example). It requires a private post-quantum certificate authority and a compatible client. The [deployment guide](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/deployment#strict-post-quantum-transport-development-server) covers certificate distribution, the configured mail provider and transport acceptance.
 
+### Message visibility
+
+Ordinary and managed rooms check current history permissions for each recipient before delivering messages, edits, deletions, stickers and reaction notifications. With `since_join`, the latest join time applies. A hidden quote target leaves only `message_id` and `available: false` in `quote`. Receipts, live events and history share the stored `created_at` timestamp. In production, WebSocket DB and internal errors return a code and a generic message.
+
 ### Chat encryption
 
-Ordinary rooms can be upgraded to server-managed encryption and downgraded after the required member confirmation. Managed room content and attachments are encrypted at rest with Vault Transit data-key wrapping. Add [the Vault socket overlay](compose.vault.yml) to the account deployment when using a protected external Vault proxy.
+Ordinary rooms can be upgraded to server-managed encryption and downgraded after one current administrator confirms. The proposer can confirm, including in a two-person room. Managed room content and attachments are encrypted at rest with Vault Transit data-key wrapping. Add [the Vault socket overlay](compose.vault.yml) to the account deployment when using a protected external Vault proxy.
 
 New end-to-end sessions use the dedicated anonymous relay. [The relay Compose deployment](compose.relay.yml) provides a separate database, origin socket and public entry point. It requires an independently signed protocol-admission policy and a compatible client implementation. The [encryption and deployment guides](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/encrypted-chat) describe queue capabilities, ciphertext expiry and key management.
 
@@ -121,7 +131,7 @@ After rotating the external Vault wrapping key, stop the account service and run
 
 Run one server instance for each database and local file volume. File storage, active upload tracking, and WebSocket connections are local to the server process. An exclusive account DB deployment lock also protects offline maintenance. Multiple server instances require shared file storage and distributed coordination, which this version does not provide.
 
-File uploads default to a 5 gibibyte limit, a 50 gibibyte logical quota for each user, at most two concurrent uploads for each user, and a 30 second wait for the next upload chunk. Configure these values with `file.max_bytes`, `file.per_user_quota_bytes`, `file.maximum_concurrent_uploads_per_user`, and `file.upload_idle_timeout_secs` in `config.toml`. File upload requests are exempt from the ordinary request timeout; the upload idle timeout resets when another multipart chunk arrives.
+File uploads default to a 5 gibibyte limit, a 50 gibibyte logical quota for each user, at most two concurrent uploads for each user, and a 30 second wait for the next upload chunk. Configure these values with `file.max_bytes`, `file.per_user_quota_bytes`, `file.maximum_concurrent_uploads_per_user`, and `file.upload_idle_timeout_secs` in `config.toml`. File upload requests are exempt from the ordinary request timeout. Each chunk resets the idle timeout. The overall deadline defaults to 7200 seconds (`file.upload_maximum_duration_secs`). A valid access token is required at admission. Its normal expiry during transfer is allowed, but the account, device, session and room membership must remain valid at completion.
 
 The container entrypoint starts as root to prepare application directories, then runs the server as the `baihua` user. If a bind mount rejects ownership changes, startup continues only when that user can write to the mounted directory.
 
@@ -131,7 +141,7 @@ To accept public traffic, set `BAIHUA_DOMAIN` in `.env.production` to a domain w
 docker compose --env-file .env.production --profile production up -d --build
 ```
 
-Nginx forwards WebSocket connections and Certbot manages public certificates. Its certificate state is stored in `baihua-nginx-certificates`; preserve this volume during updates. The server and database ports are not exposed to the internet.
+Nginx forwards WebSocket connections and Certbot manages public certificates. Its certificate state is stored in `baihua-account-nginx-certificates`; preserve this volume during updates. The server and database ports are not exposed to the internet.
 
 If you already use another reverse proxy, load balancer, or ingress controller, remove the `reverse-proxy` service from the Compose deployment and mount the protected origin socket volume into your existing entry point and forward traffic to `/run/baihua-origin/application.sock`. Supply the independent proxy secret and overwrite the client address and forwarded protocol headers. Make sure it provides encrypted connections and forwards WebSocket upgrade requests.
 
@@ -156,20 +166,13 @@ For automatic public certificates, keep `BAIHUA_CERTIFICATE_MODE=automatic`, set
 
 To use an externally managed certificate, set `BAIHUA_CERTIFICATE_MODE=provided`. Place the full certificate chain and its private key in the configured `BAIHUA_CERTIFICATE_VOLUME`, under `live/<domain>/fullchain.pem` and `live/<domain>/privkey.pem`. The volume is mounted at `/etc/letsencrypt`; it must contain the certificate before startup. After externally renewing the files, run `docker compose --env-file .env.production --profile production exec reverse-proxy nginx -s reload -c /run/baihua-nginx.conf`. Keep the private key protected and back up the certificate volume.
 
-When upgrading an existing deployment with the previous certificate volume layout, retain the old certificate volumes as a rollback backup. Nginx uses a separate `baihua-nginx-certificates` volume. It can obtain a new certificate automatically or use an externally supplied certificate in the documented layout. Existing DB, avatar and file volume names remain the same. The old certificate archive format is separate from the new Nginx certificate backup.
+### Fresh installations only
 
-### Upgrade an existing deployment
+Use a new Compose project and empty DB, avatar, file and certificate volumes. Start from the new production environment template. Do not reuse a previous release’s environment file or run an in-place upgrade. For a native installation, use a fresh application directory and DB.
 
-The current development schema is consolidated for a new database. A database initialized with earlier migration files cannot use these changed files in place because migration checksums differ. Keep its data and prepare a dedicated upgrade path before using a newer build.
+Startup checks migration checksums and validates the file volume against the DB before cleanup. Preserve the hidden `.baihua-storage` marker with its matching backup. Restore all volumes and the DB from the same snapshot. A matching marker identifies the installation but cannot detect backups taken at different times. The commands below use default volume names. Substitute your configured names if they differ.
 
-Back up production data first, then update the repository and rebuild the containers:
-
-```bash
-git pull
-docker compose --env-file .env.production --profile production up -d --build
-```
-
-The server runs database migrations during startup. After the upgrade, check service health and inspect recent logs:
+After startup, check service health and recent logs.
 
 ```bash
 docker compose --env-file .env.production --profile production exec -T server curl -fsS --unix-socket /run/baihua-origin/application.sock http://localhost/greet
@@ -186,15 +189,15 @@ backup_directory="backups/$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$backup_directory"
 docker compose --env-file .env.production --profile production stop server
 docker compose --env-file .env.production exec -T database sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
-docker run --rm --mount type=volume,src=baihua-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
-docker run --rm --mount type=volume,src=baihua-file-data,dst=/files,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
+docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
+docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
 docker compose --env-file .env.production --profile production start server
 ```
 
 Back up Nginx's certificate state into the same directory:
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
+docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
 ```
 
 Restore into a freshly provisioned stack with an empty database and empty data volumes. Select an existing backup directory, start only the database, then restore the database, avatars, and file message bytes before starting the server:
@@ -203,15 +206,15 @@ Restore into a freshly provisioned stack with an empty database and empty data v
 backup_directory=backups/SELECTED_BACKUP_DIRECTORY
 docker compose --env-file .env.production up -d --wait database
 docker compose --env-file .env.production exec -T database sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
-docker run --rm --mount type=volume,src=baihua-avatar-data,dst=/avatars --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
-docker run --rm --mount type=volume,src=baihua-file-data,dst=/files --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
+docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
+docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
 docker compose --env-file .env.production --profile production up -d server
 ```
 
 If the backup includes `nginx-certificates.tar`, restore it to the empty certificate volume and then start Nginx:
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-nginx-certificates,dst=/certificates --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
+docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
 docker compose --env-file .env.production --profile production up -d reverse-proxy
 ```
 
@@ -219,7 +222,7 @@ Check the server health, log in with an existing account, retrieve an uploaded a
 
 ### Deployment isolation and verification
 
-Keep the existing volume names when upgrading. For an independent second installation, choose a distinct Compose project name and set `BAIHUA_DATABASE_VOLUME`, `BAIHUA_AVATAR_VOLUME`, `BAIHUA_FILE_VOLUME`, `BAIHUA_CERTIFICATE_VOLUME` to new names. Select unused `BAIHUA_DATABASE_PORT`, `BAIHUA_GREETING_PORT`, and `BAIHUA_PUBLIC_PORT`, or a separate `BAIHUA_PUBLIC_BIND_ADDRESS`. Changing a volume name does not migrate its contents.
+For an independent second installation, choose a distinct Compose project name and set `BAIHUA_DATABASE_VOLUME`, `BAIHUA_AVATAR_VOLUME`, `BAIHUA_FILE_VOLUME`, `BAIHUA_CERTIFICATE_VOLUME` to new names. Select unused `BAIHUA_DATABASE_PORT`, `BAIHUA_GREETING_PORT`, and `BAIHUA_PUBLIC_PORT`, or a separate `BAIHUA_PUBLIC_BIND_ADDRESS`. Changing a volume name does not migrate its contents.
 
 The strict post-quantum deployment defaults to project `baihua-post-quantum`. Existing installations that used the directory name must explicitly retain their original project name with `--project-name` to continue using their volumes.
 

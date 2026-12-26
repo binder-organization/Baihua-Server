@@ -15,11 +15,13 @@ Use Python 3.10 or later with the dependencies in `tests/requirements.txt`. The 
 
 The runner checks Rust formatting and linting by default. The workflow performs those checks in a separate job. A partial selection never substitutes for full validation. Both integration jobs use separate disposable Compose projects. Tests that share a service also share limits, storage state and failure controls. Keep those cases sequential within each service.
 
+After building the current server image, run `python3 tests/check_security_startup.py` to verify configuration failures and rejection of unmarked or mismatched file volumes. The check keeps a sample file in the disposable volume and verifies that every rejected start leaves it intact. The deployment checks use separate temporary projects.
+
 ## Preserve coverage
 
 The runner checks the selected cases against `required_cases.txt` during the actual pytest collection. Each line contains a file, class and method separated by `::`. Parameterized cases append a space and the sorted JSON object of static parameters, one line per combination. Keep the list synchronized with additions. Review every removal or rename. Use synthetic values only.
 
-Complete local runs require every case to pass. The container run permits only the six cases in `suite_contract.py` to skip in the specified phase with the expected fixture reason. Validate the same behavior locally before changing this list. Avoid names as fixture switches. Use explicit fixtures and share helpers through `chat_client.py` and `database_support.py`.
+Complete local runs require every case to pass. The container run permits only the seven cases in `suite_contract.py` to skip in the specified phase with the expected fixture reason. Validate the same behavior locally before changing this list. Avoid names as fixture switches. Use explicit fixtures and share helpers through `chat_client.py` and `database_support.py`.
 
 Use real protocol deadlines where timing is part of the contract. For event-driven behavior use a monotonic deadline and match the relevant room or message. For failed writes verify the persisted state as well as the rejection.
 

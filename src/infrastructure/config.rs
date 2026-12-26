@@ -833,7 +833,6 @@ maximum_temporary_upload_bytes = 10737418240
 maximum_stored_file_bytes = 107374182400
 
 # The maximum time to wait for the next multipart upload chunk in seconds.
-# Each received chunk starts a new wait; total upload duration is unrestricted.
 # When omitted, defaults to 30.
 upload_idle_timeout_secs = 30
 

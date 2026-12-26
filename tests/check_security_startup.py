@@ -13,6 +13,8 @@ def run():
         test_run.write_server_configuration(2424, host="0.0.0.0")
         test_run.environment["BAIHUA_VERIFICATION_BASE_URL"] = "https://localhost:2424"
         test_run.start_container_services()
+        previous_file = test_run.test_files_directory / ("a" * 64)
+        previous_file.write_bytes(b"unrelated storage")
         scenarios = (
             ("short token secret", {"BAIHUA_SESSION_RETRY_ENCRYPTION_KEY": "a"}, "32 hexadecimal bytes"),
             ("automatic DB fallback", {"POSTGRES_TRANSPORT_SECURITY": "prefer"},
@@ -21,8 +23,13 @@ def run():
              "server does not support TLS"),
             ("verified DB required", {"POSTGRES_TRANSPORT_SECURITY": "verify-full"},
              "server does not support TLS"),
+            ("unmarked file storage", {}, "Cannot initialize nonempty file storage"),
+            ("unrelated file storage", {}, "File storage belongs to a different DB"),
         )
         for name, overrides, expected in scenarios:
+            if name == "unrelated file storage":
+                marker = test_run.test_files_directory / ".baihua-storage"
+                marker.write_text("0192f4c1-7a3e-7d21-9a1b-2c3d4e5f6a7b", encoding="utf-8")
             options = []
             for key, value in overrides.items():
                 options.extend(["-e", f"{key}={value}"])
@@ -40,6 +47,8 @@ def run():
             output = result.stdout + result.stderr
             if result.returncode == 0 or expected not in output:
                 raise RuntimeError(f"Startup rejection failed: {name}\n{output}")
+            if previous_file.read_bytes() != b"unrelated storage":
+                raise RuntimeError("Startup changed unrelated file storage.")
             print(f"Passed: {name}", flush=True)
     finally:
         test_run.cleanup()

@@ -167,7 +167,7 @@ async fn change(
             room_id,
             &json!({
                 "type": "message_reactions_changed",
-                "data": {"room_id": room_id}
+                "data": {"room_id": room_id, "id": message_id}
             })
             .to_string(),
         );

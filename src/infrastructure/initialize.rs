@@ -449,6 +449,8 @@ pub async fn initialize(
         started_at: std::time::Instant::now(),
     };
 
+    verify_file_storage(&state).await?;
+
     // Account-linked encrypted rooms are retained as archives while new sessions use the independent relay.
     sqlx::query(
         "UPDATE rooms SET archived = true WHERE encryption_mode = 'end_to_end' AND NOT archived",
@@ -463,6 +465,48 @@ pub async fn initialize(
     info!("Initialization completed.");
 
     Ok((state, log_system, deployment_lock))
+}
+
+// Refuse unrelated volumes before orphan cleanup can remove their contents.
+async fn verify_file_storage(state: &ServerState) -> Result<()> {
+    let identifier: String =
+        sqlx::query_scalar("SELECT identifier::text FROM file_storage_identity")
+            .fetch_one(&state.pool)
+            .await?;
+    let marker = state.files_directory.join(".baihua-storage");
+    match fs::read_to_string(&marker).await {
+        Ok(existing) => {
+            anyhow::ensure!(
+                existing == identifier,
+                "File storage belongs to a different DB."
+            );
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut entries = fs::read_dir(&state.files_directory).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        anyhow::ensure!(
+            entry.path() == state.file_uploads_directory
+                && entry.file_type().await?.is_dir()
+                && fs::read_dir(entry.path())
+                    .await?
+                    .next_entry()
+                    .await?
+                    .is_none(),
+            "Cannot initialize nonempty file storage without a matching DB marker."
+        );
+    }
+    let has_files: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM stored_files)")
+        .fetch_one(&state.pool)
+        .await?;
+    anyhow::ensure!(!has_files, "Missing file storage for existing DB records.");
+    let mut file = fs::File::create_new(marker).await?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, identifier.as_bytes()).await?;
+    file.sync_all().await?;
+    Ok(())
 }
 
 async fn ensure_app_directories(app_directory: &Path) -> Result<()> {

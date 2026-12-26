@@ -1,3 +1,4 @@
+test_chat.py::ChatTest::test_websocket_database_errors_are_private
 test_chat.py::ChatTest::test_s1_create_request_room
 test_chat.py::ChatTest::test_s2_named_rooms_are_independent
 test_chat.py::ChatTest::test_s3_send_message
@@ -35,6 +36,7 @@ test_encrypted_chat.py::EncryptedChatTest::test_queue_authorization_idempotency_
 test_encrypted_chat.py::EncryptedChatTest::test_attachment_withdrawal_expiry_and_revocation
 test_encrypted_chat.py::EncryptedChatTest::test_signed_invitation_and_rotation
 test_encrypted_chat.py::EncryptedChatTest::test_managed_upgrade_and_downgrade_consent
+test_files.py::TestFileChat::test_upload_session_recheck
 test_files.py::TestFileChat::test_downloads_share_bandwidth_and_release_slots
 test_files.py::TestFileChat::test_upload_deadline_stops_continuous_small_chunks
 test_files.py::TestFileChat::test_server_wide_upload_limit_releases_slots_after_timeout
@@ -70,6 +72,7 @@ test_group_chat.py::TestGroupChat::test_g12_group_in_room_list
 test_group_chat.py::TestGroupChat::test_g13_target_user_not_found
 test_group_chat.py::TestGroupChat::test_g14_cannot_add_self_as_member
 test_group_chat.py::TestGroupChat::test_g15_adjacent_surface_regression
+test_message_quotes.py::TestMessageQuotes::test_live_history_visibility
 test_message_quotes.py::TestMessageQuotes::test_quote_targets_follow_room_history_and_survive_source_deletion
 test_message_quotes.py::TestMessageQuotes::test_file_and_system_message_quotes
 test_message_quotes.py::TestMessageQuotes::test_managed_text_quote

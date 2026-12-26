@@ -212,7 +212,7 @@ pub(crate) async fn record_room_event(
         None,
     );
     message.payload.system_event = Some(event.clone());
-    let room_sequence = message.insert(state, transaction).await?;
+    let (room_sequence, created_at) = message.insert(state, transaction).await?;
     Ok(json!({"type": "new_message", "data": {
         "id": message_id, "room_id": room_id, "sender_username": username,
         "content": content, "created_at": created_at.to_rfc3339(), "system_event": event, "room_sequence": room_sequence,

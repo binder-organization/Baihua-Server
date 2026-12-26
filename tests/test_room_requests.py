@@ -598,9 +598,9 @@ class RoomRequestChatTest:
             user_c["username"],
         }
         roles = {member["username"]: member["role"] for member in room["members"]}
-        assert roles[self.user_a["username"]] == "admin"
-        assert roles[self.user_b["username"]] == "admin"
-        assert roles[self.user_c["username"]] == "member"
+        assert roles[user_a["username"]] == "admin"
+        assert roles[user_b["username"]] == "admin"
+        assert roles[user_c["username"]] == "member"
 
         history = get_messages(session, room_url, token_c)
         assert any(message["id"] == original["id"] for message in history)

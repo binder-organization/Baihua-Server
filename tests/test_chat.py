@@ -1,5 +1,6 @@
 import json
 import uuid
+from contextlib import closing
 from datetime import datetime
 
 import pytest
@@ -8,9 +9,10 @@ import websocket
 
 
 from conftest import accept_room_invitations
+from database_support import execute_statement
 from chat_client import (
     _recv, _recv_until, _register_and_login, _unique, _ws_connect,
-    assert_event_absent,
+    assert_event_absent, send_message,
 )
 
 
@@ -42,6 +44,25 @@ class ChatTest:
         )
         assert accept_response.status_code == 200, accept_response.text
         self.room_id = accept_response.json()["data"]["room"]["id"]
+
+    def test_websocket_database_errors_are_private(self, request_room, base_url):
+        with closing(_ws_connect(base_url.replace("http", "ws"), self.token_a)) as connection:
+            _recv_until(connection, "connected")
+            execute_statement(
+                "UPDATE rooms SET next_event_sequence = 9223372036854775807 WHERE id = %s",
+                (self.room_id,),
+            )
+            try:
+                failure = send_message(connection, self.room_id, expected="error")
+                assert failure == {
+                    "code": "DATABASE_ERROR",
+                    "message": "An internal error occurred. Please try again later.",
+                }
+            finally:
+                execute_statement(
+                    "UPDATE rooms SET next_event_sequence = 1 WHERE id = %s", (self.room_id,)
+                )
+            assert send_message(connection, self.room_id)["room_sequence"] == 1
 
     @pytest.fixture
     def room_with_message(self, request_room, base_url):
@@ -313,7 +334,7 @@ class ChatTest:
             f"{base_url}/api/v1/chat/rooms",
             json={
                 "name": "Target lookup",
-                "usernames": ["nonexistent_user_12345"],
+                "usernames": ["nonexistent-user-12345"],
             },
             headers=self._auth(self.token_a),
         )

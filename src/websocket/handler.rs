@@ -25,7 +25,7 @@ const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 enum OutgoingMessage {
     Direct(String),
-    Room(String, watch::Receiver<bool>),
+    Room(Uuid, serde_json::Value, watch::Receiver<bool>),
 }
 
 struct OutgoingMessages {
@@ -104,6 +104,17 @@ pub async fn ws_handler(
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user, claims)))
 }
 
+fn error_event(error: &ErrorResponse) -> String {
+    if error.status_code().is_server_error() {
+        warn!(code = error.error_code(), %error, "WebSocket operation failed");
+    }
+    json!({
+        "type": WS_ERROR,
+        "data": { "code": error.error_code(), "message": error.client_message() }
+    })
+    .to_string()
+}
+
 // Main WebSocket lifecycle handler.
 async fn handle_socket(
     socket: WebSocket,
@@ -137,35 +148,15 @@ async fn handle_socket(
     let user_room_ids = match get_user_room_ids(&state.pool, user.id).await {
         Ok(ids) => ids,
         Err(error) => {
-            let err_msg = json!({
-                "type": WS_ERROR,
-                "data": { "message": error.to_string() }
-            })
-            .to_string();
+            let error_message = error_event(&error);
             let _ = timeout(
                 SOCKET_WRITE_TIMEOUT,
-                ws_sender.send(Message::Text(err_msg.into())),
+                ws_sender.send(Message::Text(error_message.into())),
             )
             .await;
             return;
         }
     };
-
-    // Presence: mark user online (only after rooms are loaded).
-    let just_came_online = manager.user_connected(user.id);
-
-    if just_came_online {
-        let online_msg = json!({
-            "type": WS_USER_ONLINE,
-            "data": {
-                "username": user.username,
-            }
-        })
-        .to_string();
-        for &room_id in &user_room_ids {
-            manager.broadcast(room_id, &online_msg);
-        }
-    }
 
     // Track which rooms this connection is subscribed to (room_id -> subscription_id).
     let mut subscribed_rooms: HashMap<Uuid, Uuid> = HashMap::new();
@@ -184,8 +175,20 @@ async fn handle_socket(
 
     let watermarks = match sqlx::query_as::<_, (Uuid, i64)>("SELECT id, next_event_sequence - 1 FROM rooms WHERE id = ANY($1)").bind(&user_room_ids).fetch_all(&state.pool).await {
         Ok(rows) => rows.into_iter().map(|(room_id, through_sequence)| json!({"room_id": room_id, "through_sequence": through_sequence})).collect::<Vec<_>>(),
-        Err(_) => return,
+        Err(error) => {
+            for (room_id, subscription_id) in subscribed_rooms {
+                manager.cancel_stale_subscription(user.id, room_id, subscription_id);
+            }
+            let error_message = error_event(&error.into());
+            let _ = timeout(
+                SOCKET_WRITE_TIMEOUT,
+                ws_sender.send(Message::Text(error_message.into())),
+            ).await;
+            return;
+        }
     };
+    // Publish presence only after the connection can report its initial history cursor.
+    let just_came_online = manager.user_connected(user.id);
     // Send a "connected" confirmation.
     let connected_msg = json!({
         "type": "connected",
@@ -199,6 +202,17 @@ async fn handle_socket(
     let _ = outgoing
         .sender
         .try_send(OutgoingMessage::Direct(connected_msg));
+
+    if just_came_online {
+        let online_message = json!({
+            "type": WS_USER_ONLINE,
+            "data": { "username": user.username }
+        })
+        .to_string();
+        for &room_id in &user_room_ids {
+            manager.broadcast(room_id, &online_message);
+        }
+    }
 
     let ws_config = &state.configuration.websocket;
 
@@ -242,10 +256,20 @@ async fn handle_socket(
                             break;
                         }
                     }
-                    OutgoingMessage::Room(text, mut membership) => {
+                    OutgoingMessage::Room(room_id, event, mut membership) => {
                         if *membership.borrow() {
                             continue;
                         }
+                        let text = match event["type"].as_str() {
+                            Some(WS_NEW_MESSAGE | "new_file" | "message_edited" | "message_deleted" | "room_stickers_changed" | "message_reactions_changed") => {
+                                match crate::chat::message::visible_event(&state.pool, room_id, user.id, event).await {
+                                    Ok(Some(text)) => text,
+                                    Ok(None) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            _ => event.to_string(),
+                        };
                         tokio::select! {
                             biased;
                             _ = membership.changed() => break,
@@ -326,15 +350,11 @@ async fn handle_socket(
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
-                                    let err_msg = json!({
-                                        "type": WS_ERROR,
-                                        "data": { "message": error.to_string() }
-                                    }).to_string();
                                     if matches!(error, ErrorResponse::Authentication(_) | ErrorResponse::Credential(_)) {
                                         close_for_authentication(&mut ws_sender, error).await;
                                         break;
                                     }
-                                    if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
+                                    if outgoing.sender.try_send(OutgoingMessage::Direct(error_event(&error))).is_err() { break; }
                                 }
                             }
                         }
@@ -435,10 +455,14 @@ fn subscribe_to_room(
                 msg = rx.recv() => {
                     match msg {
                         Ok(text) => {
-                            if is_own_typing_indicator(&text, &username) {
+                            let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                overflow.notify_one();
+                                break;
+                            };
+                            if matches!(event["type"].as_str(), Some(WS_TYPING_INDICATOR | WS_USER_ONLINE)) && event["data"]["username"] == username {
                                 continue;
                             }
-                            if forwarding.try_send(OutgoingMessage::Room(text, cancel_rx.clone())).is_err() {
+                            if forwarding.try_send(OutgoingMessage::Room(room_id, event, cancel_rx.clone())).is_err() {
                                 overflow.notify_one();
                                 break;
                             }
@@ -458,20 +482,6 @@ fn subscribe_to_room(
     });
 
     subscribed_rooms.insert(room_id, subscription_id);
-}
-
-// Check whether a broadcast message is a typing indicator from the given user.
-// Used in forward tasks to avoid echoing a user's own typing events back to them.
-fn is_own_typing_indicator(message: &str, username: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(message) else {
-        return false;
-    };
-    value.get("type").and_then(serde_json::Value::as_str) == Some(WS_TYPING_INDICATOR)
-        && value
-            .get("data")
-            .and_then(|data| data.get("username"))
-            .and_then(serde_json::Value::as_str)
-            == Some(username)
 }
 
 // Process a JSON message received from the client.
@@ -576,7 +586,7 @@ async fn handle_incoming(
 
             let message_id = Uuid::now_v7();
             let now = Utc::now();
-            let room_sequence = crate::chat::message::NewMessage::text(
+            let (room_sequence, created_at) = crate::chat::message::NewMessage::text(
                 message_id,
                 room_id,
                 user.id,
@@ -594,7 +604,7 @@ async fn handle_incoming(
                 "room_sequence": room_sequence,
                 "sender_username": user.username,
                 "content": content,
-                "created_at": now.to_rfc3339(),
+                "created_at": created_at.to_rfc3339(),
                 "quote": quote,
                 "edited_at": null,
                 "deleted_at": null,
