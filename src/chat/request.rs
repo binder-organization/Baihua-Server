@@ -1,7 +1,7 @@
 use super::managed::{self, ObjectContext};
 use crate::ServerState;
 use crate::chat::room::{EncryptionMode, accepted_room_data, create_requested_room};
-use crate::chat::validate_message_content;
+use crate::chat::validate_room_request_message;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
 use crate::common::extractor::JsonBody;
@@ -166,7 +166,7 @@ pub async fn create_room_request(
         ));
     }
 
-    let message = validate_message_content(payload.message, cfg.message_max_bytes as usize)?;
+    let message = validate_room_request_message(payload.message, cfg.message_max_bytes as usize)?;
 
     let request_id = Uuid::now_v7();
     let protected_message = if mode == EncryptionMode::ServerManaged {

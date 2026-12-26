@@ -26,33 +26,40 @@ use uuid::Uuid;
 pub const ROLE_ADMIN: &str = "admin";
 pub const ROLE_MEMBER: &str = "member";
 
-// Sanitize user-provided text shared by WebSocket messages and room
-// requests: strip control characters (keep newlines), trim, then check
-// the length against the caller-provided limit.
 pub(crate) fn validate_message_content(
-    content: String,
-    max_bytes: usize,
+    mut content: String,
+    maximum_bytes: usize,
 ) -> Result<String, ErrorResponse> {
-    let sanitized: String = content
-        .chars()
-        .filter(|char| !char.is_control() || *char == '\n')
-        .collect();
+    // Preserve indentation and trailing spaces that affect Markdown rendering.
+    content.retain(|character| !character.is_control() || matches!(character, '\n' | '\t'));
+    validate_text_length(&content, maximum_bytes)?;
+    Ok(content)
+}
 
-    let trimmed = sanitized.trim().to_string();
+fn validate_room_request_message(
+    mut message: String,
+    maximum_bytes: usize,
+) -> Result<String, ErrorResponse> {
+    message.retain(|character| !character.is_control() || character == '\n');
+    let trimmed = message.trim();
+    validate_text_length(trimmed, maximum_bytes)?;
+    Ok(trimmed.to_owned())
+}
 
-    if trimmed.is_empty() {
+fn validate_text_length(content: &str, maximum_bytes: usize) -> Result<(), ErrorResponse> {
+    if content.trim().is_empty() {
         return Err(ErrorResponse::Validation(
             "Message content cannot be empty.".to_string(),
         ));
     }
 
-    if trimmed.len() > max_bytes {
+    if content.len() > maximum_bytes {
         return Err(ErrorResponse::Validation(format!(
-            "Message content exceeds {max_bytes} bytes."
+            "Message content exceeds {maximum_bytes} bytes."
         )));
     }
 
-    Ok(trimmed)
+    Ok(())
 }
 
 // Check if a user is a member of a room.

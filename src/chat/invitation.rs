@@ -78,7 +78,7 @@ pub(crate) async fn create_invitations(
     let configuration = &state.configuration.room_request;
     let message = message
         .map(|message| {
-            super::validate_message_content(message, configuration.message_max_bytes as usize)
+            super::validate_room_request_message(message, configuration.message_max_bytes as usize)
         })
         .transpose()?;
     if usernames.len() as u64 > u64::from(configuration.send_daily_limit) {
