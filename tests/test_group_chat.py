@@ -109,6 +109,15 @@ class TestGroupChat:
             headers=self._auth(self.token_admin),
         )
         assert details.json()["data"]["member_count"] == 3
+        roles = {
+            member["username"]: member["role"]
+            for member in details.json()["data"]["members"]
+        }
+        assert roles == {
+            self.user_admin["username"]: "admin",
+            self.user_b["username"]: "admin",
+            self.user_c["username"]: "member",
+        }
 
     # ── G2 ────────────────────────────────────────────────────────────
 
@@ -207,21 +216,21 @@ class TestGroupChat:
         self, session: requests.Session, base_url: str
     ) -> None:
         """G5 – Non-admin member cannot add members → 403 FORBIDDEN_ERROR."""
-        # login as user_b (regular member, registered in G1)
+        # user_c is the third member and therefore remains a regular member.
         resp = session.post(
             f"{base_url}/api/v1/user/login",
             json={
-                "username": self.user_b["username"],
+                "username": self.user_c["username"],
                 "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 200, resp.text
-        token_b = resp.json()["data"]["token"]
+        token_c = resp.json()["data"]["token"]
 
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/{self.room_id}/members",
             json={"usernames": ["someuser"]},
-            headers=self._auth(token_b),
+            headers=self._auth(token_c),
         )
         assert resp.status_code == 403, resp.text
         assert resp.json()["code"] == "FORBIDDEN_ERROR"
@@ -234,7 +243,7 @@ class TestGroupChat:
     ) -> None:
         """G6 – List members of group room with roles.
 
-        Expect 4 members (A admin, B member, C member, D member)
+        Expect 4 members (A and B admins, C and D members)
         with correct role assignments."""
         resp = session.get(
             f"{base_url}/api/v1/chat/rooms/{self.room_id}/members",
@@ -260,6 +269,10 @@ class TestGroupChat:
                 assert m["role"] == "admin"
                 admin_found = True
         assert admin_found, "Admin not found in members list"
+        roles = {member["username"]: member["role"] for member in members}
+        assert roles[self.user_b["username"]] == "admin"
+        assert roles[self.user_c["username"]] == "member"
+        assert roles[self.user_d["username"]] == "member"
 
     # ── G7 ────────────────────────────────────────────────────────────
 

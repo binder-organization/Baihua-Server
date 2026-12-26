@@ -308,10 +308,13 @@ class ChatTest:
     def test_s7_target_user_not_found(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """S7 – Creating a room with a non-existent username → 404."""
+        """S7 – Creating a room that invites a non-existent user → 404."""
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"username": "nonexistent_user_12345"},
+            json={
+                "name": "Target lookup",
+                "usernames": ["nonexistent_user_12345"],
+            },
             headers=self._auth(self.token_a),
         )
         assert resp.status_code == 404, resp.text
@@ -883,10 +886,9 @@ class TestDeletedAccountPreservesChat:
         )
         assert msgs.status_code == 200, msgs.text
         messages = msgs.json()["data"]["messages"]
-        assert len(messages) == 2, messages
-        assert messages[0]["system_event"]["type"] == "room_administrator_appointed"
-        assert messages[1]["content"] == "bye from A"
-        assert messages[1]["sender_username"] is None
+        assert len(messages) == 1, messages
+        assert messages[0]["content"] == "bye from A"
+        assert messages[0]["sender_username"] is None
 
         # B still sees the room detail; A's creator reference is null.
         detail = session.get(
@@ -906,6 +908,6 @@ class TestDeletedAccountPreservesChat:
         assert rooms.status_code == 200, rooms.text
         listed = [r for r in rooms.json()["data"]["rooms"] if r["id"] == room_id]
         assert len(listed) == 1, rooms.text
-        assert listed[0]["last_message"]["content"] == "Room administrator appointed."
+        assert listed[0]["last_message"]["content"] == "bye from A"
         assert listed[0]["last_message"]["sender_username"] is None
         assert listed[0]["created_by"] is None

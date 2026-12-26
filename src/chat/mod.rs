@@ -270,7 +270,7 @@ pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
         )
         .route(
             "/rooms/{room_id}/members/{username}",
-            axum::routing::delete(member::remove_member).patch(member::appoint_administrator),
+            axum::routing::delete(member::remove_member).patch(member::update_member_role),
         )
         .route("/rooms/{room_id}/messages", get(message::get_messages))
         .route("/reaction-emoji", get(reaction::catalogue))

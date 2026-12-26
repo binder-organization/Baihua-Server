@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::chat::{ROLE_ADMIN, ROLE_MEMBER};
+use crate::chat::ROLE_ADMIN;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRoomRequest {
@@ -291,7 +291,7 @@ pub(crate) async fn create_requested_room(
     .await?;
     sqlx::query(
         "INSERT INTO room_members (room_id, user_id, joined_at, role) VALUES ($1, $2, $4, $5), ($1, $3, $4, $6)",
-    ).bind(room_id).bind(creator_id).bind(other_member_id).bind(created_at).bind(ROLE_ADMIN).bind(ROLE_MEMBER)
+    ).bind(room_id).bind(creator_id).bind(other_member_id).bind(created_at).bind(ROLE_ADMIN).bind(ROLE_ADMIN)
         .execute(&mut **transaction).await?;
     Ok(room_id)
 }

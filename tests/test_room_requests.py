@@ -398,6 +398,19 @@ class RoomRequestChatTest:
         assert len(members) == 2
         assert user_a["username"] in members
         assert user_b["username"] in members
+        details = session.get(
+            f"{base_url}/api/v1/chat/rooms/{room_id}",
+            headers=_auth(token_b),
+        )
+        assert details.status_code == 200, details.text
+        roles = {
+            member["username"]: member["role"]
+            for member in details.json()["data"]["members"]
+        }
+        assert roles == {
+            user_a["username"]: "admin",
+            user_b["username"]: "admin",
+        }
 
     # ── R13 ───────────────────────────────────────────────────────────
 
@@ -579,7 +592,15 @@ class RoomRequestChatTest:
         room = detail.json()["data"]
         assert "is_group" not in room
         assert room["member_count"] == 3
-        assert user_c["username"] in room["members"]
+        assert {member["username"] for member in room["members"]} == {
+            user_a["username"],
+            user_b["username"],
+            user_c["username"],
+        }
+        roles = {member["username"]: member["role"] for member in room["members"]}
+        assert roles[self.user_a["username"]] == "admin"
+        assert roles[self.user_b["username"]] == "admin"
+        assert roles[self.user_c["username"]] == "member"
 
         history = get_messages(session, room_url, token_c)
         assert any(message["id"] == original["id"] for message in history)

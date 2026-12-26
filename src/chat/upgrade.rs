@@ -178,7 +178,7 @@ pub(super) async fn downgrade(
                 clock_timestamp() + interval '15 minutes',
                 (SELECT jsonb_agg(jsonb_build_array(user_id, role, joined_at) ORDER BY user_id)
                  FROM room_members WHERE room_id = $1),
-                ARRAY(SELECT user_id FROM room_members WHERE room_id = $1 ORDER BY user_id), $4
+                ARRAY[$3]::UUID[], $4
          FROM rooms WHERE rooms.id = $1
          ON CONFLICT (room_id) DO UPDATE SET id = EXCLUDED.id, requested_by = EXCLUDED.requested_by,
          direction = 'downgrade', status = 'awaiting_confirmation', converted_objects = 0,
@@ -215,8 +215,9 @@ pub(super) async fn confirm_downgrade(
             "You are not a member of this room.".to_string(),
         ));
     }
+    super::require_room_administrator(&mut transaction, room_id, user.user_id).await?;
     let task = sqlx::query(
-        "SELECT status, requested_by, remaining_confirmations,
+        "SELECT status,
           confirmation_expires_at > clock_timestamp() AS unexpired,
           member_snapshot = (SELECT jsonb_agg(jsonb_build_array(user_id, role, joined_at) ORDER BY user_id)
                               FROM room_members WHERE room_id = $1) AS members_unchanged
@@ -230,53 +231,35 @@ pub(super) async fn confirm_downgrade(
             status_data(&mut transaction, room_id).await?,
         ));
     }
-    let administrator = task.get::<Option<Uuid>, _>("requested_by").ok_or_else(|| {
-        ErrorResponse::Conflict("The requesting administrator is unavailable.".to_string())
-    })?;
-    super::require_room_administrator(&mut transaction, room_id, administrator).await?;
     if !task.get::<bool, _>("unexpired") || !task.get::<bool, _>("members_unchanged") {
         return Err(ErrorResponse::Conflict(
             "The confirmation expired or room membership changed. Request a new downgrade."
                 .to_string(),
         ));
     }
-    let mut remaining: Vec<Uuid> = task.get("remaining_confirmations");
-    if !remaining.contains(&user.user_id) {
-        return Ok(StandardResponse::success(
-            StatusCode::OK,
-            "Downgrade confirmation already recorded.".to_string(),
-            status_data(&mut transaction, room_id).await?,
-        ));
-    }
-    remaining.retain(|member| *member != user.user_id);
-    if remaining.is_empty() {
-        let vault = managed::vault(&state)?;
-        let name: Vec<u8> = sqlx::query_scalar("SELECT managed_name FROM rooms WHERE id = $1")
-            .bind(room_id)
-            .fetch_one(&mut *transaction)
-            .await?;
-        let name: String = vault
-            .open(managed::room_name_context(room_id), &name)
-            .await?;
-        sqlx::query(
-            "UPDATE rooms SET name = $2, managed_name = NULL, managed_writes = false WHERE id = $1",
-        )
+    // Any current administrator can confirm the pending downgrade.
+    let vault = managed::vault(&state)?;
+    let name: Vec<u8> = sqlx::query_scalar("SELECT managed_name FROM rooms WHERE id = $1")
         .bind(room_id)
-        .bind(name)
-        .execute(&mut *transaction)
+        .fetch_one(&mut *transaction)
         .await?;
-        sqlx::query("UPDATE room_encryption_upgrades SET status = 'running', switched_at = clock_timestamp(),
-                     converted_objects = 1, remaining_confirmations = '{}' WHERE id = $1")
-            .bind(transition_id).execute(&mut *transaction).await?;
-    } else {
-        sqlx::query(
-            "UPDATE room_encryption_upgrades SET remaining_confirmations = $2 WHERE id = $1",
-        )
-        .bind(transition_id)
-        .bind(remaining)
-        .execute(&mut *transaction)
+    let name: String = vault
+        .open(managed::room_name_context(room_id), &name)
         .await?;
-    }
+    sqlx::query(
+        "UPDATE rooms SET name = $2, managed_name = NULL, managed_writes = false WHERE id = $1",
+    )
+    .bind(room_id)
+    .bind(name)
+    .execute(&mut *transaction)
+    .await?;
+    sqlx::query(
+        "UPDATE room_encryption_upgrades SET status = 'running', switched_at = clock_timestamp(),
+                 converted_objects = 1, remaining_confirmations = '{}' WHERE id = $1",
+    )
+    .bind(transition_id)
+    .execute(&mut *transaction)
+    .await?;
     let data = status_data(&mut transaction, room_id).await?;
     transaction.commit().await?;
     state.connection_manager.broadcast(

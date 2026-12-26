@@ -1,6 +1,8 @@
 use super::managed::{self, ObjectContext};
 use crate::ServerState;
-use crate::chat::{ROLE_MEMBER, lock_active_user, lock_room, require_room_administrator};
+use crate::chat::{
+    ROLE_ADMIN, ROLE_MEMBER, lock_active_user, lock_room, require_room_administrator,
+};
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
 use crate::common::extractor::JsonBody;
@@ -328,10 +330,20 @@ pub(crate) async fn handle_invitation(
                     "End-to-end room membership is fixed.".to_string(),
                 ));
             }
+            let existing_member_count: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM room_members WHERE room_id = $1")
+                    .bind(room_id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            let role = if existing_member_count == 1 {
+                ROLE_ADMIN
+            } else {
+                ROLE_MEMBER
+            };
             joined = sqlx::query(
                 "INSERT INTO room_members (room_id, user_id, joined_at, role) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (room_id, user_id) DO NOTHING",
-            ).bind(room_id).bind(receiver_id).bind(now).bind(ROLE_MEMBER)
+            ).bind(room_id).bind(receiver_id).bind(now).bind(role)
                 .execute(&mut *transaction).await?.rows_affected() > 0;
         }
         sqlx::query("UPDATE room_invitations SET status = $2 WHERE id = $1")

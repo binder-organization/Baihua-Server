@@ -63,7 +63,7 @@ class TestRooms:
         listing = session.get(f"{base_url}/api/v1/chat/rooms", headers=authorization(member_token))
         assert listing.json()["data"]["rooms"][0]["last_message"] is None
         assert session.patch(room_url, headers=authorization(member_token),
-                             json={"history_visibility": "all"}).status_code == 403
+                             json={"history_visibility": "all"}).status_code == 200
 
         assert session.patch(room_url, headers=authorization(creator_token),
                              json={"history_visibility": "all"}).status_code == 200
@@ -90,6 +90,13 @@ class TestRooms:
             assert session.post(invitation_url, headers=authorization(member_token)).status_code == 200
             change = _recv_until(member_socket, "room_membership_changed")
             assert change["data"] == {"room_id": room["id"], "joined": True}
+            members = session.get(
+                f"{base_url}/api/v1/chat/rooms/{room['id']}/members",
+                headers=authorization(creator_token),
+            ).json()["data"]["members"]
+            assert {
+                item["username"]: item["role"] for item in members
+            }[member["username"]] == "admin"
 
             def send_message(content):
                 creator_socket.send(json.dumps({
@@ -130,6 +137,13 @@ class TestRooms:
         shared = create_room(session, base_url, creator_token, "Three members", [second["username"], third["username"]])
         for room in (pair, shared):
             accept_room_invitations(session, base_url, room["invitations"])
+
+        demoted = session.patch(
+            f"{base_url}/api/v1/chat/rooms/{shared['id']}/members/{second['username']}",
+            headers=authorization(creator_token),
+            json={"role": "member"},
+        )
+        assert demoted.status_code == 200, demoted.text
 
         account_url = f"{base_url}/api/v1/user/me"
         refused = session.delete(account_url, headers=authorization(creator_token),
@@ -179,14 +193,101 @@ class TestRooms:
         room = create_room(session, base_url, creator_token, "Shared administration", [member["username"]])
         accept_room_invitations(session, base_url, room["invitations"])
         room_url = f"{base_url}/api/v1/chat/rooms/{room['id']}"
+        roles = {
+            row["username"]: row["role"]
+            for row in session.get(f"{room_url}/members", headers=authorization(creator_token)).json()["data"]["members"]
+        }
+        assert roles == {creator["username"]: "admin", member["username"]: "admin"}
+
         appointment = session.patch(f"{room_url}/members/{member['username']}",
                                     headers=authorization(creator_token))
         assert appointment.status_code == 200, appointment.text
         renamed = session.patch(room_url, headers=authorization(member_token), json={"name": "Renamed"})
         assert renamed.status_code == 200, renamed.text
+
+        demoted = session.patch(
+            f"{room_url}/members/{creator['username']}",
+            headers=authorization(member_token),
+            json={"role": "member"},
+        )
+        assert demoted.status_code == 200, demoted.text
+        assert demoted.json()["data"]["role"] == "member"
+        denied_rename = session.patch(
+            room_url,
+            headers=authorization(creator_token),
+            json={"name": "Denied"},
+        )
+        assert denied_rename.status_code == 403, denied_rename.text
+
+        last_admin = session.patch(
+            f"{room_url}/members/{member['username']}",
+            headers=authorization(member_token),
+            json={"role": "member"},
+        )
+        assert last_admin.status_code == 409, last_admin.text
+        transfer = session.patch(
+            f"{room_url}/members/{member['username']}",
+            headers=authorization(member_token),
+            json={"role": "member", "successor_username": creator["username"]},
+        )
+        assert transfer.status_code == 200, transfer.text
+        assert transfer.json()["data"]["successor_username"] == creator["username"]
+        roles = {
+            row["username"]: row["role"]
+            for row in session.get(f"{room_url}/members", headers=authorization(member_token)).json()["data"]["members"]
+        }
+        assert roles == {creator["username"]: "admin", member["username"]: "member"}
+
         denied = session.delete(f"{room_url}/members/{creator['username']}",
                                 headers=authorization(member_token))
         assert denied.status_code == 403, denied.text
+
+    def test_administrator_roles_do_not_change_by_headcount(self, session, base_url):
+        creator_token, creator = _register_and_login(session, base_url, prefix="roomrolecounta")
+        second_token, second = _register_and_login(session, base_url, prefix="roomrolecountb")
+        _third_token, third = _register_and_login(session, base_url, prefix="roomrolecountc")
+        room = create_room(
+            session,
+            base_url,
+            creator_token,
+            "Role persistence",
+            [second["username"], third["username"]],
+        )
+        accept_room_invitations(session, base_url, room["invitations"])
+        room_url = f"{base_url}/api/v1/chat/rooms/{room['id']}"
+
+        def roles(token):
+            response = session.get(
+                f"{room_url}/members",
+                headers=authorization(token),
+            )
+            assert response.status_code == 200, response.text
+            return {
+                member["username"]: member["role"]
+                for member in response.json()["data"]["members"]
+            }
+
+        assert roles(creator_token) == {
+            creator["username"]: "admin",
+            second["username"]: "admin",
+            third["username"]: "member",
+        }
+        demoted = session.patch(
+            f"{room_url}/members/{second['username']}",
+            headers=authorization(creator_token),
+            json={"role": "member"},
+        )
+        assert demoted.status_code == 200, demoted.text
+        left = session.delete(
+            f"{room_url}/members/{creator['username']}",
+            headers=authorization(creator_token),
+            params={"successor_username": third["username"]},
+        )
+        assert left.status_code == 200, left.text
+        assert roles(second_token) == {
+            second["username"]: "member",
+            third["username"]: "admin",
+        }
 
     def test_room_name_unicode_boundary_and_failed_creation(self, session, base_url):
         token, _ = _register_and_login(session, base_url, prefix="roomboundary")

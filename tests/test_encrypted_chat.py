@@ -188,7 +188,9 @@ class EncryptedChatTest:
             pytest.skip("Requires local Transit fixture.")
         first, first_user = _register_and_login(session,base_url,prefix="upgradefirst")
         second, second_user = _register_and_login(session,base_url,prefix="upgradesecond")
+        third, third_user = _register_and_login(session,base_url,prefix="upgradethird")
         first_headers, second_headers = authorization(first), authorization(second)
+        third_headers = authorization(third)
         rooms = f"{base_url}/api/v1/chat/rooms"
         sent = session.post(f"{rooms}/requests",headers=first_headers,
             json={"receiver_username":second_user["username"],"message":"Private request"})
@@ -197,6 +199,17 @@ class EncryptedChatTest:
         assert accepted.status_code == 200, accepted.text
         room = accepted.json()["data"]["room"]["id"]
         endpoint = f"{rooms}/{room}"
+        invitation = session.post(
+            f"{endpoint}/invitations",
+            headers=second_headers,
+            json={"usernames": [third_user["username"]]},
+        )
+        assert invitation.status_code == 201, invitation.text
+        joined = session.post(
+            f"{rooms}/invitations/{invitation.json()['data']['invitations'][0]['id']}/accept",
+            headers=third_headers,
+        )
+        assert joined.status_code == 200, joined.text
         with closing(_ws_connect(base_url.replace("http","ws"),first)) as connection:
             _recv_until(connection,"connected")
             source = send_message(connection,room,content="upgrade secret")
@@ -231,10 +244,11 @@ class EncryptedChatTest:
         assert downgrade.status_code == 202,downgrade.text
         transition = downgrade.json()["data"]["transition_id"]
         confirmation = f"{endpoint}/encryption/downgrade/{transition}/confirm"
-        result = session.post(confirmation,headers=second_headers)
-        assert result.json()["data"]["remaining_confirmations"] == 1
-        assert result.json()["data"]["encryption_write_mode"] == "server_managed"
-        assert session.post(confirmation,headers=first_headers).status_code == 202
+        denied = session.post(confirmation, headers=third_headers)
+        assert denied.status_code == 403, denied.text
+        result = session.post(confirmation,headers=first_headers)
+        assert result.status_code == 202, result.text
+        assert result.json()["data"]["remaining_confirmations"] == 0
         wait_mode("ordinary")
         restored, = get_messages(session,endpoint,first,message_id=source["id"])
         assert restored["content"] == "upgrade secret"

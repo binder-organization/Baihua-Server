@@ -1,9 +1,11 @@
 use crate::ServerState;
 use crate::chat::{
-    ROLE_ADMIN, is_room_member, lock_room, record_room_event, require_room_administrator,
+    ROLE_ADMIN, ROLE_MEMBER, is_room_member, lock_room, record_room_event,
+    require_room_administrator,
 };
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
+use crate::common::extractor::JsonBody;
 use crate::middleware::authenticate::AuthenticatedUser;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
@@ -66,6 +68,29 @@ pub(crate) struct DepartureQuery {
     successor_username: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MemberRole {
+    Admin,
+    Member,
+}
+
+impl MemberRole {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => ROLE_ADMIN,
+            Self::Member => crate::chat::ROLE_MEMBER,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct UpdateMemberRoleRequest {
+    role: MemberRole,
+    #[serde(default)]
+    successor_username: Option<String>,
+}
+
 pub(crate) async fn remove_member(
     State(state): State<Arc<ServerState>>,
     Extension(authenticated_user): Extension<AuthenticatedUser>,
@@ -106,11 +131,6 @@ pub(crate) async fn remove_member(
         require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
         let target =
             target.ok_or_else(|| ErrorResponse::NotFound("Room member not found.".to_string()))?;
-        if target.get::<String, _>("role") == ROLE_ADMIN {
-            return Err(ErrorResponse::Forbidden(
-                "Administrators cannot remove other administrators.".to_string(),
-            ));
-        }
         let target_id: Uuid = target.get("user_id");
         delete_membership(&mut transaction, room_id, target_id).await?;
         Departure {
@@ -137,14 +157,16 @@ pub(crate) async fn remove_member(
     ))
 }
 
-pub(crate) async fn appoint_administrator(
+pub(crate) async fn update_member_role(
     State(state): State<Arc<ServerState>>,
     Extension(authenticated_user): Extension<AuthenticatedUser>,
     Path((room_id, username)): Path<(Uuid, String)>,
+    role_update: Option<JsonBody<UpdateMemberRoleRequest>>,
 ) -> Result<StandardResponse, ErrorResponse> {
     let username = crate::user::normalize_username(&username)?;
     let mut transaction = state.pool.begin().await?;
-    super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
+    let actor_username =
+        super::lock_active_user(&mut transaction, authenticated_user.user_id).await?;
     authenticated_user
         .require_active_session(&mut *transaction)
         .await?;
@@ -153,7 +175,14 @@ pub(crate) async fn appoint_administrator(
             "End-to-end room membership is fixed.".to_string(),
         ));
     }
-    require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
+    let JsonBody(role_update) = role_update.unwrap_or(JsonBody(UpdateMemberRoleRequest {
+        role: MemberRole::Admin,
+        successor_username: None,
+    }));
+    let acting_on_self = actor_username == username;
+    if !acting_on_self || role_update.role == MemberRole::Admin {
+        require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
+    }
     let member = sqlx::query(
         "SELECT room_members.user_id, room_members.role FROM room_members
          JOIN users ON users.id = room_members.user_id
@@ -164,24 +193,157 @@ pub(crate) async fn appoint_administrator(
     .fetch_optional(&mut *transaction)
     .await?
     .ok_or_else(|| ErrorResponse::NotFound("Room member not found.".to_string()))?;
-    if member.get::<String, _>("role") != ROLE_ADMIN {
-        let event = promote_administrator(
-            &state,
-            &mut transaction,
-            room_id,
-            authenticated_user.user_id,
-            member.get("user_id"),
-            &username,
-        )
-        .await?;
+    let target_id: Uuid = member.get("user_id");
+    let current_role: String = member.get("role");
+    let requested_role = role_update.role.as_str();
+    if current_role == requested_role {
+        if role_update.successor_username.is_some() {
+            return Err(ErrorResponse::Validation(
+                "A successor is only accepted when removing the last administrator.".to_string(),
+            ));
+        }
         transaction.commit().await?;
-        state.connection_manager.broadcast(room_id, &event);
+        return Ok(role_response(room_id, &username, role_update.role, None));
     }
-    Ok(StandardResponse::success(
-        StatusCode::OK,
-        "Room administrator appointed.".to_string(),
-        json!({"room_id": room_id, "username": username, "role": ROLE_ADMIN}),
+
+    let mut events = Vec::new();
+    let mut successor_username = None;
+    if role_update.role == MemberRole::Admin {
+        if role_update.successor_username.is_some() {
+            return Err(ErrorResponse::Validation(
+                "A successor is only accepted when removing the last administrator.".to_string(),
+            ));
+        }
+        events.push(
+            promote_administrator(
+                &state,
+                &mut transaction,
+                room_id,
+                authenticated_user.user_id,
+                target_id,
+                &username,
+            )
+            .await?,
+        );
+    } else {
+        let administrator_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM room_members WHERE room_id = $1 AND role = $2",
+        )
+        .bind(room_id)
+        .bind(ROLE_ADMIN)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if administrator_count == 1 {
+            let requested_successor = role_update.successor_username.as_deref().ok_or_else(|| {
+                ErrorResponse::Conflict(
+                    "The last room administrator can only be demoted by transferring the role to another member."
+                        .to_string(),
+                )
+            })?;
+            let requested_successor = crate::user::normalize_username(requested_successor)?;
+            if requested_successor == username {
+                return Err(ErrorResponse::Validation(
+                    "The successor must be another room member.".to_string(),
+                ));
+            }
+            let successor = sqlx::query(
+                "SELECT room_members.user_id FROM room_members
+                 JOIN users ON users.id = room_members.user_id
+                 WHERE room_members.room_id = $1 AND users.username = $2
+                   AND room_members.role = $3",
+            )
+            .bind(room_id)
+            .bind(&requested_successor)
+            .bind(ROLE_MEMBER)
+            .fetch_optional(&mut *transaction)
+            .await?
+            .ok_or_else(|| {
+                ErrorResponse::Validation(
+                    "The successor must be another current room member.".to_string(),
+                )
+            })?;
+            let successor_id: Uuid = successor.get("user_id");
+            events.push(
+                promote_administrator(
+                    &state,
+                    &mut transaction,
+                    room_id,
+                    authenticated_user.user_id,
+                    successor_id,
+                    &requested_successor,
+                )
+                .await?,
+            );
+            successor_username = Some(requested_successor);
+        } else if role_update.successor_username.is_some() {
+            return Err(ErrorResponse::Validation(
+                "A successor is only accepted when removing the last administrator.".to_string(),
+            ));
+        }
+        events.push(
+            demote_administrator(
+                &state,
+                &mut transaction,
+                room_id,
+                authenticated_user.user_id,
+                target_id,
+                &username,
+            )
+            .await?,
+        );
+    }
+    transaction.commit().await?;
+    for event in &events {
+        state.connection_manager.broadcast(room_id, event);
+    }
+    Ok(role_response(
+        room_id,
+        &username,
+        role_update.role,
+        successor_username.as_deref(),
     ))
+}
+
+fn role_response(
+    room_id: Uuid,
+    username: &str,
+    role: MemberRole,
+    successor_username: Option<&str>,
+) -> StandardResponse {
+    let message = match role {
+        MemberRole::Admin => "Room administrator appointed.",
+        MemberRole::Member => "Room administrator role removed.",
+    };
+    let mut data = json!({"room_id": room_id, "username": username, "role": role.as_str()});
+    if let Some(successor_username) = successor_username {
+        data["successor_username"] = json!(successor_username);
+    }
+    StandardResponse::success(StatusCode::OK, message.to_string(), data)
+}
+
+async fn demote_administrator(
+    state: &ServerState,
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+    actor_id: Uuid,
+    target_id: Uuid,
+    target_username: &str,
+) -> Result<String, ErrorResponse> {
+    sqlx::query("UPDATE room_members SET role = $3 WHERE room_id = $1 AND user_id = $2")
+        .bind(room_id)
+        .bind(target_id)
+        .bind(ROLE_MEMBER)
+        .execute(&mut **transaction)
+        .await?;
+    record_room_event(
+        state,
+        transaction,
+        room_id,
+        actor_id,
+        "Room administrator role removed.",
+        json!({"type": "room_administrator_removed", "username": target_username}),
+    )
+    .await
 }
 
 async fn promote_administrator(
@@ -292,21 +454,17 @@ pub(crate) async fn depart_room(
         let candidates = members
             .iter()
             .filter(|member| member.get::<Uuid, _>("user_id") != user_id);
-        let successor = if members.len() == 2 {
-            candidates.into_iter().next()
-        } else {
-            let successor_username = successor_username
-                .map(crate::user::normalize_username)
-                .transpose()?;
-            candidates.into_iter().find(|member| {
-                successor_username.as_deref() == Some(member.get::<&str, _>("username"))
-            })
-        }
-        .ok_or_else(|| {
-            ErrorResponse::Conflict(format!(
-                "Select a current member as the successor for room {room_id}."
-            ))
-        })?;
+        let successor_username = successor_username
+            .map(crate::user::normalize_username)
+            .transpose()?;
+        let successor = candidates
+            .into_iter()
+            .find(|member| successor_username.as_deref() == Some(member.get::<&str, _>("username")))
+            .ok_or_else(|| {
+                ErrorResponse::Conflict(format!(
+                    "Select a current member as the successor for room {room_id}."
+                ))
+            })?;
         departure.event = Some(
             promote_administrator(
                 state,
