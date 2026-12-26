@@ -38,11 +38,11 @@ pub(crate) async fn invite_members(
     authenticated_user
         .require_active_session(&mut *transaction)
         .await?;
-    let encrypted = lock_room(&mut transaction, room_id).await?;
+    let end_to_end = lock_room(&mut transaction, room_id).await?;
     require_room_administrator(&mut transaction, room_id, authenticated_user.user_id).await?;
-    if encrypted {
+    if end_to_end {
         return Err(ErrorResponse::Conflict(
-            "This room cannot receive invitations while marked as encrypted.".to_string(),
+            "End-to-end room membership is fixed.".to_string(),
         ));
     }
     let invitations = create_invitations(
@@ -298,7 +298,7 @@ pub(crate) async fn handle_invitation(
         .fetch_optional(&mut *transaction)
         .await?
         .ok_or_else(|| ErrorResponse::NotFound("Room invitation not found.".to_string()))?;
-    let encrypted = lock_room(&mut transaction, room_id).await?;
+    let end_to_end = lock_room(&mut transaction, room_id).await?;
     let invitation =
         sqlx::query("SELECT receiver_id, status, expires_at FROM room_invitations WHERE id = $1")
             .bind(invitation_id)
@@ -323,9 +323,9 @@ pub(crate) async fn handle_invitation(
             ));
         }
         if target_status == "accepted" {
-            if encrypted {
+            if end_to_end {
                 return Err(ErrorResponse::Conflict(
-                    "This room cannot receive new members while marked as encrypted.".to_string(),
+                    "End-to-end room membership is fixed.".to_string(),
                 ));
             }
             joined = sqlx::query(

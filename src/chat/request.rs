@@ -1,6 +1,6 @@
 use super::managed::{self, ObjectContext};
 use crate::ServerState;
-use crate::chat::room::{EncryptionMode, create_legacy_room, find_legacy_room, legacy_room_data};
+use crate::chat::room::{EncryptionMode, accepted_room_data, create_requested_room};
 use crate::chat::validate_message_content;
 use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
@@ -390,7 +390,7 @@ pub async fn accept_room_request(
                     .bind(sender_id)
                     .fetch_one(&mut *transaction)
                     .await?;
-            let room = create_legacy_room(
+            let room_id = create_requested_room(
                 &state,
                 &mut transaction,
                 receiver_id,
@@ -399,7 +399,7 @@ pub async fn accept_room_request(
                 mode,
             )
             .await?;
-            let protection = managed::room_vault(&state, &mut transaction, room.0).await?;
+            let protection = managed::room_vault(&state, &mut transaction, room_id).await?;
             let protected_message = match (protection, request.get::<Option<String>, _>("message"))
             {
                 (Some(vault), Some(message)) => {
@@ -410,20 +410,15 @@ pub async fn accept_room_request(
             sqlx::query("UPDATE room_requests SET status = 'accepted', responded_at = now(), accepted_room_id = $2,
                          message = CASE WHEN $3::BYTEA IS NOT NULL THEN NULL ELSE message END,
                          managed_message = COALESCE($3, managed_message) WHERE id = $1")
-                .bind(request_id).bind(room.0).bind(protected_message).execute(&mut *transaction).await?;
-            room
+                .bind(request_id).bind(room_id).bind(protected_message).execute(&mut *transaction).await?;
+            (room_id, true)
         }
         RoomRequestStatus::Accepted => {
-            let room_id = match request.get::<Option<Uuid>, _>("accepted_room_id") {
-                Some(room_id) => room_id,
-                None => find_legacy_room(&mut transaction, receiver_id, sender_id, mode)
-                    .await?
-                    .ok_or_else(|| {
-                        ErrorResponse::Conflict(
-                            "The accepted room is no longer available.".to_string(),
-                        )
-                    })?,
-            };
+            let room_id = request
+                .get::<Option<Uuid>, _>("accepted_room_id")
+                .ok_or_else(|| {
+                    ErrorResponse::Conflict("The accepted room is no longer available.".to_string())
+                })?;
             (room_id, false)
         }
         _ => {
@@ -432,7 +427,7 @@ pub async fn accept_room_request(
             ));
         }
     };
-    let room = legacy_room_data(&state, &mut transaction, room_id, receiver_id, sender_id).await?;
+    let room = accepted_room_data(&state, &mut transaction, room_id, receiver_id).await?;
     transaction.commit().await?;
     if created {
         state

@@ -4,7 +4,6 @@ use crate::common::StandardResponse;
 use crate::common::error::ErrorResponse;
 use crate::common::extractor::JsonBody;
 use crate::middleware::authenticate::AuthenticatedUser;
-use crate::user::find_user_by_username;
 use axum::Extension;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -20,9 +19,6 @@ use crate::chat::{ROLE_ADMIN, ROLE_MEMBER};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRoomRequest {
-    // Legacy clients use a username to look up a room created by an accepted request.
-    #[serde(default)]
-    pub username: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
@@ -67,61 +63,18 @@ impl EncryptionMode {
     }
 }
 
-pub async fn create_or_get_room(
+pub async fn create_room(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
     JsonBody(request): JsonBody<CreateRoomRequest>,
 ) -> Result<StandardResponse, ErrorResponse> {
     let mode = EncryptionMode::from_request(request.encryption_mode, request.is_encrypted)?;
-    if mode == EncryptionMode::EndToEnd && request.username.is_none() {
+    if mode == EncryptionMode::EndToEnd {
         return Err(ErrorResponse::Conflict(
             "New end-to-end sessions use the independent anonymous relay.".to_string(),
         ));
     }
-    if request.name.is_some() && request.username.is_none() {
-        create_room(&state, &auth_user, request, mode).await
-    } else {
-        if request.username.is_none()
-            || request.usernames.is_some()
-            || request.name.is_some()
-            || request.history_visibility.is_some()
-        {
-            return Err(ErrorResponse::Validation(
-                "A room name is required for room creation.".to_string(),
-            ));
-        }
-        let target_username = request.username.as_deref().unwrap_or_default();
-        let target = find_user_by_username(target_username, &state.pool)
-            .await?
-            .ok_or_else(|| ErrorResponse::NotFound("Target user not found.".to_string()))?;
-        if target.id == auth_user.user_id {
-            return Err(ErrorResponse::BadRequest(
-                "Supply a room name to create a room for yourself.".to_string(),
-            ));
-        }
-        let mut transaction = state.pool.begin().await?;
-        let room_id = find_legacy_room(&mut transaction, auth_user.user_id, target.id, mode)
-            .await?
-            .ok_or_else(|| {
-                ErrorResponse::Forbidden(
-                    "A private room requires an accepted room request.".to_string(),
-                )
-            })?;
-        let data = legacy_room_data(
-            &state,
-            &mut transaction,
-            room_id,
-            auth_user.user_id,
-            target.id,
-        )
-        .await?;
-        transaction.commit().await?;
-        Ok(StandardResponse::success(
-            StatusCode::OK,
-            "Room already exists.".to_string(),
-            data,
-        ))
-    }
+    create_room_with_invitations(&state, &auth_user, request, mode).await
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
@@ -150,7 +103,7 @@ fn validate_name(name: &str) -> Result<&str, ErrorResponse> {
     Ok(name)
 }
 
-async fn create_room(
+async fn create_room_with_invitations(
     state: &ServerState,
     authenticated_user: &AuthenticatedUser,
     request: CreateRoomRequest,
@@ -303,53 +256,14 @@ pub(crate) async fn update_room(
     ))
 }
 
-pub(crate) async fn find_legacy_room(
-    transaction: &mut Transaction<'_, Postgres>,
-    first_member_id: Uuid,
-    second_member_id: Uuid,
-    mode: EncryptionMode,
-) -> Result<Option<Uuid>, ErrorResponse> {
-    Ok(sqlx::query_scalar(
-        "SELECT rooms.id FROM rooms
-         JOIN room_members AS first_member ON first_member.room_id = rooms.id AND first_member.user_id = $1
-         JOIN room_members AS second_member ON second_member.room_id = rooms.id AND second_member.user_id = $2
-         WHERE rooms.legacy_direct AND NOT rooms.archived
-           AND (rooms.encryption_mode = 'end_to_end') = $3
-           AND (SELECT count(*) FROM room_members WHERE room_id = rooms.id) = 2
-         ORDER BY rooms.created_at, rooms.id LIMIT 1 FOR UPDATE OF rooms",
-    ).bind(first_member_id).bind(second_member_id).bind(mode == EncryptionMode::EndToEnd)
-        .fetch_optional(&mut **transaction).await?)
-}
-
-pub(crate) async fn create_legacy_room(
+pub(crate) async fn create_requested_room(
     state: &ServerState,
     transaction: &mut Transaction<'_, Postgres>,
     creator_id: Uuid,
     other_member_id: Uuid,
     other_username: &str,
     mode: EncryptionMode,
-) -> Result<(Uuid, bool), ErrorResponse> {
-    let mut members = [creator_id, other_member_id];
-    members.sort_unstable();
-    // Both directions of an old-style private request must reuse the same room.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || $2, 0))")
-        .bind(members[0].to_string())
-        .bind(members[1].to_string())
-        .execute(&mut **transaction)
-        .await?;
-    if let Some(room_id) = find_legacy_room(transaction, creator_id, other_member_id, mode).await? {
-        if mode == EncryptionMode::ServerManaged
-            && managed::room_vault(state, transaction, room_id)
-                .await?
-                .is_none()
-        {
-            return Err(ErrorResponse::Conflict(
-                "The existing private room requires an administrator to start an upgrade."
-                    .to_string(),
-            ));
-        }
-        return Ok((room_id, false));
-    }
+) -> Result<Uuid, ErrorResponse> {
     if mode == EncryptionMode::EndToEnd {
         return Err(ErrorResponse::Conflict(
             "New end-to-end sessions use the independent anonymous relay.".to_string(),
@@ -361,17 +275,15 @@ pub(crate) async fn create_legacy_room(
     let (plain_name, protected_name, index_key) =
         protected_name(state, room_id, &name, mode).await?;
     sqlx::query(
-        "INSERT INTO rooms (id, name, created_by, created_at, legacy_direct, encryption_mode,
-                            fixed_first_account, fixed_second_account, managed_writes, managed_name, managed_reaction_key)
-         VALUES ($1, $2, $3, $4, true, $5, $6, $7, $8, $9, $10)",
+        "INSERT INTO rooms (id, name, created_by, created_at, encryption_mode,
+                            managed_writes, managed_name, managed_reaction_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(room_id)
     .bind(plain_name)
     .bind(creator_id)
     .bind(created_at)
     .bind(mode.as_str())
-    .bind((mode == EncryptionMode::EndToEnd).then_some(members[0]))
-    .bind((mode == EncryptionMode::EndToEnd).then_some(members[1]))
     .bind(protected_name.is_some())
     .bind(protected_name)
     .bind(index_key)
@@ -381,50 +293,51 @@ pub(crate) async fn create_legacy_room(
         "INSERT INTO room_members (room_id, user_id, joined_at, role) VALUES ($1, $2, $4, $5), ($1, $3, $4, $6)",
     ).bind(room_id).bind(creator_id).bind(other_member_id).bind(created_at).bind(ROLE_ADMIN).bind(ROLE_MEMBER)
         .execute(&mut **transaction).await?;
-    Ok((room_id, true))
+    Ok(room_id)
 }
 
-pub(crate) async fn legacy_room_data(
+pub(crate) async fn accepted_room_data(
     state: &ServerState,
     transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
-    first_member_id: Uuid,
-    second_member_id: Uuid,
+    member_id: Uuid,
 ) -> Result<serde_json::Value, ErrorResponse> {
     let room = sqlx::query(
         "SELECT rooms.name, rooms.managed_name, rooms.managed_writes, upgrade.status AS upgrade_status, upgrade.direction AS transition_direction, rooms.created_at, rooms.encryption_mode, rooms.archived, rooms.history_visibility,
-                creator.username AS creator_username, first_user.username AS first_username,
-                second_user.username AS second_username
+                creator.username AS creator_username
          FROM rooms
          LEFT JOIN users AS creator ON creator.id = rooms.created_by
          LEFT JOIN room_encryption_upgrades AS upgrade ON upgrade.room_id = rooms.id
-         JOIN room_members AS first_member ON first_member.room_id = rooms.id AND first_member.user_id = $2
-         JOIN room_members AS second_member ON second_member.room_id = rooms.id AND second_member.user_id = $3
-         JOIN users AS first_user ON first_user.id = first_member.user_id
-         JOIN users AS second_user ON second_user.id = second_member.user_id
+         JOIN room_members AS access ON access.room_id = rooms.id AND access.user_id = $2
          WHERE rooms.id = $1",
-    ).bind(room_id).bind(first_member_id).bind(second_member_id)
+    ).bind(room_id).bind(member_id)
         .fetch_optional(&mut **transaction).await?
-        .ok_or_else(|| ErrorResponse::Conflict("The room no longer has both original members.".to_string()))?;
+        .ok_or_else(|| ErrorResponse::Conflict("The accepted room is no longer available.".to_string()))?;
+    let members: Vec<String> = sqlx::query_scalar(
+        "SELECT users.username FROM room_members
+         JOIN users ON users.id = room_members.user_id
+         WHERE room_members.room_id = $1
+         ORDER BY room_members.joined_at, users.username",
+    )
+    .bind(room_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let member_count = members.len();
     Ok(json!({
         "id": room_id,
         "name": displayed_name(state, room_id, &room).await?,
         "created_by": room.get::<Option<String>, _>("creator_username"),
         "created_at": room.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
         "history_visibility": room.get::<String, _>("history_visibility"),
-        "is_group": false,
         "is_encrypted": room.get::<&str, _>("encryption_mode") == "end_to_end",
         "encryption_mode": room.get::<&str, _>("encryption_mode"),
         "encryption_upgrade_status": room.get::<Option<String>, _>("upgrade_status"),
-            "encryption_transition_status": room.get::<Option<String>, _>("upgrade_status"),
-            "encryption_transition_target": room.get::<Option<String>, _>("transition_direction").map(|direction| if direction == "upgrade" { "server_managed" } else { "ordinary" }),
-            "encryption_write_mode": if room.get::<bool, _>("managed_writes") { "server_managed" } else if room.get::<&str, _>("encryption_mode") == "end_to_end" { "end_to_end" } else { "ordinary" },
+        "encryption_transition_status": room.get::<Option<String>, _>("upgrade_status"),
+        "encryption_transition_target": room.get::<Option<String>, _>("transition_direction").map(|direction| if direction == "upgrade" { "server_managed" } else { "ordinary" }),
+        "encryption_write_mode": if room.get::<bool, _>("managed_writes") { "server_managed" } else if room.get::<&str, _>("encryption_mode") == "end_to_end" { "end_to_end" } else { "ordinary" },
         "archived": room.get::<bool, _>("archived"),
-        "members": if first_member_id == second_member_id {
-            vec![room.get::<String, _>("first_username")]
-        } else {
-            vec![room.get::<String, _>("first_username"), room.get::<String, _>("second_username")]
-        },
+        "member_count": member_count,
+        "members": members,
     }))
 }
 

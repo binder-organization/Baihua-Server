@@ -232,10 +232,7 @@ pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
             "/rooms/{room_id}/encryption/upgrade",
             get(upgrade::get).post(upgrade::start),
         )
-        .route(
-            "/rooms",
-            get(room::list_rooms).post(room::create_or_get_room),
-        )
+        .route("/rooms", get(room::list_rooms).post(room::create_room))
         .route("/rooms/requests", post(request::create_room_request))
         .route(
             "/rooms/requests/pending",

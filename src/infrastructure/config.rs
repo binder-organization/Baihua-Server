@@ -772,7 +772,7 @@ allowed_origins = []
 
 [room_request]
 # Maximum length (in bytes) of the request message a user can send when
-# requesting a private room. When omitted, defaults to 500.
+# requesting a room. When omitted, defaults to 500.
 message_max_bytes = 500
 
 # How long (in hours) a pending room request stays valid before it is

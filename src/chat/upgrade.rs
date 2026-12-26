@@ -178,9 +178,7 @@ pub(super) async fn downgrade(
                 clock_timestamp() + interval '15 minutes',
                 (SELECT jsonb_agg(jsonb_build_array(user_id, role, joined_at) ORDER BY user_id)
                  FROM room_members WHERE room_id = $1),
-                CASE WHEN rooms.legacy_direct AND (SELECT count(*) FROM room_members WHERE room_id = $1) = 2
-                 THEN ARRAY(SELECT user_id FROM room_members WHERE room_id = $1 ORDER BY user_id)
-                 ELSE ARRAY[$3]::UUID[] END, $4
+                ARRAY(SELECT user_id FROM room_members WHERE room_id = $1 ORDER BY user_id), $4
          FROM rooms WHERE rooms.id = $1
          ON CONFLICT (room_id) DO UPDATE SET id = EXCLUDED.id, requested_by = EXCLUDED.requested_by,
          direction = 'downgrade', status = 'awaiting_confirmation', converted_objects = 0,
@@ -244,22 +242,10 @@ pub(super) async fn confirm_downgrade(
     }
     let mut remaining: Vec<Uuid> = task.get("remaining_confirmations");
     if !remaining.contains(&user.user_id) {
-        let private: bool = sqlx::query_scalar(
-            "SELECT legacy_direct AND
-            (SELECT count(*) FROM room_members WHERE room_id = $1) = 2 FROM rooms WHERE id = $1",
-        )
-        .bind(room_id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if private || user.user_id == administrator {
-            return Ok(StandardResponse::success(
-                StatusCode::OK,
-                "Downgrade confirmation already recorded.".to_string(),
-                status_data(&mut transaction, room_id).await?,
-            ));
-        }
-        return Err(ErrorResponse::Forbidden(
-            "This account has no pending confirmation.".to_string(),
+        return Ok(StandardResponse::success(
+            StatusCode::OK,
+            "Downgrade confirmation already recorded.".to_string(),
+            status_data(&mut transaction, room_id).await?,
         ));
     }
     remaining.retain(|member| *member != user.user_id);
