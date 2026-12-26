@@ -158,7 +158,7 @@ docker compose --env-file .env.production --profile production down
 
 请使用新的 Compose 项目、空数据库以及独立的头像、文件和证书卷，从新版生产环境模板重新配置。不要沿用旧版环境文件或原地升级。直接运行服务时也要使用新的应用目录和空数据库。
 
-服务启动时校验迁移文件，并在清理前核对附件卷与数据库。备份文件卷时须包含隐藏标记 `.baihua-storage`。恢复时使用同一时间点的数据库和各卷备份。标记只能识别所属实例，无法检测同一实例的备份时间差异。下方命令使用默认卷名，如已自定义，请替换成实际卷名。
+启动时先校验迁移文件和附件卷的隐藏标记 `.baihua-storage`，再核对数据库中有引用的每个文件是否存在、大小是否一致。检查失败时，服务会在清理前停止。标记只能识别实例，文件大小也无法识别等长损坏。请成套备份和恢复同一时间点的数据。下方命令使用默认卷名，如已自定义，请替换成实际卷名。
 
 启动后检查服务健康状态并查看最近日志。
 
@@ -169,50 +169,55 @@ docker compose --env-file .env.production --profile production logs --tail=100
 
 ### 备份与恢复生产数据
 
-在维护窗口中备份数据库、上传的头像和文件消息字节。先停止服务端，使本地文件与数据库记录保持一致；备份命令执行完后重新启动服务端，即使某条命令失败也要重启。以下命令为每次备份创建一个独立的私有目录；将该目录复制到另一台主机的受保护存储中，并定期测试完整恢复。同时将 `.env.production` 和任何自定义服务端配置保存在受保护存储中。
+在维护窗口停止写入，使用仓库和镜像构建目录之外的私有目录保存备份。另行保护 `.env.production`、自定义配置和邮件凭据。托管加密房间还需要恢复 Vault Transit 中的 `baihua` 密钥及备份引用的所有版本。请按 Vault 的备份流程单独保存密钥，并在恢复前确认服务能够使用这些版本。
 
 ```bash
 umask 077
-backup_directory="backups/$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$backup_directory"
+set -e
+backup_directory=$(mktemp -d "$HOME/baihua-backup.XXXXXXXX")
+trap 'docker compose --env-file .env.production --profile production start server' EXIT
 docker compose --env-file .env.production --profile production stop server
 docker compose --env-file .env.production exec -T database sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
-docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
-docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
+docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
+docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
 docker compose --env-file .env.production --profile production start server
+trap - EXIT
 ```
 
 还应将 Nginx 的证书状态备份到同一个目录：
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
+docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
+(cd "$backup_directory" && openssl dgst -sha256 database.dump avatars.tar files.tar nginx-certificates.tar > SHA256SUMS)
 ```
 
-恢复时使用全新创建的、数据库与数据卷均为空的服务栈。选择已有备份目录，先只启动数据库，然后在启动服务端之前恢复数据库、头像和文件消息字节：
+恢复时使用独立的 Compose 项目、空数据库及全新的数据卷。先在恢复环境的 `.env.production` 中指定四个未使用的卷名和端口，再将下方命令的卷名替换为实际值。使用与备份匹配的服务端镜像和配置。先校验归档，再启动数据库并恢复文件。
 
 ```bash
-backup_directory=backups/SELECTED_BACKUP_DIRECTORY
+set -e
+backup_directory="$HOME/baihua-backup.SELECTED_DIRECTORY"
+(cd "$backup_directory" && openssl dgst -sha256 database.dump avatars.tar files.tar nginx-certificates.tar | diff - SHA256SUMS)
 docker compose --env-file .env.production up -d --wait database
 docker compose --env-file .env.production exec -T database sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
-docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
-docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
+docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
+docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
 docker compose --env-file .env.production --profile production up -d server
 ```
 
-如果备份中包含 `nginx-certificates.tar`，将其恢复到空的证书数据卷，然后启动 Nginx：
+将证书归档恢复到空的证书卷，然后启动 Nginx。
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
+docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
 docker compose --env-file .env.production --profile production up -d reverse-proxy
 ```
 
-每次恢复演练后，检查服务端健康状态、用已有账号登录、获取一次已上传头像，并下载一条文件消息。向现有部署恢复数据前先停止服务端，不要覆盖正在使用的数据库。
+切换流量前，检查服务健康状态、已有账号登录、头像、普通及托管房间的附件和消息历史。验证完成前暂停用户写入。若验证失败，停止恢复实例并将流量切回原实例。切换后新增的写入只存在于新实例，回滚前需单独处理。可运行 `python3 tests/check_recovery.py` 在临时数据库和本地 Transit 测试服务上演练该流程。
 
 ### 部署隔离与验证
 
 部署另一套独立实例时，选择不同的 Compose 项目名，并将 `BAIHUA_DATABASE_VOLUME`、`BAIHUA_AVATAR_VOLUME`、`BAIHUA_FILE_VOLUME`、`BAIHUA_CERTIFICATE_VOLUME` 设置为新名称。同时选择未占用的 `BAIHUA_DATABASE_PORT`、`BAIHUA_GREETING_PORT` 和 `BAIHUA_PUBLIC_PORT`，或独立的 `BAIHUA_PUBLIC_BIND_ADDRESS`。修改卷名不会迁移其中的数据。
 
-严格后量子部署默认使用项目名 `baihua-post-quantum`。此前使用目录名作为项目名的既有安装必须通过 `--project-name` 显式保留原项目名，才能继续使用原有卷。
+严格后量子部署默认使用项目名 `baihua-post-quantum`。全新安装时通过 `BAIHUA_POST_QUANTUM_PROJECT` 选择尚未使用的项目名，确保使用独立的数据卷。
 
 提交验证工作流对开发、主线和发布分支使用相同策略。对于相同提交以及文件树与已验证父提交一致的合并提交，工作流会复用已记录的验证结果；同时运行 Rust 单元测试，并使用与生产构建一致的 Rust 1.88.0 检查所有目标。集成测试包括容器测试套件和本地模拟测试套件，覆盖 Vault、匿名中继和离线密钥重新包装。`python3 tests/check_deployments.py` 还会使用临时项目和可丢弃的数据卷检查全部三个部署文件；它要求预先构建 `baihua-server-integration:latest`、`baihua-entry-integration:latest`（`strict` 目标）和 `baihua-standard-entry-integration:latest`（`standard` 目标）镜像，并需要具备所需算法的 OpenSSL。可通过 `BAIHUA_TEST_SERVER_IMAGE`、`BAIHUA_TEST_ENTRY_IMAGE`、`BAIHUA_TEST_STANDARD_ENTRY_IMAGE` 或 `BAIHUA_TEST_OPENSSL_BINARY` 指定其他测试镜像或可执行文件。在 Linux 上，`tests/openssl_container.sh` 使用入口镜像中的 OpenSSL，仅共享临时目录和主机网络以执行部署探针。
 

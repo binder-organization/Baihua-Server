@@ -36,3 +36,6 @@ AGENTS.md
 tests/
 
 .env.post-quantum
+
+# Local backups
+/backups/

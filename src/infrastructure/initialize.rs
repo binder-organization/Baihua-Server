@@ -451,6 +451,10 @@ pub async fn initialize(
 
     verify_file_storage(&state).await?;
 
+    crate::chat::file::cleanup_pending_files(&state)
+        .await
+        .context("Failed to verify or clean file storage.")?;
+
     // Account-linked encrypted rooms are retained as archives while new sessions use the independent relay.
     sqlx::query(
         "UPDATE rooms SET archived = true WHERE encryption_mode = 'end_to_end' AND NOT archived",
@@ -458,10 +462,6 @@ pub async fn initialize(
     .execute(&state.pool)
     .await
     .context("Failed to archive legacy encrypted rooms.")?;
-    crate::chat::file::cleanup_pending_files(&state)
-        .await
-        .context("Failed to clean pending stored files.")?;
-
     info!("Initialization completed.");
 
     Ok((state, log_system, deployment_lock))

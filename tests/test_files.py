@@ -509,27 +509,31 @@ class TestFileChat:
 
         quota_hash = "f" * 64
         quota_message_id = str(uuid.uuid4())
-        execute_statement(
-            "INSERT INTO stored_files (content_hash, byte_size) VALUES (%s, %s)",
-            (quota_hash, 50 * 1024 * 1024 * 1024),
-        )
-        execute_statement(
-            "INSERT INTO messages (id, room_id, sender_id, content) VALUES (%s, %s, (SELECT id FROM users WHERE username = %s), NULL)",
-            (quota_message_id, room_id, user["username"]),
-        )
-        execute_statement(
-            "INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted, encrypted_metadata) VALUES (%s, %s, %s, %s, %s, FALSE, NULL)",
-            (quota_message_id, quota_hash, "quota.bin", "application/octet-stream", 50 * 1024 * 1024 * 1024),
-        )
-        quota_response = session.post(
-            f"{base_url}/api/v1/chat/rooms/{room_id}/files",
-            data={"sha256": content_hash},
-            files={"file": ("bounded.txt", data, "text/plain")},
-            headers=authorization(token),
-        )
-        assert quota_response.status_code == 413, quota_response.text
-        assert "File storage quota exceeded" in quota_response.json()["message"]
-        assert upload_temporary_files() == []
+        try:
+            execute_statement(
+                "INSERT INTO stored_files (content_hash, byte_size) VALUES (%s, %s)",
+                (quota_hash, 50 * 1024 * 1024 * 1024),
+            )
+            execute_statement(
+                "INSERT INTO messages (id, room_id, sender_id, content) VALUES (%s, %s, (SELECT id FROM users WHERE username = %s), NULL)",
+                (quota_message_id, room_id, user["username"]),
+            )
+            execute_statement(
+                "INSERT INTO file_attachments (message_id, content_hash, original_name, media_type, byte_size, encrypted, encrypted_metadata) VALUES (%s, %s, %s, %s, %s, FALSE, NULL)",
+                (quota_message_id, quota_hash, "quota.bin", "application/octet-stream", 50 * 1024 * 1024 * 1024),
+            )
+            quota_response = session.post(
+                f"{base_url}/api/v1/chat/rooms/{room_id}/files",
+                data={"sha256": content_hash},
+                files={"file": ("bounded.txt", data, "text/plain")},
+                headers=authorization(token),
+            )
+            assert quota_response.status_code == 413, quota_response.text
+            assert "File storage quota exceeded" in quota_response.json()["message"]
+            assert upload_temporary_files() == []
+        finally:
+            execute_statement("DELETE FROM messages WHERE id = %s", (quota_message_id,))
+            execute_statement("DELETE FROM stored_files WHERE content_hash = %s", (quota_hash,))
 
     def test_file_upload_is_exempt_from_regular_request_timeout(
         self, session: requests.Session, base_url: str

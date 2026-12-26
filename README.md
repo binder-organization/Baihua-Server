@@ -170,7 +170,7 @@ To use an externally managed certificate, set `BAIHUA_CERTIFICATE_MODE=provided`
 
 Use a new Compose project and empty DB, avatar, file and certificate volumes. Start from the new production environment template. Do not reuse a previous release’s environment file or run an in-place upgrade. For a native installation, use a fresh application directory and DB.
 
-Startup checks migration checksums and validates the file volume against the DB before cleanup. Preserve the hidden `.baihua-storage` marker with its matching backup. Restore all volumes and the DB from the same snapshot. A matching marker identifies the installation but cannot detect backups taken at different times. The commands below use default volume names. Substitute your configured names if they differ.
+Startup validates migration checksums and the hidden `.baihua-storage` marker, then checks every referenced file for presence and size before cleanup. A matching marker identifies the installation. A size check cannot detect corruption that preserves length. Back up and restore all data from the same snapshot. Substitute the configured names for the default volume names below.
 
 After startup, check service health and recent logs.
 
@@ -181,50 +181,55 @@ docker compose --env-file .env.production --profile production logs --tail=100
 
 ### Back up and restore production data
 
-Back up the database, uploaded avatars, and file message bytes during a maintenance window. Stop the server first so local files and database records stay in sync, then restart it after the backup commands, including when a backup command fails. The following commands create a separate, private directory for each backup; copy it to protected storage on another host and periodically test a full restore. Keep `.env.production` and any custom server configuration in protected storage as well.
+Stop writes during the maintenance window. Store the backup outside the repository and image build context. Protect `.env.production`, custom configuration and mail credentials separately. For managed rooms, back up the Vault Transit key named `baihua` and every version referenced by the snapshot using your Vault backup procedure. Confirm access to those versions before restoring.
 
 ```bash
 umask 077
-backup_directory="backups/$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$backup_directory"
+set -e
+backup_directory=$(mktemp -d "$HOME/baihua-backup.XXXXXXXX")
+trap 'docker compose --env-file .env.production --profile production start server' EXIT
 docker compose --env-file .env.production --profile production stop server
 docker compose --env-file .env.production exec -T database sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
-docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
-docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
+docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
+docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
 docker compose --env-file .env.production --profile production start server
+trap - EXIT
 ```
 
 Back up Nginx's certificate state into the same directory:
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$PWD/$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
+docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /certificates -cf /backups/nginx-certificates.tar .
+(cd "$backup_directory" && openssl dgst -sha256 database.dump avatars.tar files.tar nginx-certificates.tar > SHA256SUMS)
 ```
 
-Restore into a freshly provisioned stack with an empty database and empty data volumes. Select an existing backup directory, start only the database, then restore the database, avatars, and file message bytes before starting the server:
+Use a fresh Compose project, an empty DB and new volumes. Set four unused volume names and unused ports in the recovery environment file, then substitute those names below. Use the server image and configuration that match the backup. Verify the archives before starting the database or restoring files.
 
 ```bash
-backup_directory=backups/SELECTED_BACKUP_DIRECTORY
+set -e
+backup_directory="$HOME/baihua-backup.SELECTED_DIRECTORY"
+(cd "$backup_directory" && openssl dgst -sha256 database.dump avatars.tar files.tar nginx-certificates.tar | diff - SHA256SUMS)
 docker compose --env-file .env.production up -d --wait database
 docker compose --env-file .env.production exec -T database sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
-docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
-docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
+docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
+docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
 docker compose --env-file .env.production --profile production up -d server
 ```
 
-If the backup includes `nginx-certificates.tar`, restore it to the empty certificate volume and then start Nginx:
+Restore the certificate archive to the empty certificate volume and start Nginx.
 
 ```bash
-docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates --mount "type=bind,src=$PWD/$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
+docker run --rm --mount type=volume,src=baihua-account-nginx-certificates,dst=/certificates --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /certificates -xf /backups/nginx-certificates.tar
 docker compose --env-file .env.production --profile production up -d reverse-proxy
 ```
 
-Check the server health, log in with an existing account, retrieve an uploaded avatar, and download a file message after each restore rehearsal. Stop the server before restoring data into an existing deployment; do not overwrite a live database.
+Before switching traffic, check service health, login, avatars and message history. Download ordinary and managed attachments. Keep user writes paused until validation succeeds. If validation fails, stop the restored stack and return traffic to the original deployment. Account for writes made on the new stack before rolling back after cutover. Run `python3 tests/check_recovery.py` to rehearse the procedure with disposable databases and a local Transit fixture.
 
 ### Deployment isolation and verification
 
 For an independent second installation, choose a distinct Compose project name and set `BAIHUA_DATABASE_VOLUME`, `BAIHUA_AVATAR_VOLUME`, `BAIHUA_FILE_VOLUME`, `BAIHUA_CERTIFICATE_VOLUME` to new names. Select unused `BAIHUA_DATABASE_PORT`, `BAIHUA_GREETING_PORT`, and `BAIHUA_PUBLIC_PORT`, or a separate `BAIHUA_PUBLIC_BIND_ADDRESS`. Changing a volume name does not migrate its contents.
 
-The strict post-quantum deployment defaults to project `baihua-post-quantum`. Existing installations that used the directory name must explicitly retain their original project name with `--project-name` to continue using their volumes.
+The strict post-quantum deployment defaults to project `baihua-post-quantum`. For a fresh installation, select an unused `BAIHUA_POST_QUANTUM_PROJECT` to isolate its volumes.
 
 Pull requests validate the merge candidate. Pushes may reuse a successful full push validation from the last 24 hours for the same commit or a parent with an identical file tree. Explicit reruns request fresh validation. The workflow runs the Python runner checks and Rust unit tests and checks every target with Rust 1.88.0, matching the production builder. Integration includes both the container suite and the local fixture suite with Vault, anonymous relay, and offline key rewrapping. `python3 tests/check_deployments.py` additionally checks all three deployment files with temporary projects and disposable volumes; it expects prebuilt `baihua-server-integration:latest`, `baihua-entry-integration:latest` (the `strict` target), and `baihua-standard-entry-integration:latest` (the `standard` target) images and OpenSSL with the required algorithms. Set `BAIHUA_TEST_SERVER_IMAGE`, `BAIHUA_TEST_ENTRY_IMAGE`, `BAIHUA_TEST_STANDARD_ENTRY_IMAGE`, or `BAIHUA_TEST_OPENSSL_BINARY` to use other test images or binaries. On Linux, `tests/openssl_container.sh` uses the entry image's OpenSSL and shares only the temporary directory and host network for deployment probes.
 

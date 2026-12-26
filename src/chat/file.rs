@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1154,13 +1154,25 @@ pub(crate) async fn delete_unreferenced_files(
 }
 
 pub(crate) async fn cleanup_pending_files(state: &ServerState) -> Result<(), ErrorResponse> {
-    let hashes = sqlx::query_scalar::<_, String>(
-        "SELECT content_hash FROM stored_files WHERE reference_count = 0",
+    let records = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT content_hash, byte_size, reference_count FROM stored_files",
     )
     .fetch_all(&state.pool)
     .await?;
-    delete_unreferenced_files(state, hashes).await?;
-    cleanup_orphaned_completed_files(state).await?;
+    let mut referenced = HashMap::new();
+    let mut unreferenced = Vec::new();
+    for (hash, byte_size, reference_count) in records {
+        if reference_count == 0 {
+            unreferenced.push(hash);
+        } else {
+            referenced.insert(hash.trim().to_string(), byte_size as u64);
+        }
+    }
+    let orphans = verify_completed_files(state, referenced, &unreferenced).await?;
+    delete_unreferenced_files(state, unreferenced).await?;
+    for path in orphans {
+        remove_file_if_exists(&path).await;
+    }
     cleanup_temporary_uploads(state).await;
     Ok(())
 }
@@ -1384,14 +1396,15 @@ fn upload_deadline_error(maximum_duration_seconds: u64) -> ErrorResponse {
     ))
 }
 
-async fn cleanup_orphaned_completed_files(state: &ServerState) -> Result<(), ErrorResponse> {
-    let stored_hashes: HashSet<String> =
-        sqlx::query_scalar::<_, String>("SELECT content_hash FROM stored_files")
-            .fetch_all(&state.pool)
-            .await?
-            .into_iter()
-            .map(|hash| hash.trim().to_string())
-            .collect();
+// Check the entire snapshot before deleting anything from a partially restored volume.
+async fn verify_completed_files(
+    state: &ServerState,
+    mut referenced: HashMap<String, u64>,
+    unreferenced: &[String],
+) -> Result<Vec<PathBuf>, ErrorResponse> {
+    let pending: std::collections::HashSet<_> =
+        unreferenced.iter().map(|hash| hash.trim()).collect();
+    let mut orphans = Vec::new();
     let mut entries = tokio::fs::read_dir(&state.files_directory)
         .await
         .map_err(|error| ErrorResponse::InternalError(format!("Failed to read files: {error}.")))?;
@@ -1409,11 +1422,29 @@ async fn cleanup_orphaned_completed_files(state: &ServerState) -> Result<(), Err
             && filename
                 .bytes()
                 .all(|character| character.is_ascii_hexdigit());
-        if is_hash && !stored_hashes.contains(&filename) {
-            remove_file_if_exists(&entry.path()).await;
+        if !is_hash {
+            continue;
+        }
+        if let Some(expected_size) = referenced.remove(&filename) {
+            let metadata = entry
+                .metadata()
+                .await
+                .map_err(file_encryption::storage_error)?;
+            if metadata.len() != expected_size {
+                return Err(ErrorResponse::InternalError(
+                    "Referenced file size differs from the DB.".to_string(),
+                ));
+            }
+        } else if !pending.contains(filename.as_str()) {
+            orphans.push(entry.path());
         }
     }
-    Ok(())
+    if !referenced.is_empty() {
+        return Err(ErrorResponse::InternalError(
+            "File storage is missing referenced files.".to_string(),
+        ));
+    }
+    Ok(orphans)
 }
 
 async fn cleanup_temporary_uploads(state: &ServerState) {

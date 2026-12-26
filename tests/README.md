@@ -17,6 +17,8 @@ The runner checks Rust formatting and linting by default. The workflow performs 
 
 After building the current server image, run `python3 tests/check_security_startup.py` to verify configuration failures and rejection of unmarked or mismatched file volumes. The check keeps a sample file in the disposable volume and verifies that every rejected start leaves it intact. The deployment checks use separate temporary projects.
 
+Run `python3 tests/check_recovery.py` to rehearse a fresh installation, backup, restoration into a second isolated PostgreSQL project and rollback to the original deployment. The check uses a local server, the test mail service and the same local Transit fixture for both deployments. It compares wrapped keys, checks login and avatar bytes, reads ordinary and managed attachments, and verifies that missing or truncated files prevent cleanup. It also checks that a room created on the restored copy is absent after rollback. The fixture requires no production credentials or data.
+
 ## Preserve coverage
 
 The runner checks the selected cases against `required_cases.txt` during the actual pytest collection. Each line contains a file, class and method separated by `::`. Parameterized cases append a space and the sorted JSON object of static parameters, one line per combination. Keep the list synchronized with additions. Review every removal or rename. Use synthetic values only.
@@ -29,7 +31,7 @@ Use real protocol deadlines where timing is part of the contract. For event-driv
 
 Default mode starts a PostgreSQL container with an isolated volume. The `--local` option instead uses an existing loopback PostgreSQL instance and explicitly supplied credentials for a DB named with the `baihua_test_` prefix. This mode writes data. Only select a DB dedicated to testing. The runner does not drop that DB. Offline maintenance requires the disposable local service and cannot be combined with `--local`, `--docker` or `--keep`.
 
-The maintenance check prepares records across nine managed fields. It stops the service, requires a failed attempt to reach the unavailable Transit fixture, restores Transit and checks the object set and versions. A second successful pass must leave the stored envelopes unchanged. The restarted service must return the expected data and enforce access limits.
+The maintenance check prepares records across ten managed fields. It stops the service, requires a failed attempt to reach the unavailable Transit fixture, restores Transit and checks the object set and versions. A second successful pass must leave the stored envelopes unchanged. The restarted service must return the expected data and enforce access limits.
 
 If resources are kept for inspection, use the exact project-specific cleanup command printed by the runner. Never target the development or production project.
 
