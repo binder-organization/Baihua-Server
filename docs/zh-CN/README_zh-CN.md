@@ -96,7 +96,8 @@ docker compose --env-file .env.production --profile production up -d --build
 - 部署主机已经安装 Docker 和 Docker Compose。
 - 将 `BAIHUA_DOMAIN` 指向部署主机。
 - 允许外部访问 80 和 2424 端口。80 端口用于明文问候、证书验证和其他路径的跳转；客户端通过 2424 端口建立加密连接。
-- 将 `POSTGRES_PASSWORD` 和 `BAIHUA_SESSION_RETRY_ENCRYPTION_KEY` 替换为强随机值，并生成独立的 `BAIHUA_TRUSTED_PROXY_SECRET`。
+- 将 `POSTGRES_PASSWORD` 和 `POSTGRES_BOOTSTRAP_PASSWORD` 替换为两个不同的强随机值，将 `BAIHUA_SESSION_RETRY_ENCRYPTION_KEY` 替换为强随机值，并生成独立的 `BAIHUA_TRUSTED_PROXY_SECRET`。
+- 将 `BAIHUA_ALLOWED_ORIGINS` 设置为允许使用 Cookie 会话和浏览器 WebSocket 连接的精确来源。
 - 将自动模式证书管理所需的 `BAIHUA_ACME_EMAIL` 设置为运维联系邮箱。
 - 不要将 `.env.production` 提交到版本控制。
 - 升级前备份数据库、头像和文件消息数据卷。
@@ -114,6 +115,20 @@ docker compose --env-file .env.production --profile production up -d --build
 生产环境要求加密传输时，服务端只接受经由已配置的受保护代理套接字并携带匹配代理共享秘密的加密请求。公开的 `/greet` 接口允许任意来源直接明文访问，无需代理身份验证。所有部署入口均在 80 端口提供该接口，可通过 `BAIHUA_GREETING_PORT` 修改问候端口。其他反向代理必须在终止加密连接后将 `X-Forwarded-Proto` 覆盖为 `https`，将 `X-Real-IP` 设置为客户端地址，并发送匹配的代理共享秘密。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
 
 严格后量子部署使用[独立的 Compose 文件](../../compose.post-quantum.yml)和[环境变量模板](../../.env.post-quantum.example)，需要自建后量子根证书和兼容客户端。[部署指南](https://binder-organize.github.io/Baihua-Server-Docs/zh-CN/docs/v0.1.5/deployment)说明如何分发证书、授权发信和验收入站连接。
+
+### 数据库凭证
+
+标准部署将 PostgreSQL 初始化管理员与应用账号分开。`POSTGRES_BOOTSTRAP_PASSWORD` 只传给数据库容器，仅在空数据目录初始化时使用。初始化脚本创建 `POSTGRES_USER` 登录角色（`NOSUPERUSER`、`NOCREATEDB`、`NOCREATEROLE`、`NOREPLICATION`、`NOINHERIT`），将 `POSTGRES_DB` 的所有权交给它，并撤销该数据库对 PUBLIC 的默认访问权限。脚本还会拒绝空的应用密码、与初始化密码相同的应用密码，以及把初始化角色作为应用角色的配置。服务端只接收应用账号和密码。两个 Compose 文件都设置 `BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION=true`，因此启动时还会拒绝具有管理权限、角色成员关系或继承权限的连接角色。
+
+初始化脚本只在新的数据目录上运行。仅修改已有数据卷的环境变量不会改变已有角色；在确认权限收紧前，应检查 `current_user`、`pg_roles`、`pg_auth_members` 和数据库所有者。应用角色拥有应用数据库，可以创建基线迁移需要的表、索引、函数和触发器。可使用 `python3 tests/check_database_roles.py` 在一次性环境上验证这些属性。下文的备份与恢复命令通过 `BAIHUA_DB_ROLE` 和 `BAIHUA_DB_PASSWORD` 使用应用角色，而不是初始化账号。
+
+### 浏览器来源
+
+浏览器登录、Cookie 刷新、清除 Cookie 以及 WebSocket 升级共用 `websocket.allowed_origins`。标准部署从 `BAIHUA_ALLOWED_ORIGINS` 读取以逗号分隔的列表，例如 `BAIHUA_ALLOWED_ORIGINS=https://chat.example.com,https://web.example.com:8443`。每一项必须与协议、主机和可选端口精确匹配，不得包含路径、查询字符串、尾部斜杠或通配符。生产环境只接受 `https` 来源。空列表会拒绝所有浏览器来源请求。发送 `Authorization` 且不带 `Origin` 的原生客户端仍可正常使用；任何携带 `Origin` 的 WebSocket 请求始终要接受来源检查。浏览器会话请求还必须携带 `X-Baihua-Session-Request: browser`。会话 Cookie 保持 `Secure`、`HttpOnly`、`SameSite=Strict` 和原有路径限制。
+
+### 部署锁
+
+服务端使用一条专用 PostgreSQL 会话级 advisory lock 连接。与该连接本身（而非业务连接池）的周期探测可以发现锁失效。探测失败或数据库重启时，服务端会用 503 停止接收请求、关闭 WebSocket 连接、停止清理和托管房间转换并退出，让部署系统启动新进程。新进程必须重新取得锁后才能执行迁移和文件校验。`deployment_ownership` 行的行锁和逐行触发器约束数据库写入和文件变更，因此旧进程的事务在接管后无法提交，接管也会等待已在进行的写入完成。启动流程和 `--rewrap-managed-keys` 都使用相同保护。可使用 `python3 tests/check_deployment_lock.py` 在一次性环境上演练失锁、接管和维护互斥。
 
 ### 消息权限与文件上传
 
@@ -177,7 +192,7 @@ set -e
 backup_directory=$(mktemp -d "$HOME/baihua-backup.XXXXXXXX")
 trap 'docker compose --env-file .env.production --profile production start server' EXIT
 docker compose --env-file .env.production --profile production stop server
-docker compose --env-file .env.production exec -T database sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
+docker compose --env-file .env.production exec -T database sh -c 'PGPASSWORD="$BAIHUA_DB_PASSWORD" pg_dump -U "$BAIHUA_DB_ROLE" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
 docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
 docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
 docker compose --env-file .env.production --profile production start server
@@ -198,7 +213,7 @@ set -e
 backup_directory="$HOME/baihua-backup.SELECTED_DIRECTORY"
 (cd "$backup_directory" && openssl dgst -sha256 database.dump avatars.tar files.tar nginx-certificates.tar | diff - SHA256SUMS)
 docker compose --env-file .env.production up -d --wait database
-docker compose --env-file .env.production exec -T database sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
+docker compose --env-file .env.production exec -T database sh -c 'PGPASSWORD="$BAIHUA_DB_PASSWORD" pg_restore --exit-on-error --no-owner -U "$BAIHUA_DB_ROLE" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
 docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
 docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
 docker compose --env-file .env.production --profile production up -d server

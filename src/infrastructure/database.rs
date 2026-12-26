@@ -31,6 +31,7 @@ pub async fn get_pool(
     environment: Environment,
     config: &DatabaseConfiguration,
     require_local_socket: bool,
+    deployment_owner_token: Option<uuid::Uuid>,
 ) -> Result<Pool<Postgres>> {
     let user = environment.require_variable("POSTGRES_USER", "user")?;
     let password = environment.require_variable("POSTGRES_PASSWORD", "password")?;
@@ -72,6 +73,10 @@ pub async fn get_pool(
             )?
         }
         Err(_) => anyhow::bail!("A local DB socket is required for post-quantum deployment."),
+    };
+    let connection = match deployment_owner_token {
+        Some(token) => connection.options([("baihua.deployment_owner", token.to_string())]),
+        None => connection,
     };
 
     PgPoolOptions::new()

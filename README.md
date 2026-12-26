@@ -99,7 +99,8 @@ Before starting a public deployment, check these items:
 - Install Docker and Docker Compose on the deployment host.
 - Point `BAIHUA_DOMAIN` to the deployment host.
 - Allow incoming traffic on ports 80 and 2424. Port 80 serves the plaintext greeting, certificate verification, and redirects; clients use encrypted connections on port 2424.
-- Replace `POSTGRES_PASSWORD` and `BAIHUA_SESSION_RETRY_ENCRYPTION_KEY` with strong random values, and generate a separate `BAIHUA_TRUSTED_PROXY_SECRET`.
+- Replace `POSTGRES_PASSWORD` and `POSTGRES_BOOTSTRAP_PASSWORD` with two different strong random values, replace `BAIHUA_SESSION_RETRY_ENCRYPTION_KEY` with a strong random value, and generate a separate `BAIHUA_TRUSTED_PROXY_SECRET`.
+- Set `BAIHUA_ALLOWED_ORIGINS` to the exact browser origins that may use cookie sessions and browser WebSocket connections.
 - Keep `.env.production` outside version control.
 - Back up the database, avatar, and file volumes before upgrades.
 
@@ -116,6 +117,20 @@ The database port is bound to the deployment host's local address and is not exp
 When encrypted transport is required in production, the server accepts encrypted requests only when they arrive through the configured protected proxy socket and carry the matching proxy secret. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. All deployment entries serve it on port 80; the greeting port can be changed with `BAIHUA_GREETING_PORT`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection, set `X-Real-IP` to the client address, and send the matching proxy secret. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
 
 The strict post-quantum deployment uses [a separate Compose file](compose.post-quantum.yml) and [environment template](.env.post-quantum.example). It requires a private post-quantum certificate authority and a compatible client. The [deployment guide](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/deployment#strict-post-quantum-transport-development-server) covers certificate distribution, the configured mail provider and transport acceptance.
+
+### Database credentials
+
+The standard deployment separates the PostgreSQL bootstrap administrator from the application role. `POSTGRES_BOOTSTRAP_PASSWORD` is passed only to the database container, which uses it while an empty data directory is initialized. The initialization script creates the `POSTGRES_USER` login role with `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, and `NOINHERIT`, makes it the owner of `POSTGRES_DB`, and removes the default public access to that database. It also refuses an empty application password, the bootstrap password as the application password, or the bootstrap role as the application role. The server receives only the application credentials. The Compose files set `BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION=true`, so startup also rejects a connected role with administrative privileges, role memberships, or inherited privileges.
+
+The initialization script runs only on a new data directory. Changing environment variables on an existing volume does not change existing roles; inspect `current_user`, `pg_roles`, `pg_auth_members`, and the database owner before claiming that permissions were tightened. The application role owns the application database and can create the tables, indexes, functions, and triggers required by the baseline migrations. Run `python3 tests/check_database_roles.py` to verify this on a disposable stack. The backup and restore commands below use the application role through `BAIHUA_DB_ROLE` and `BAIHUA_DB_PASSWORD`, never the bootstrap account.
+
+### Browser origins
+
+Browser login, cookie refresh, cookie clearing, and WebSocket upgrades share `websocket.allowed_origins`. The standard deployment reads the comma-separated list from `BAIHUA_ALLOWED_ORIGINS`; for example `BAIHUA_ALLOWED_ORIGINS=https://chat.example.com,https://web.example.com:8443`. Entries match the scheme, host, and optional port exactly and must not contain a path, query string, trailing slash, or wildcard. Production accepts only `https` origins. An empty list rejects every browser-origin request. Native clients that send `Authorization` without an `Origin` header keep working, while any WebSocket request that carries an `Origin` is checked. Browser session requests also require `X-Baihua-Session-Request: browser`. Session cookies keep `Secure`, `HttpOnly`, `SameSite=Strict`, and their path restrictions.
+
+### Deployment lock
+
+The server holds a dedicated PostgreSQL session-level advisory lock. A periodic probe on that same connection, separate from the business pool, detects a lost lock. When the probe fails or the database restarts, the server stops accepting requests with 503, closes WebSocket connections, stops cleanup and managed-room conversion, and exits so the deployment can start a fresh process. The replacement must acquire the lock again before migrations and file verification. A `deployment_ownership` row lock and per-row trigger guard database writes and file mutations, so a transaction from an old process cannot commit after takeover and taking over waits for an in-flight writer to finish. Startup and `--rewrap-managed-keys` use the same protection. Run `python3 tests/check_deployment_lock.py` to rehearse lock loss, takeover, and maintenance exclusion on a disposable stack.
 
 ### Message visibility
 
@@ -189,7 +204,7 @@ set -e
 backup_directory=$(mktemp -d "$HOME/baihua-backup.XXXXXXXX")
 trap 'docker compose --env-file .env.production --profile production start server' EXIT
 docker compose --env-file .env.production --profile production stop server
-docker compose --env-file .env.production exec -T database sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
+docker compose --env-file .env.production exec -T database sh -c 'PGPASSWORD="$BAIHUA_DB_PASSWORD" pg_dump -U "$BAIHUA_DB_ROLE" -d "$POSTGRES_DB" -Fc' > "$backup_directory/database.dump"
 docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /avatars -cf /backups/avatars.tar .
 docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files,readonly --mount "type=bind,src=$backup_directory,dst=/backups" alpine tar -C /files -cf /backups/files.tar .
 docker compose --env-file .env.production --profile production start server
@@ -210,7 +225,7 @@ set -e
 backup_directory="$HOME/baihua-backup.SELECTED_DIRECTORY"
 (cd "$backup_directory" && openssl dgst -sha256 database.dump avatars.tar files.tar nginx-certificates.tar | diff - SHA256SUMS)
 docker compose --env-file .env.production up -d --wait database
-docker compose --env-file .env.production exec -T database sh -c 'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
+docker compose --env-file .env.production exec -T database sh -c 'PGPASSWORD="$BAIHUA_DB_PASSWORD" pg_restore --exit-on-error --no-owner -U "$BAIHUA_DB_ROLE" -d "$POSTGRES_DB"' < "$backup_directory/database.dump"
 docker run --rm --mount type=volume,src=baihua-account-avatar-data,dst=/avatars --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /avatars -xf /backups/avatars.tar
 docker run --rm --mount type=volume,src=baihua-account-file-data,dst=/files --mount "type=bind,src=$backup_directory,dst=/backups,readonly" alpine tar -C /files -xf /backups/files.tar
 docker compose --env-file .env.production --profile production up -d server

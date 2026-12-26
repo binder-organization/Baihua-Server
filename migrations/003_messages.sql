@@ -244,6 +244,62 @@ CREATE TABLE sticker_library_keys (
     wrapped_key JSONB NOT NULL
 );
 
+-- Account deployment ownership. Connections that opt in through the
+-- baihua.deployment_owner setting may modify public tables only while their
+-- token matches the row below. The row lock holds a takeover until every
+-- write transaction that already passed the check has ended.
+CREATE TABLE deployment_ownership (
+    singleton BOOLEAN PRIMARY KEY DEFAULT true CHECK (singleton),
+    owner_token UUID NOT NULL,
+    acquired_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+
+INSERT INTO deployment_ownership (singleton, owner_token)
+VALUES (true, gen_random_uuid());
+
+CREATE FUNCTION baihua_assert_deployment_ownership()
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    expected TEXT := current_setting('baihua.deployment_owner', true);
+    actual TEXT;
+BEGIN
+    IF expected IS NULL OR expected = '' THEN
+        RETURN;
+    END IF;
+    SELECT owner_token::text INTO actual
+        FROM deployment_ownership WHERE singleton FOR SHARE;
+    IF actual IS NULL OR actual <> expected THEN
+        RAISE EXCEPTION 'The account database deployment ownership changed.'
+            USING ERRCODE = 'P0001';
+    END IF;
+END;
+$$;
+
+CREATE FUNCTION baihua_enforce_deployment_ownership()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM baihua_assert_deployment_ownership();
+    RETURN CASE WHEN TG_OP = 'DELETE' THEN OLD ELSE NEW END;
+END;
+$$;
+
+DO $$
+DECLARE
+    table_record RECORD;
+BEGIN
+    FOR table_record IN
+        SELECT tablename FROM pg_tables
+        WHERE schemaname = 'public'
+          AND tablename NOT IN ('deployment_ownership', '_sqlx_migrations')
+    LOOP
+        EXECUTE format(
+            'CREATE TRIGGER baihua_deployment_ownership BEFORE INSERT OR UPDATE OR DELETE ON public.%I FOR EACH ROW EXECUTE FUNCTION baihua_enforce_deployment_ownership()',
+            table_record.tablename
+        );
+    END LOOP;
+END;
+$$;
+
 -- Anonymous relay baseline begins here.
 CREATE SCHEMA anonymous_relay;
 

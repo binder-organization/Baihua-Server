@@ -71,6 +71,8 @@ pub struct ServerState {
     pub(crate) restart_requested: Arc<AtomicBool>,
     // Captured during initialization so the console can report uptime.
     pub(crate) started_at: std::time::Instant,
+    // Flipped by the dedicated deployment lock connection probe.
+    pub(crate) deployment_lock_health: Arc<infrastructure::deployment_lock::DeploymentLockHealth>,
 }
 
 #[tokio::main]
@@ -116,7 +118,15 @@ async fn main() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("A Vault key version is required."))?
             .parse::<u32>()?;
         anyhow::ensure!(version > 0, "Vault key version must be positive.");
-        chat::key_rotation::rewrap(&state, version).await?;
+        let health = state.deployment_lock_health.clone();
+        let rewrap = chat::key_rotation::rewrap(&state, version);
+        tokio::pin!(rewrap);
+        tokio::select! {
+            result = &mut rewrap => result?,
+            _ = health.wait_lost() => anyhow::bail!(
+                "The account database deployment lock was lost during managed key rewrapping."
+            ),
+        }
         return Ok(());
     }
 
@@ -144,7 +154,17 @@ async fn main() -> Result<()> {
     let authentication_cleanup =
         tokio::spawn(user::cleanup_expired_authentication_records(state.clone()));
 
+    let lock_health = state.deployment_lock_health.clone();
+    let lock_lost = lock_health.wait_lost();
+    tokio::pin!(lock_lost);
     let (shutdown_reason, exit_code) = tokio::select! {
+        _ = &mut lock_lost => {
+            error!("The account database deployment lock was lost. Stopping the server.");
+            state.shutting_down.store(true, Ordering::SeqCst);
+            state.connection_manager.initiate_shutdown();
+            let _ = shutdown_tx.send(());
+            ("Lost the account database deployment lock.", 1)
+        }
         _ = shutdown_signal() => {
             state.shutting_down.store(true, Ordering::SeqCst);
             let _ = shutdown_tx.send(());
@@ -167,7 +187,17 @@ async fn main() -> Result<()> {
         }
     };
 
-    if !server_handle.is_finished() {
+    if exit_code != 0
+        && state.deployment_lock_health.is_lost()
+        && !server_handle.is_finished()
+        && tokio::time::timeout(tokio::time::Duration::from_secs(5), &mut server_handle)
+            .await
+            .is_err()
+    {
+        error!("The server did not stop within the lock loss deadline. Exiting immediately.");
+        drop(log_guard);
+        std::process::exit(1);
+    } else if !server_handle.is_finished() {
         let _ = server_handle.await;
     }
 
@@ -182,7 +212,7 @@ async fn main() -> Result<()> {
     // restart must wait for the graceful shutdown and the log flush.
     if exit_code == 0 && state.restart_requested.load(Ordering::SeqCst) {
         println!("Restarting Baihua Server.");
-        drop(deployment_lock);
+        deployment_lock.release().await;
         restart_process();
     }
 

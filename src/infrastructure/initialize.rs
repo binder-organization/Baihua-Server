@@ -2,6 +2,7 @@ use crate::Directory;
 use crate::ServerState;
 use crate::infrastructure::config::ServerConfiguration;
 use crate::infrastructure::database::get_pool;
+use crate::infrastructure::deployment_lock::DeploymentLock;
 use crate::infrastructure::environment::Environment;
 use crate::infrastructure::log::{self, LogSystem};
 use crate::middleware::rate_limit::SlidingWindowRateLimiter;
@@ -59,9 +60,52 @@ fn transport_environment_value(primary: &str, fallback: &str) -> Result<Option<S
     Ok(None)
 }
 
+fn validate_database_credentials(environment: Environment) -> Result<()> {
+    if !environment.is_production() {
+        return Ok(());
+    }
+    let role = std::env::var("POSTGRES_USER").unwrap_or_default();
+    let password = std::env::var("POSTGRES_PASSWORD").unwrap_or_default();
+    anyhow::ensure!(
+        !role.trim().is_empty(),
+        "The application database role cannot be empty."
+    );
+    anyhow::ensure!(
+        !password.is_empty(),
+        "The application database password cannot be empty."
+    );
+    anyhow::ensure!(
+        role != "postgres",
+        "The application database role cannot be the bootstrap administrator."
+    );
+    Ok(())
+}
+
+async fn verify_application_database_role(pool: &sqlx::PgPool) -> Result<()> {
+    let role = sqlx::query_as::<_, (bool, bool, bool, bool, bool, bool, bool)>(
+        "SELECT roles.rolsuper, roles.rolcreatedb, roles.rolcreaterole,
+                roles.rolreplication, roles.rolbypassrls, roles.rolinherit,
+                EXISTS (SELECT 1 FROM pg_auth_members WHERE member = roles.oid)
+         FROM pg_roles AS roles
+         WHERE roles.rolname = current_user",
+    )
+    .fetch_one(pool)
+    .await
+    .context("Failed to read the application database role.")?;
+    anyhow::ensure!(
+        !role.0 && !role.1 && !role.2 && !role.3 && !role.4,
+        "The application database role must not have superuser, createdb, createrole, replication or bypass row security privileges."
+    );
+    anyhow::ensure!(
+        !role.5 && !role.6,
+        "The application database role must not inherit or receive privileges through other roles."
+    );
+    Ok(())
+}
+
 pub async fn initialize(
     environment: Environment,
-) -> Result<(ServerState, LogSystem, PgConnection)> {
+) -> Result<(ServerState, LogSystem, DeploymentLock)> {
     println!("Initialize: Start initializing the server.");
 
     // Determine the application directory.
@@ -184,8 +228,26 @@ pub async fn initialize(
             .parse()
             .context("Invalid file upload maximum duration.")?;
     }
+    if let Ok(origins) = std::env::var("BAIHUA_ALLOWED_ORIGINS") {
+        configuration.websocket.allowed_origins = origins
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
     configuration.validate()?;
+    if environment.is_production() {
+        for origin in &configuration.websocket.allowed_origins {
+            anyhow::ensure!(
+                origin.starts_with("https://"),
+                "Production browser origins must use the https scheme."
+            );
+        }
+    }
+    validate_database_credentials(environment)?;
     let require_post_quantum_transport = read_switch("BAIHUA_REQUIRE_POST_QUANTUM_TRANSPORT")?;
+    let require_database_role_separation = read_switch("BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION")?;
     let allow_traditional_mail = read_switch("BAIHUA_MAIL_ALLOW_TRADITIONAL_TRANSPORT")?;
     let require_post_quantum_mail = require_post_quantum_transport && !allow_traditional_mail;
     if require_post_quantum_transport
@@ -342,26 +404,36 @@ pub async fn initialize(
         trusted_proxy_addresses.extend(addresses);
     }
 
+    let deployment_owner_token = uuid::Uuid::now_v7();
     let pool = get_pool(
         environment,
         &configuration.database,
         require_post_quantum_transport,
+        Some(deployment_owner_token),
     )
     .await?;
+    if require_database_role_separation {
+        verify_application_database_role(&pool).await?;
+    }
 
     // File cleanup and offline key maintenance require exclusive access to this account DB.
-    let mut deployment_lock = PgConnection::connect_with(&pool.connect_options())
+    let lock_options = (*pool.connect_options())
+        .clone()
+        .application_name("baihua-deployment-lock");
+    let mut lock_connection = PgConnection::connect_with(&lock_options)
         .await
         .context("Failed to connect for the deployment lock.")?;
     let acquired: bool = sqlx::query_scalar(
         "SELECT pg_try_advisory_lock(hashtextextended('baihua-account-deployment', 0))",
     )
-    .fetch_one(&mut deployment_lock)
+    .fetch_one(&mut lock_connection)
     .await?;
     anyhow::ensure!(
         acquired,
         "Another account server or maintenance operation is using this DB."
     );
+    let deployment_lock = DeploymentLock::start(lock_connection);
+    let deployment_lock_health = deployment_lock.health();
 
     let migrations_path = if environment.is_production() {
         let exe = std::env::current_exe()
@@ -382,10 +454,40 @@ pub async fn initialize(
         .await
         .context("Failed to load migrations.")?;
 
-    migrator
-        .run(&pool)
+    let migration_result = {
+        let migration = migrator.run(&pool);
+        tokio::pin!(migration);
+        tokio::select! {
+            result = &mut migration => result,
+            _ = deployment_lock_health.wait_lost() => anyhow::bail!(
+                "The account database deployment lock was lost during migrations."
+            ),
+        }
+    };
+    migration_result.context("Failed to run migrations.")?;
+
+    // The session advisory lock only excludes other owners. The ownership row
+    // fences transactions that outlive a lost lock connection, and its row lock
+    // makes a takeover wait for every transaction that already passed the check.
+    let mut ownership = pool
+        .begin()
         .await
-        .context("Failed to run migrations.")?;
+        .context("Failed to begin the deployment ownership transaction.")?;
+    sqlx::query("SET LOCAL lock_timeout = '15s'")
+        .execute(&mut *ownership)
+        .await?;
+    let updated = sqlx::query(
+        "UPDATE deployment_ownership
+         SET owner_token = $1, acquired_at = clock_timestamp()
+         WHERE singleton",
+    )
+    .bind(deployment_owner_token)
+    .execute(&mut *ownership)
+    .await
+    .context("Failed to take deployment ownership while another transaction was still active.")?
+    .rows_affected();
+    anyhow::ensure!(updated == 1, "The deployment ownership row is missing.");
+    ownership.commit().await?;
 
     info!("Database initialized.");
     if require_post_quantum_transport && allow_traditional_mail {
@@ -447,21 +549,44 @@ pub async fn initialize(
         shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         restart_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         started_at: std::time::Instant::now(),
+        deployment_lock_health,
     };
 
-    verify_file_storage(&state).await?;
+    let health = state.deployment_lock_health.clone();
+    tokio::select! {
+        result = verify_file_storage(&state) => result?,
+        _ = health.wait_lost() => anyhow::bail!(
+            "The account database deployment lock was lost during file storage verification."
+        ),
+    }
 
-    crate::chat::file::cleanup_pending_files(&state)
-        .await
-        .context("Failed to verify or clean file storage.")?;
+    let health = state.deployment_lock_health.clone();
+    tokio::select! {
+        result = crate::chat::file::cleanup_pending_files(&state) => {
+            result.context("Failed to verify or clean file storage.")?;
+        }
+        _ = health.wait_lost() => anyhow::bail!(
+            "The account database deployment lock was lost during file storage cleanup."
+        ),
+    }
 
     // Account-linked encrypted rooms are retained as archives while new sessions use the independent relay.
-    sqlx::query(
-        "UPDATE rooms SET archived = true WHERE encryption_mode = 'end_to_end' AND NOT archived",
-    )
-    .execute(&state.pool)
-    .await
-    .context("Failed to archive legacy encrypted rooms.")?;
+    let health = state.deployment_lock_health.clone();
+    let archive = async {
+        sqlx::query(
+            "UPDATE rooms SET archived = true WHERE encryption_mode = 'end_to_end' AND NOT archived",
+        )
+        .execute(&state.pool)
+        .await
+        .context("Failed to archive legacy encrypted rooms.")?;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::select! {
+        result = archive => result?,
+        _ = health.wait_lost() => anyhow::bail!(
+            "The account database deployment lock was lost during startup."
+        ),
+    }
     info!("Initialization completed.");
 
     Ok((state, log_system, deployment_lock))

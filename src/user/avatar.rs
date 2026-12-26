@@ -171,6 +171,9 @@ async fn process_avatar_field(
         .avatars_directory
         .join(format!("{}.backup", Uuid::now_v7()));
     let mut transaction = state.pool.begin().await.map_err(upload_retry_error)?;
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction)
+        .await
+        .map_err(upload_retry_error)?;
     // Serialize replacements so concurrent uploads cannot delete each other's new avatar.
     let previous_avatar = sqlx::query("SELECT avatar FROM users WHERE id = $1 FOR UPDATE")
         .bind(auth_user.user_id)

@@ -725,6 +725,10 @@ pub(crate) async fn cleanup_expired_authentication_records(state: ServerState) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
     loop {
         interval.tick().await;
+        if state.deployment_lock_health.is_lost() {
+            tracing::warn!("Authentication cleanup stopped after deployment ownership loss.");
+            break;
+        }
         if let Err(error) = session::cleanup(&state).await {
             tracing::warn!("Authentication cleanup failed: {error}.");
         }

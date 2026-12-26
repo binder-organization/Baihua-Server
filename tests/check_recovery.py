@@ -27,8 +27,10 @@ def database_snapshot(service):
 
 def database_archive(service, archive, restore):
     command = (
-        'pg_restore --exit-on-error --no-owner -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
-        if restore else 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc'
+        'PGPASSWORD="$BAIHUA_DB_PASSWORD" pg_restore --exit-on-error --no-owner '
+        '-U "$BAIHUA_DB_ROLE" -d "$POSTGRES_DB"'
+        if restore else
+        'PGPASSWORD="$BAIHUA_DB_PASSWORD" pg_dump -U "$BAIHUA_DB_ROLE" -d "$POSTGRES_DB" -Fc'
     )
     with archive.open("rb" if restore else "xb") as stream:
         subprocess.run(

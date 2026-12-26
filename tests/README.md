@@ -10,12 +10,18 @@
 | `python3 tests/run_tests.py --test tests/test_rooms.py` | Partial selection by file or pytest node. Repeat `--test` to add paths. |
 | `python3 tests/run_tests.py --verify-rewrap` | Local service, disposable PostgreSQL, Transit fixture, relay, full integration suite and offline maintenance. |
 | `python3 tests/run_tests.py --docker` | Container service with the production image. The local relay and Transit fixtures are unavailable. |
+| `python3 tests/check_database_roles.py` | Disposable standard database: application role privileges, ownership and migration revalidation after restart. |
+| `python3 tests/check_deployment_lock.py` | Disposable local stack: deployment lock loss, takeover fencing and maintenance exclusion. |
 
 Use Python 3.10 or later with the dependencies in `tests/requirements.txt`. The workflow uses Python 3.12 with `tests/constraints-python312.txt`. Update the constraints with the dependency set used in a reviewed run. The local relay needs an OpenSSL build with the algorithms used by the policy fixture.
 
 The runner checks Rust formatting and linting by default. The workflow performs those checks in a separate job. A partial selection never substitutes for full validation. Both integration jobs use separate disposable Compose projects. Tests that share a service also share limits, storage state and failure controls. Keep those cases sequential within each service.
 
 After building the current server image, run `python3 tests/check_security_startup.py` to verify configuration failures and rejection of unmarked or mismatched file volumes. The check keeps a sample file in the disposable volume and verifies that every rejected start leaves it intact. The deployment checks use separate temporary projects.
+
+The browser-session tests use `https://browser.example.test` from `BAIHUA_ALLOWED_ORIGINS`, which the runner sets for every stack. They cover browser login, refresh, cookie clearing, conflicting credentials, WebSocket origin checks and native clients without an `Origin` header.
+
+`python3 tests/check_database_roles.py` starts an isolated standard database and server, confirms the application role has no administrative privileges, role memberships or inherited privileges, and checks that it cannot create roles or databases. It also restarts the server to confirm the baseline migration checksums still validate. `python3 tests/check_deployment_lock.py` terminates only the deployment lock connection, observes the server exit, restarts it, checks that a stale ownership token cannot write, verifies takeover waits for an ownership-check transaction, and confirms an operator-held maintenance lock excludes startup.
 
 Run `python3 tests/check_recovery.py` to rehearse a fresh installation, backup, restoration into a second isolated PostgreSQL project and rollback to the original deployment. The check uses a local server, the test mail service and the same local Transit fixture for both deployments. It compares wrapped keys, checks login and avatar bytes, reads ordinary and managed attachments, and verifies that missing or truncated files prevent cleanup. It also checks that a room created on the restored copy is absent after rollback. The fixture requires no production credentials or data.
 

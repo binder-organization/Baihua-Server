@@ -5,6 +5,7 @@ import argparse
 import base64
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -21,6 +22,15 @@ def execute(command, environment):
     if result.returncode:
         raise RuntimeError(result.stdout + result.stderr)
     return result.stdout
+
+
+def database_sql(command, environment, sql):
+    return subprocess.run(
+        [*command, "exec", "-T", "database", "sh", "-c",
+         'PGPASSWORD="$BAIHUA_DB_PASSWORD" psql -v ON_ERROR_STOP=1 '
+         '-U "$BAIHUA_DB_ROLE" -d "$POSTGRES_DB" -qAt -c ' + shlex.quote(sql)],
+        cwd=PROJECT_ROOT, env=environment, capture_output=True, text=True, timeout=300,
+    )
 
 
 def certificates(directory, environment, algorithm="ML-DSA-44"):
@@ -145,6 +155,22 @@ def verify_deployment(mode, fixture):
             if selected != ["database"]:
                 raise RuntimeError(f"Unexpected default services: {selected}")
         execute([*command, "up", "-d", "--no-build", "--wait", "--wait-timeout", "120"], environment)
+        role = database_sql(
+            command, environment,
+            "SELECT current_user, rolsuper, rolcreatedb, rolcreaterole, rolreplication, "
+            "rolbypassrls, rolinherit FROM pg_roles WHERE rolname = current_user",
+        )
+        fields = role.stdout.strip().split("|")
+        expected_role = "baihua_relay" if mode == "relay" else environment["POSTGRES_USER"]
+        if role.returncode or len(fields) != 7 or fields[0] != expected_role:
+            raise RuntimeError(f"Could not verify the application role: {role.stdout}{role.stderr}")
+        if fields[1:] != ["f"] * 6:
+            raise RuntimeError(f"The application role has unexpected privileges: {fields}.")
+        for statement in ("CREATE ROLE baihua_deployment_probe NOLOGIN",
+                          "CREATE DATABASE baihua_deployment_probe"):
+            probe = database_sql(command, environment, statement)
+            if probe.returncode == 0 or "permission denied" not in probe.stdout + probe.stderr:
+                raise RuntimeError(f"The application role ran a privileged statement: {statement}")
         if mode != "relay":
             with requests.Session() as client:
                 client.trust_env = False

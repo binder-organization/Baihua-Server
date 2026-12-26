@@ -29,6 +29,8 @@ services:
     environment:
       BAIHUA_ENV: production
       BAIHUA_DIR: /app/.baihua
+      BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION: "true"
+      BAIHUA_ALLOWED_ORIGINS: ${BAIHUA_ALLOWED_ORIGINS:-}
       BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT: "true"
       BAIHUA_REQUIRE_POST_QUANTUM_TRANSPORT: "true"
       BAIHUA_PROXY_SOCKET: /run/baihua-origin/application.sock

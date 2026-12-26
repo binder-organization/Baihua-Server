@@ -486,6 +486,7 @@ pub async fn upload_file(
         return Err(error.into());
     }
     let file_path = state.files_directory.join(&storage_hash);
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
     let target_exists = match tokio::fs::try_exists(&file_path).await {
         Ok(target_exists) => target_exists,
         Err(error) => {
@@ -1136,6 +1137,8 @@ pub(crate) async fn delete_unreferenced_files(
         if reference_count != Some(0) {
             continue;
         }
+        crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction)
+            .await?;
         match tokio::fs::remove_file(state.files_directory.join(hash.trim())).await {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -1575,6 +1578,7 @@ async fn remove_newly_saved_file_if_unreferenced(
             .bind(content_hash)
             .fetch_one(&mut *transaction)
             .await?;
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
     if !stored_file_exists {
         remove_file_if_exists(file_path).await;
     }

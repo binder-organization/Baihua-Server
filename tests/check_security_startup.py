@@ -17,6 +17,15 @@ def run():
         previous_file.write_bytes(b"unrelated storage")
         scenarios = (
             ("short token secret", {"BAIHUA_SESSION_RETRY_ENCRYPTION_KEY": "a"}, "32 hexadecimal bytes"),
+            ("empty application password", {"POSTGRES_PASSWORD": ""},
+             "application database password cannot be empty"),
+            ("bootstrap account as application role", {"POSTGRES_USER": "postgres"},
+             "cannot be the bootstrap administrator"),
+            ("plaintext browser origin", {"BAIHUA_ALLOWED_ORIGINS": "http://localhost:8080"},
+             "must use the https scheme"),
+            ("browser origin with a path",
+             {"BAIHUA_ALLOWED_ORIGINS": "https://chat.example.test/path"},
+             "must contain an exact scheme"),
             ("automatic DB fallback", {"POSTGRES_TRANSPORT_SECURITY": "prefer"},
              "DB transport security must be"),
             ("encrypted DB required", {"POSTGRES_TRANSPORT_SECURITY": "require"},
