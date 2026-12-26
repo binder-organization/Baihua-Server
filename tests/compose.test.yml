@@ -43,6 +43,10 @@ services:
     profiles:
       - container
     image: ${BAIHUA_TEST_SERVER_IMAGE:-baihua-server-integration:latest}
+    healthcheck:
+      interval: 2s
+      timeout: 3s
+      retries: 30
     build:
       context: ..
       dockerfile: Dockerfile

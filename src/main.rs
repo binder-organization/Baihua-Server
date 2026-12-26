@@ -12,6 +12,10 @@ mod server;
 mod user;
 mod websocket;
 
+#[cfg(test)]
+#[path = "../tests/unit/rules.rs"]
+mod rule_tests;
+
 use anyhow::Result;
 use infrastructure::config::ServerConfiguration;
 use infrastructure::environment::Environment;

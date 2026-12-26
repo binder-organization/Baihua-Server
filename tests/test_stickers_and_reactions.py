@@ -2,9 +2,10 @@ import base64
 from contextlib import closing
 
 from conftest import accept_room_invitations
-from test_chat import _recv_until, _register_and_login, _ws_connect
-from test_files import authorization, stored_reference_count
-from test_message_quotes import get_messages, send_message
+from chat_client import _recv_until, _register_and_login, _ws_connect
+from chat_client import authorization
+from database_support import stored_reference_count
+from chat_client import get_messages, send_message
 
 
 IMAGE = base64.b64decode(
@@ -143,3 +144,43 @@ class TestStickersAndReactions:
             )
             assert invalid.status_code == 400, invalid.text
             assert session.delete(f"{chat}/stickers/{saved_emoji_id}", headers=reader_headers).status_code == 200
+
+    def test_repeated_removal_preserves_another_members_reaction(self, session, base_url):
+        author, _ = _register_and_login(session, base_url, prefix="reactionauthor")
+        member, user = _register_and_login(session, base_url, prefix="reactionmember")
+        rooms = f"{base_url}/api/v1/chat/rooms"
+        created = session.post(rooms, headers=authorization(author), json={
+            "name": "Independent reactions", "usernames": [user["username"]],
+        })
+        assert created.status_code == 201
+        room = created.json()["data"]
+        accept_room_invitations(session, base_url, room["invitations"])
+        with closing(_ws_connect(base_url.replace("http", "ws"), author)) as connection:
+            _recv_until(connection, "connected")
+            message = send_message(connection, room["id"])
+        endpoint = f"{rooms}/{room['id']}"
+        reactions = f"{endpoint}/messages/{message['id']}/reactions"
+        for token, count in ((author, 1), (member, 2), (member, 2)):
+            response = session.put(reactions, headers=authorization(token), json={"emoji": "😀"})
+            assert response.status_code == 200
+            assert response.json()["data"]["count"] == count
+        for _ in range(2):
+            response = session.delete(reactions, headers=authorization(member), json={"emoji": "😀"})
+            assert response.status_code == 200
+            assert response.json()["data"]["count"] == 1
+        for token in (author, member):
+            stored, = get_messages(session, endpoint, token, message_id=message["id"])
+            assert stored["reactions"] == [{"emoji": "😀", "count": 1, "reacted_by_me": token == author}]
+
+    def test_invalid_upload_does_not_modify_library(self, session, base_url):
+        token, _ = _register_and_login(session, base_url, prefix="stickerinvalid")
+        endpoint = f"{base_url}/api/v1/chat/stickers"
+        headers = authorization(token)
+        before = session.get(endpoint, headers=headers)
+        assert before.status_code == 200
+        invalid = session.post(endpoint, headers=headers, data=b"<svg/>")
+        assert invalid.status_code == 400
+        assert invalid.json()["data"] is None
+        after = session.get(endpoint, headers=headers)
+        assert after.status_code == 200
+        assert after.json()["data"] == before.json()["data"]

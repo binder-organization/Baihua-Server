@@ -5,7 +5,7 @@ import uuid
 import bcrypt
 import pytest
 
-from test_email_verification import database_connection
+from database_support import database_connection
 from conftest import confirm_password_change, open_verification_link
 
 
@@ -191,6 +191,6 @@ class TestPasswordSecurity:
         link = mail_capture.wait_for_link(f"{username}@example.test", count=2, endpoint="confirm-password-change")
         token = parse_qs(urlsplit(link).query)["token"][0]
         with ThreadPoolExecutor(max_workers=2) as executor:
-            confirmations = list(executor.map(lambda _: requests.post(f"{base_url}/api/v1/user/confirm-password-change", json={"token": token}), range(2)))
+            confirmations = list(executor.map(lambda _: requests.post(f"{base_url}/api/v1/user/confirm-password-change", json={"token": token}, timeout=15), range(2)))
         assert sorted(response.status_code for response in confirmations) == [200, 400]
         assert session.post(f"{base_url}/api/v1/user/login", json={"username": username, "password": "new-long-test-password"}).status_code == 200

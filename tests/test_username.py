@@ -8,8 +8,9 @@ import pytest
 import requests
 import websocket
 
-from test_chat import _register_and_login
-from test_email_verification import database_connection
+from chat_client import _register_and_login, _recv_until
+import time
+from database_support import database_connection
 
 
 def authorization(token):
@@ -44,7 +45,7 @@ class TestUsername:
         username = f"case-{uuid.uuid4().hex[:12]}"
         payload = {"username": username.upper(), "email": f"{username}@example.test", "password": "Baihua-test-password!"}
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
-            responses = list(executor.map(lambda _: requests.post(f"{base_url}/api/v1/user/register", json=payload), range(2)))
+            responses = list(executor.map(lambda _: requests.post(f"{base_url}/api/v1/user/register", json=payload, timeout=15), range(2)))
         assert sorted(response.status_code for response in responses) == [201, 400]
         for response in responses:
             if response.status_code == 201:
@@ -68,18 +69,20 @@ class TestUsername:
         try:
             assert json.loads(socket.recv())["data"]["username"] == user["username"]
             socket.send(json.dumps({"type": "send_message", "data": {"room_id": room_identifier, "content": "Before rename"}}))
-            while json.loads(socket.recv())["type"] != "message_sent":
-                pass
+            _recv_until(socket, "message_sent", timeout=5)
             username = f"renamed-{uuid.uuid4().hex[:12]}"
             rejected = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(token), json={"username": username, "password": "incorrect"})
             assert rejected.status_code == 401
             changed = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(token), json={"username": username.upper(), "password": "Baihua-test-password!"})
             assert changed.status_code == 200, changed.text
             assert changed.json()["data"]["username"] == username
-            while True:
-                frame = socket.recv()
-                if not frame:
+            deadline = time.monotonic() + 5
+            while (remaining := deadline - time.monotonic()) > 0:
+                socket.settimeout(remaining)
+                if not socket.recv():
                     break
+            else:
+                pytest.fail("Renamed account connection did not close.")
         finally:
             socket.close()
         assert session.get(f"{base_url}/api/v1/user/{username}", headers=authorization(token)).status_code == 401
@@ -101,9 +104,9 @@ class TestUsername:
         assert history.json()["data"]["messages"][0]["sender_username"] == username
         with database_connection() as connection:
             with connection.cursor() as cursor:
-                cursor.execute("UPDATE users SET username_changed_at = now() - interval '30 days' WHERE username = %s", (username,))
+                cursor.execute("UPDATE users SET username_changed_at = now() - interval '31 days' WHERE username = %s", (username,))
         reuse = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(new_token), json={"username": user["username"], "password": "Baihua-test-password!"})
-        assert reuse.status_code == 400
+        assert reuse.status_code == 400, reuse.text
         deleted = session.delete(f"{base_url}/api/v1/user/me", headers=authorization(new_token), json={"password": "Baihua-test-password!"})
         assert deleted.status_code == 200
         for retired in (username, user["username"]):
@@ -117,7 +120,7 @@ class TestUsername:
 
         def rename(token):
             return requests.patch(
-                f"{base_url}/api/v1/user/me/username",
+                f"{base_url}/api/v1/user/me/username", timeout=15,
                 headers=authorization(token),
                 json={"username": username, "password": "Baihua-test-password!"},
             )

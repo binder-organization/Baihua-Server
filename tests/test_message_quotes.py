@@ -3,24 +3,10 @@ import json
 from contextlib import closing
 
 from conftest import accept_room_invitations
-from test_chat import _recv_until, _register_and_login, _ws_connect
-from test_files import authorization, execute_statement
-
-
-def send_message(connection, room_id, quote=None, *, content="Reply", expected="message_sent"):
-    data = {"room_id": room_id, "content": content}
-    if quote is not None:
-        data["quote"] = quote
-    connection.send(json.dumps({"type": "send_message", "data": data}))
-    return _recv_until(connection, expected)["data"]
-
-
-def get_messages(session, room_url, token, **parameters):
-    response = session.get(
-        f"{room_url}/messages", params=parameters, headers=authorization(token)
-    )
-    assert response.status_code == 200, response.text
-    return response.json()["data"]["messages"]
+from chat_client import _recv_until, _register_and_login, _ws_connect
+from chat_client import authorization
+from database_support import execute_statement
+from chat_client import get_messages, send_message
 
 
 class TestMessageQuotes:

@@ -1,120 +1,34 @@
 import json
-import time
 import uuid
 
 import pytest
 import requests
-import websocket
 
 from conftest import accept_room_invitations
+from chat_client import (
+    _recv, _recv_until, _register_and_login, _register_user, _unique, _ws_connect,
+)
 
-
-# ── helpers (module-level, mirroring test_chat.py style) ──────────────
-
-def _unique(name: str) -> str:
-    """Generate a unique username/email to avoid cross-run conflicts."""
-    suffix = uuid.uuid4().hex[:8]
-    name = name.replace("_", "-").lower()
-    return f"{name}-{suffix}"
-
-
-def _register_user(
-    session: requests.Session, base_url: str, *, prefix: str = "grpuser"
-) -> dict:
-    """Register a user with a unique name and return the user data dict."""
-    uname = _unique(prefix)
-    resp = session.post(
-        f"{base_url}/api/v1/user/register",
-        json={
-            "username": uname,
-            "email": f"{uname}@example.com",
-            "password": "Baihua-test-password!",
-        },
-    )
-    assert resp.status_code == 201, resp.text
-    return resp.json()["data"]["user"]
-
-
-def _register_and_login(
-    session: requests.Session, base_url: str, *, prefix: str = "grpuser"
-) -> tuple[str, dict]:
-    """Register + login a unique user.  Returns (token, user_data)."""
-    user = _register_user(session, base_url, prefix=prefix)
-    login_resp = session.post(
-        f"{base_url}/api/v1/user/login",
-        json={"username": user["username"], "password": "Baihua-test-password!"},
-    )
-    assert login_resp.status_code == 200, login_resp.text
-    body = login_resp.json()
-    assert body["code"] == "SUCCESS"
-    return body["data"]["token"], user
-
-
-# ── WebSocket helpers ──────────────────────────────────────────────
-
-def _ws_connect(ws_base: str, token: str, timeout: int = 10) -> websocket.WebSocket:
-    """Create a WebSocket connection with access token in Authorization header."""
-    return websocket.create_connection(
-        f"{ws_base}/websocket",
-        suppress_origin=True,
-        header={"authorization": f"Bearer {token}"},
-        timeout=timeout,
-    )
-
-
-def _recv(ws: websocket.WebSocket, timeout: int = 10) -> dict:
-    """Receive one WebSocket message, parse JSON, with timeout."""
-    ws.settimeout(timeout)
-    raw = ws.recv()
-    return json.loads(raw)
-
-
-def _recv_until(
-    ws: websocket.WebSocket, expected_type: str, timeout: int = 10
-) -> dict:
-    """Consume messages until one of the expected type arrives. Skips others."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            break
-        ws.settimeout(remaining)
-        try:
-            raw = ws.recv()
-            msg = json.loads(raw)
-            if msg["type"] == expected_type:
-                return msg
-        except websocket.WebSocketTimeoutException:
-            break
-    pytest.fail(f"Did not receive '{expected_type}' within {timeout}s")
-
-
-# ── shared state (class-level, survives across test methods) ──────────
-
-class _State:
-    """Mutable bag so class-level attributes are easily reassignable."""
-
-
-# ── tests ─────────────────────────────────────────────────────────────
 
 class TestGroupChat:
     """15 scenarios for the /api/v1/chat group room feature."""
 
-    @pytest.fixture(autouse=True)
-    def _prepare_group_room(self, request, session: requests.Session, base_url: str):
-        if request.node.name in {
-            "test_g1_create_group_room",
-            "test_g15_adjacent_surface_regression",
-        }:
-            return
+    @pytest.fixture
+    def group_room(self, session, base_url):
+        self.create_group(session, base_url, include_third_member=True)
 
+    @pytest.fixture
+    def two_member_group(self, session, base_url):
+        self.create_group(session, base_url, include_third_member=False)
+
+    def create_group(self, session, base_url, *, include_third_member):
         self.user_b = _register_user(session, base_url, prefix="grproomb")
-        self.user_c = _register_user(session, base_url, prefix="grproomc")
         self.token_admin, self.user_admin = _register_and_login(
             session, base_url, prefix="grprooma"
         )
         usernames = [self.user_b["username"]]
-        if request.node.name != "test_g12_group_in_room_list":
+        if include_third_member:
+            self.user_c = _register_user(session, base_url, prefix="grproomc")
             usernames.append(self.user_c["username"])
         response = session.post(
             f"{base_url}/api/v1/chat/rooms",
@@ -125,19 +39,16 @@ class TestGroupChat:
         self.room_id = response.json()["data"]["id"]
         accept_room_invitations(session, base_url, response.json()["data"]["invitations"])
 
-        if request.node.name in {
-            "test_g6_list_members",
-            "test_g7_get_room_detail",
-            "test_g9_admin_kick",
-        }:
-            self.user_d = _register_user(session, base_url, prefix="grproomd")
-            response = session.post(
-                f"{base_url}/api/v1/chat/rooms/{self.room_id}/members",
-                json={"usernames": [self.user_d["username"]]},
-                headers=self._auth(self.token_admin),
-            )
-            assert response.status_code == 201, response.text
-            accept_room_invitations(session, base_url, response.json()["data"]["invitations"])
+    @pytest.fixture
+    def expanded_group(self, group_room, session, base_url):
+        self.user_d = _register_user(session, base_url, prefix="grproomd")
+        response = session.post(
+            f"{base_url}/api/v1/chat/rooms/{self.room_id}/members",
+            json={"usernames": [self.user_d["username"]]},
+            headers=self._auth(self.token_admin),
+        )
+        assert response.status_code == 201, response.text
+        accept_room_invitations(session, base_url, response.json()["data"]["invitations"])
 
     @staticmethod
     def _auth(token: str) -> dict:
@@ -201,6 +112,7 @@ class TestGroupChat:
 
     # ── G2 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g2_duplicate_username_rejected(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -221,6 +133,7 @@ class TestGroupChat:
 
     # ── G3 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g3_group_room_validation(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -264,6 +177,7 @@ class TestGroupChat:
 
     # ── G4 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g4_add_members(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -288,6 +202,7 @@ class TestGroupChat:
 
     # ── G5 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g5_non_admin_cannot_add_members(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -313,6 +228,7 @@ class TestGroupChat:
 
     # ── G6 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("expanded_group")
     def test_g6_list_members(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -347,6 +263,7 @@ class TestGroupChat:
 
     # ── G7 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("expanded_group")
     def test_g7_get_room_detail(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -378,6 +295,7 @@ class TestGroupChat:
 
     # ── G8 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g8_self_leave(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -418,6 +336,7 @@ class TestGroupChat:
 
     # ── G9 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("expanded_group")
     def test_g9_admin_kick(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -446,6 +365,7 @@ class TestGroupChat:
 
     # ── G10 ───────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g10_non_member_access_denied(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -483,6 +403,7 @@ class TestGroupChat:
 
     # ── G11 ───────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g11_send_message_in_group(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -512,13 +433,14 @@ class TestGroupChat:
 
     # ── G12 ───────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("two_member_group")
     def test_g12_group_in_room_list(
         self, session: requests.Session, base_url: str
     ) -> None:
         """G12 – Group room appears in authenticated user's room list.
 
         Verify history visibility, name matches, member_count correct
-        (2 remaining after G8 leave + G9 kick)."""
+        for a two-member group."""
         resp = session.get(
             f"{base_url}/api/v1/chat/rooms",
             headers=self._auth(self.token_admin),
@@ -536,6 +458,7 @@ class TestGroupChat:
 
     # ── G13 ───────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g13_target_user_not_found(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -553,6 +476,7 @@ class TestGroupChat:
 
     # ── G14 ───────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("group_room")
     def test_g14_cannot_add_self_as_member(
         self, session: requests.Session, base_url: str
     ) -> None:

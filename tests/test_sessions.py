@@ -5,11 +5,12 @@ import uuid
 from contextlib import closing
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 import websocket
 
 from conftest import open_verification_link
-from test_chat import _recv_until, _ws_connect
-from test_email_verification import database_connection
+from chat_client import _recv_until, _ws_connect
+from database_support import database_connection
 
 
 PASSWORD = "Baihua-session-test-password!"
@@ -49,6 +50,7 @@ def sessions(client, base_url, login_result):
 
 
 class TestIndependentSessions:
+    @pytest.mark.smoke
     def test_independent_session_and_websocket_revocation(self, session, base_url):
         username = register(session, base_url)
         laptop = login(session, base_url, username, "Laptop")

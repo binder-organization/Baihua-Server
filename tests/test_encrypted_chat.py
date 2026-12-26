@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import requests
 
-from test_chat import _register_and_login
+from chat_client import _register_and_login
 
 
 def token():
@@ -133,12 +133,12 @@ class EncryptedChatTest:
         payload = tmp_path / "payload"
         signature = tmp_path / "signature"
         openssl = os.environ.get("BAIHUA_TEST_OPENSSL_BINARY", "openssl")
-        subprocess.run([openssl, "genpkey", "-algorithm", "ML-DSA-65", "-out", str(key)], check=True)
-        subprocess.run([openssl, "pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(public)], check=True)
+        subprocess.run([openssl, "genpkey", "-algorithm", "ML-DSA-65", "-out", str(key)], check=True, timeout=60)
+        subprocess.run([openssl, "pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(public)], check=True, timeout=60)
         kem_key = tmp_path / "kem.pem"
         kem_public = tmp_path / "kem.der"
-        subprocess.run([openssl, "genpkey", "-algorithm", "ML-KEM-768", "-out", str(kem_key)], check=True)
-        subprocess.run([openssl, "pkey", "-in", str(kem_key), "-pubout", "-outform", "DER", "-out", str(kem_public)], check=True)
+        subprocess.run([openssl, "genpkey", "-algorithm", "ML-KEM-768", "-out", str(kem_key)], check=True, timeout=60)
+        subprocess.run([openssl, "pkey", "-in", str(kem_key), "-pubout", "-outform", "DER", "-out", str(kem_public)], check=True, timeout=60)
         bundle = {
             "protocol_version": 1, "suite": "test-suite",
             "identity_key": base64.b64encode(public.read_bytes()[-1952:]).decode(),
@@ -149,7 +149,7 @@ class EncryptedChatTest:
         payload.write_text(json.dumps(["baihua-relay-invitation-v1", target["send_address"], invitation_address,
             bundle["protocol_version"], bundle["suite"], bundle["identity_key"], bundle["classical_public_key"],
             bundle["encapsulation_public_key"], bundle["credential_envelope"]], separators=(",", ":")))
-        subprocess.run([openssl,"pkeyutl","-sign","-inkey",str(key),"-rawin","-in",str(payload),"-out",str(signature)],check=True)
+        subprocess.run([openssl,"pkeyutl","-sign","-inkey",str(key),"-rawin","-in",str(payload),"-out",str(signature)],check=True, timeout=60)
         bundle["signature"] = base64.b64encode(signature.read_bytes()).decode()
         endpoint = f"{relay_url}/manage/{target['manage_address']}/invitations"
         request = {"invitation_address":invitation_address,"invitation_credential":invitation_secret,
@@ -178,11 +178,11 @@ class EncryptedChatTest:
         assert receive(relay_url,target).status_code == 401
         assert receive(relay_url,replacements).status_code == 200
 
-    def test_managed_upgrade_and_private_downgrade_consent(self, session, base_url):
+    def test_managed_upgrade_and_downgrade_consent(self, session, base_url):
         from contextlib import closing
         from pathlib import Path
-        from test_chat import _ws_connect, _recv_until
-        from test_message_quotes import send_message, get_messages
+        from chat_client import _ws_connect, _recv_until
+        from chat_client import send_message, get_messages
 
         if not os.environ.get("BAIHUA_TEST_VAULT_FAILURE"):
             pytest.skip("Requires local Transit fixture.")

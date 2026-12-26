@@ -50,9 +50,19 @@ def certificates(directory, environment, algorithm="ML-DSA-44"):
 
 def check_deployment(mode):
     fixture = TestRun(container_mode=True)
+    try:
+        verify_deployment(mode, fixture)
+    finally:
+        fixture.cleanup()
+
+
+def verify_deployment(mode, fixture):
     project = fixture.project_name + "-deployment"
     environment = fixture.environment.copy()
-    encrypted_port, greeting_port = choose_port(), choose_port()
+    encrypted_port = choose_port()
+    greeting_port = choose_port()
+    while greeting_port == encrypted_port:
+        greeting_port = choose_port()
     environment.update({
         "BAIHUA_DOMAIN": "localhost",
         "BAIHUA_TRUSTED_PROXY_SECRET": os.urandom(32).hex(),
@@ -209,10 +219,7 @@ def check_deployment(mode):
         print(execute([*command, "logs", "--no-color", "--tail", "50"], environment), file=sys.stderr)
         raise
     finally:
-        try:
-            execute([*command, "down", "-v", "--remove-orphans"], environment)
-        finally:
-            fixture.cleanup()
+        execute([*command, "down", "-v", "--remove-orphans"], environment)
 
 
 if __name__ == "__main__":

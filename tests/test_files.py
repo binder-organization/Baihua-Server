@@ -9,55 +9,16 @@ import uuid
 from pathlib import Path
 
 import requests
-import psycopg2
+from database_support import execute_statement, stored_reference_count
+from chat_client import authorization
 
 from conftest import accept_room_invitations
-from test_chat import _register_and_login
-
-
-def authorization(token):
-    return {"Authorization": f"Bearer {token}"}
-
-
-def stored_reference_count(content_hash):
-    connection = psycopg2.connect(
-        host=os.environ["POSTGRES_HOST"],
-        port=os.environ["POSTGRES_PORT"],
-        dbname=os.environ["POSTGRES_DB"],
-        user=os.environ["POSTGRES_USER"],
-        password=os.environ["POSTGRES_PASSWORD"],
-    )
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute(
-                "SELECT reference_count FROM stored_files WHERE content_hash = %s",
-                (content_hash,),
-            )
-            row = cursor.fetchone()
-            return None if row is None else row[0]
-    finally:
-        connection.close()
+from chat_client import _register_and_login
 
 
 def upload_temporary_files():
     upload_directory = Path(os.environ["BAIHUA_TEST_FILES_DIRECTORY"]) / "uploads"
     return list(upload_directory.glob("*.part"))
-
-
-def execute_statement(statement, parameters):
-    connection = psycopg2.connect(
-        host=os.environ["POSTGRES_HOST"],
-        port=os.environ["POSTGRES_PORT"],
-        dbname=os.environ["POSTGRES_DB"],
-        user=os.environ["POSTGRES_USER"],
-        password=os.environ["POSTGRES_PASSWORD"],
-    )
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute(statement, parameters)
-        connection.commit()
-    finally:
-        connection.close()
 
 
 class TestFileChat:

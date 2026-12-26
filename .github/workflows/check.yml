@@ -1,5 +1,5 @@
 name: commit validation
-run-name: Validate commit ${{ github.event.pull_request.head.sha || github.sha }}
+run-name: Validate commit ${{ github.sha }}
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: commit-validation-${{ github.event.pull_request.head.sha || github.sha }}
+  group: commit-validation-${{ github.sha }}
   cancel-in-progress: false
   queue: max
 
@@ -27,19 +27,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
+          ref: ${{ github.sha }}
+          fetch-depth: 2
           persist-credentials: false
       - name: find completed validation for this commit
         id: previous
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          COMMIT_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+          COMMIT_REVISION: ${{ github.sha }}
           CURRENT_RUN: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          if [ "$RUN_ATTEMPT" != 1 ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$RUN_ATTEMPT" != 1 ]; then
             echo "run_validation=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -53,21 +53,18 @@ jobs:
           for equivalent_revision in $equivalent_revisions; do
             completed_runs=$(gh api --paginate --method GET \
               "repos/$REPOSITORY/actions/workflows/check.yml/runs" \
-              -f head_sha="$equivalent_revision" -f status=completed -f per_page=100 \
-              --jq '.workflow_runs[] | select(.name == "commit validation") | .id')
+              -f event=push -f created=">=$(date -u -d '24 hours ago' +%FT%TZ)" -f head_sha="$equivalent_revision" -f status=completed -f per_page=100 \
+              --jq '.workflow_runs[] | select(.name == "commit validation" and .conclusion == "success") | .id')
             for previous_run in $completed_runs; do
               if [ "$previous_run" = "$CURRENT_RUN" ]; then
                 continue
               fi
-              completed_validation=$(gh api --paginate \
+              completed_validation=$(gh api \
                 "repos/$REPOSITORY/actions/runs/$previous_run/jobs?per_page=100" \
-                --jq '.jobs[] | select(.name == "record completed validation" and (.conclusion == "success" or .conclusion == "failure")) | .conclusion')
-              if [ -n "$completed_validation" ]; then
-                echo "Reusing completed validation from run $previous_run: $completed_validation."
-                if [ "$completed_validation" = failure ]; then
-                  echo "The previous validation failed. Re-run that workflow explicitly to retry." >&2
-                  exit 1
-                fi
+                --jq '[.jobs[] | select(.conclusion == "success") | .name] as $passed |
+                  (["check", "integration", "local-integration", "dependency-audit", "record completed validation", "validation"] - $passed | length) == 0')
+              if [ "$completed_validation" = true ]; then
+                echo "Reusing full validation from run $previous_run for tree $current_tree." >> "$GITHUB_STEP_SUMMARY"
                 echo "run_validation=false" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
@@ -82,8 +79,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: validate test runner contracts
+        run: python3 tests/check_runner.py
 
       - name: install rust toolchain
         run: |
@@ -114,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: set up Docker Buildx
@@ -132,28 +132,59 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            tests/constraints-python312.txt
+            tests/requirements.txt
 
       - name: install python dependencies
-        run: pip install -r tests/requirements.txt
+        run: python3 -m pip install -c tests/constraints-python312.txt -r tests/requirements.txt
 
-      - name: integration tests
+      - name: run container tests alongside deployment and startup checks
+        shell: bash
         env:
           BAIHUA_TEST_PREBUILT_IMAGE: "1"
-        run: python3 tests/run_tests.py --docker --skip-checks
-
-      - name: build deployment entry image
-        run: docker build --target strict -t baihua-entry-integration:latest deploy/nginx
-
-      - name: build standard entry image
-        run: docker build --target standard -t baihua-standard-entry-integration:latest deploy/nginx
-
-      - name: deployment checks
-        env:
           BAIHUA_TEST_OPENSSL_BINARY: ${{ github.workspace }}/tests/openssl_container.sh
-        run: python3 tests/check_deployments.py
+        run: |
+          measure() {
+            local stage="$1" started="$SECONDS" result=0
+            shift
+            "$@" || result=$?
+            echo "$stage took $((SECONDS - started)) seconds, exit $result" >> "$GITHUB_STEP_SUMMARY"
+            return "$result"
+          }
+          measure integration python3 tests/run_tests.py --docker --skip-checks &
+          integration_process=$!
+          (
+            set -e
+            measure strict docker build --target strict -t baihua-entry-integration:latest deploy/nginx
+            measure standard docker build --target standard -t baihua-standard-entry-integration:latest deploy/nginx
+            measure deployment python3 tests/check_deployments.py
+            measure startup python3 tests/check_security_startup.py
+          ) &
+          deployment_process=$!
+          integration_result=0
+          deployment_result=0
+          wait "$integration_process" || integration_result=$?
+          wait "$deployment_process" || deployment_result=$?
+          echo "Container tests exited with $integration_result, deployment checks with $deployment_result."
+          test "$integration_result" = 0
+          test "$deployment_result" = 0
+      - name: summarize integration results
+        if: always()
+        run: python3 tests/summarize_reports.py tests/logs/reports >> "$GITHUB_STEP_SUMMARY"
 
-      - name: security startup rejection tests
-        run: python3 tests/check_security_startup.py
+      - name: retain sanitized test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-results-${{ github.run_attempt }}
+          path: |
+            tests/logs/reports/*/results.xml
+            tests/logs/reports/*/results.json
+            tests/logs/reports/*/stages.json
+          if-no-files-found: error
+          retention-days: 14
 
   local-integration:
     needs: prepare
@@ -163,11 +194,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            tests/constraints-python312.txt
+            tests/requirements.txt
       - name: install Rust toolchain
         run: rustup toolchain install 1.88.0 --profile minimal && rustup default 1.88.0
       - uses: Swatinem/rust-cache@v2
@@ -176,13 +211,28 @@ jobs:
       - name: build entry image
         run: docker build --target strict -t baihua-entry-integration:latest deploy/nginx
       - name: install Python dependencies
-        run: pip install -r tests/requirements.txt
+        run: python3 -m pip install -c tests/constraints-python312.txt -r tests/requirements.txt
       - name: managed encryption and anonymous relay tests
         env:
           BAIHUA_TEST_OPENSSL_BINARY: ${{ github.workspace }}/tests/openssl_container.sh
         run: python3 tests/run_tests.py --skip-checks --verify-rewrap
       - name: public greeting transport
         run: python3 tests/check_greet_transport.py "$(hostname -I | awk '{print $1}')"
+      - name: summarize integration results
+        if: always()
+        run: python3 tests/summarize_reports.py tests/logs/reports >> "$GITHUB_STEP_SUMMARY"
+
+      - name: retain sanitized test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-results-${{ github.run_attempt }}
+          path: |
+            tests/logs/reports/*/results.xml
+            tests/logs/reports/*/results.json
+            tests/logs/reports/*/stages.json
+          if-no-files-found: error
+          retention-days: 14
 
   dependency-audit:
     needs: prepare
@@ -191,7 +241,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: install prebuilt cargo-audit
         uses: taiki-e/install-action@v2
@@ -247,11 +297,12 @@ jobs:
         env:
           PREPARATION_RESULT: ${{ needs.prepare.result }}
           VALIDATION_RESULT: ${{ needs.record-completed-validation.result }}
+          EVENT_NAME: ${{ github.event_name }}
           DEPENDENCY_REVIEW_RESULT: ${{ needs.dependency-review.result }}
         run: |
           test "$PREPARATION_RESULT" = success
           test "$VALIDATION_RESULT" = success
-          case "$DEPENDENCY_REVIEW_RESULT" in
-            success|skipped) ;;
+          case "$EVENT_NAME/$DEPENDENCY_REVIEW_RESULT" in
+            pull_request/success|push/skipped) ;;
             *) exit 1 ;;
           esac

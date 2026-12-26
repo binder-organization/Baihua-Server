@@ -8,7 +8,7 @@ Covers the endpoints:
   - POST /api/v1/chat/rooms/requests/{request_id}/accept
   - POST /api/v1/chat/rooms/requests/{request_id}/decline
   - POST /api/v1/chat/rooms/requests/{request_id}/cancel
-  - POST /api/v1/chat/rooms (private-room gate)
+  - POST /api/v1/chat/rooms (named room creation)
 
 The server envelope is {response_id, code, message, data}; success means
 code == "SUCCESS". Errors use codes such as VALIDATION_ERROR,
@@ -131,7 +131,7 @@ def _expire_request(request_id: str) -> None:
 # ── tests ─────────────────────────────────────────────────────────────
 
 class RoomRequestChatTest:
-    """26 scenarios for the room request endpoints and the private-room gate."""
+    """26 scenarios for room requests and the rooms they create."""
 
     # ── R1 ────────────────────────────────────────────────────────────
 
@@ -368,8 +368,7 @@ class RoomRequestChatTest:
     def test_accept_creates_room(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Accepting a request creates a private room with exactly the
-        two users as members."""
+        """Accepting a request creates a room with both users as members."""
         token_a, user_a = _register_and_login(session, base_url, prefix="rqacca")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqaccb")
 
@@ -392,7 +391,8 @@ class RoomRequestChatTest:
         room = data["room"]
         room_id = room["id"]
         uuid.UUID(room_id)
-        assert room["is_group"] is False
+        assert "is_group" not in room
+        assert room["member_count"] == 2
 
         members = room["members"]
         assert len(members) == 2
@@ -512,11 +512,10 @@ class RoomRequestChatTest:
 
     # ── R17 ───────────────────────────────────────────────────────────
 
-    def test_direct_private_room_gated(
+    def test_username_only_creation_rejected(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Without an accepted request, creating a private room directly
-        is rejected with 403 FORBIDDEN_ERROR."""
+        """The retired username-only lookup cannot replace named creation."""
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqgatea")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqgateb")
 
@@ -525,18 +524,22 @@ class RoomRequestChatTest:
             json={"username": user_b["username"]},
             headers=_auth(token_a),
         )
-        assert resp.status_code == 403, resp.text
-        assert resp.json()["code"] == "FORBIDDEN_ERROR"
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["code"] == "VALIDATION_ERROR"
 
     # ── R18 ───────────────────────────────────────────────────────────
 
-    def test_room_gate_after_accept(
+    def test_request_room_can_add_members_and_share_history(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """After an accepted request, direct room creation returns 200
-        with the same room, and both users see it in their room list."""
+        """The administrator can add a third member who can read room history."""
+        from contextlib import closing
+
+        from chat_client import _recv_until, _ws_connect, get_messages, send_message
+
         token_a, user_a = _register_and_login(session, base_url, prefix="rqgate2a")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqgate2b")
+        token_c, user_c = _register_and_login(session, base_url, prefix="rqgate2c")
 
         sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
@@ -547,22 +550,42 @@ class RoomRequestChatTest:
             headers=_auth(token_b),
         )
         assert accept.status_code == 200, accept.text
-        room_id = accept.json()["data"]["room"]["id"]
+        accepted_room = accept.json()["data"]["room"]
+        room_id = accepted_room["id"]
+        room_url = f"{base_url}/api/v1/chat/rooms/{room_id}"
+        assert "is_group" not in accepted_room
 
-        # Direct creation by A now passes the gate (accepted request
-        # exists) and returns the existing room.
-        resp = session.post(
-            f"{base_url}/api/v1/chat/rooms",
-            json={"username": user_b["username"]},
-            headers=_auth(token_a),
+        with closing(
+            _ws_connect(base_url.replace("http", "ws"), token_a)
+        ) as connection:
+            _recv_until(connection, "connected")
+            original = send_message(connection, room_id, content="shared history")
+
+        invitation = session.post(
+            f"{room_url}/invitations",
+            json={"usernames": [user_c["username"]]},
+            headers=_auth(token_b),
         )
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["code"] == "SUCCESS"
-        assert body["data"]["id"] == room_id
+        assert invitation.status_code == 201, invitation.text
+        invitation_id = invitation.json()["data"]["invitations"][0]["id"]
+        joined = session.post(
+            f"{base_url}/api/v1/chat/rooms/invitations/{invitation_id}/accept",
+            headers=_auth(token_c),
+        )
+        assert joined.status_code == 200, joined.text
 
-        # Both users see the room in their room list.
-        for token in (token_a, token_b):
+        detail = session.get(room_url, headers=_auth(token_c))
+        assert detail.status_code == 200, detail.text
+        room = detail.json()["data"]
+        assert "is_group" not in room
+        assert room["member_count"] == 3
+        assert user_c["username"] in room["members"]
+
+        history = get_messages(session, room_url, token_c)
+        assert any(message["id"] == original["id"] for message in history)
+
+        # All members see the room in their room list.
+        for token in (token_a, token_b, token_c):
             listing = session.get(
                 f"{base_url}/api/v1/chat/rooms",
                 headers=_auth(token),
@@ -678,8 +701,7 @@ class RoomRequestChatTest:
     def test_concurrent_accepts_create_one_room(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Two concurrent accepts of the same request both succeed and
-        yield the same single private room (no duplicate rooms)."""
+        """Two concurrent accepts of the same request yield one room."""
         from concurrent.futures import ThreadPoolExecutor
 
         token_a, user_a = _register_and_login(session, base_url, prefix="rqconc")
@@ -704,17 +726,17 @@ class RoomRequestChatTest:
         assert len(room_ids) == 1
         assert all(result["status"] == "accepted" for result in results)
 
-        # Exactly one private room exists between the two users.
+        # Exactly one room is created for the request.
         listing = session.get(
             f"{base_url}/api/v1/chat/rooms",
             headers=_auth(token_a),
         )
         assert listing.status_code == 200, listing.text
         rooms = listing.json()["data"]["rooms"]
-        private_rooms = [
+        created_rooms = [
             room for room in rooms if room["id"] in room_ids
         ]
-        assert len(private_rooms) == 1
+        assert len(created_rooms) == 1
 
     # ── R24 ───────────────────────────────────────────────────────────
 
@@ -809,12 +831,10 @@ class RoomRequestChatTest:
 
     # ── R26 ───────────────────────────────────────────────────────────
 
-    def test_cross_direction_concurrent_accepts_create_one_room(
+    def test_cross_direction_concurrent_accepts_create_distinct_rooms(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Two pending requests in opposite directions accepted concurrently
-        still yield exactly one private room (the pair-level lock prevents
-        double creation)."""
+        """Opposite requests are independent and each create their own room."""
         from concurrent.futures import ThreadPoolExecutor
 
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqxda")
@@ -852,18 +872,18 @@ class RoomRequestChatTest:
             result_ab = future_ab.result()
             result_ba = future_ba.result()
 
-        # Both accepts must resolve to the same single room.
+        # Each accepted request creates an independent room.
         room_ids = {result_ab["room"]["id"], result_ba["room"]["id"]}
-        assert len(room_ids) == 1
+        assert len(room_ids) == 2
 
-        # Exactly one private room exists between the two users.
+        # Both rooms are listed for the participants.
         listing = session.get(
             f"{base_url}/api/v1/chat/rooms",
             headers=_auth(token_a),
         )
         assert listing.status_code == 200, listing.text
         rooms = listing.json()["data"]["rooms"]
-        private_rooms = [
+        created_rooms = [
             room for room in rooms if room["id"] in room_ids
         ]
-        assert len(private_rooms) == 1
+        assert len(created_rooms) == 2

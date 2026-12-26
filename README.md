@@ -57,13 +57,15 @@ cargo run
 
 The server starts on `http://localhost:2424`. An interactive console is available in the terminal — type `help` for commands.
 
-To run the full test suite (build + isolated database + encrypted test mail server + server + pytest):
+To run the Python integration suite with an isolated DB, encrypted mail delivery and a local server, use the following command.
 
 ```bash
 python3 tests/run_tests.py
 ```
 
 Use `python3 tests/run_tests.py --docker` to run the server inside a container. On macOS with Colima, the runner places its temporary file directory under your home directory so Docker can access the bind mount. If you run the container manually with another bind mount, use a host directory shared with the Colima virtual machine and writable by the `baihua` user.
+
+The [test guide](tests/README.md) describes fast feedback, environment differences, required cases, maintenance checks and timing reports.
 
 ### Production
 
@@ -221,7 +223,7 @@ Keep the existing volume names when upgrading. For an independent second install
 
 The strict post-quantum deployment defaults to project `baihua-post-quantum`. Existing installations that used the directory name must explicitly retain their original project name with `--project-name` to continue using their volumes.
 
-The commit validation workflow uses the same policy for development, main, and release branches. It reuses recorded validation for identical commits and merges whose file tree matches a validated parent, runs Rust unit tests, and checks every target with Rust 1.88.0, matching the production builder. Integration includes both the container suite and the local fixture suite with Vault, anonymous relay, and offline key rewrapping. `python3 tests/check_deployments.py` additionally checks all three deployment files with temporary projects and disposable volumes; it expects prebuilt `baihua-server-integration:latest`, `baihua-entry-integration:latest` (the `strict` target), and `baihua-standard-entry-integration:latest` (the `standard` target) images and OpenSSL with the required algorithms. Set `BAIHUA_TEST_SERVER_IMAGE`, `BAIHUA_TEST_ENTRY_IMAGE`, `BAIHUA_TEST_STANDARD_ENTRY_IMAGE`, or `BAIHUA_TEST_OPENSSL_BINARY` to use other test images or binaries. On Linux, `tests/openssl_container.sh` uses the entry image's OpenSSL and shares only the temporary directory and host network for deployment probes.
+Pull requests validate the merge candidate. Pushes may reuse a successful full push validation from the last 24 hours for the same commit or a parent with an identical file tree. Explicit reruns request fresh validation. The workflow runs the Python runner checks and Rust unit tests and checks every target with Rust 1.88.0, matching the production builder. Integration includes both the container suite and the local fixture suite with Vault, anonymous relay, and offline key rewrapping. `python3 tests/check_deployments.py` additionally checks all three deployment files with temporary projects and disposable volumes; it expects prebuilt `baihua-server-integration:latest`, `baihua-entry-integration:latest` (the `strict` target), and `baihua-standard-entry-integration:latest` (the `standard` target) images and OpenSSL with the required algorithms. Set `BAIHUA_TEST_SERVER_IMAGE`, `BAIHUA_TEST_ENTRY_IMAGE`, `BAIHUA_TEST_STANDARD_ENTRY_IMAGE`, or `BAIHUA_TEST_OPENSSL_BINARY` to use other test images or binaries. On Linux, `tests/openssl_container.sh` uses the entry image's OpenSSL and shares only the temporary directory and host network for deployment probes.
 
 ---
 

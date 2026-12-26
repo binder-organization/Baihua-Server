@@ -33,6 +33,9 @@ class MailHandler(socketserver.StreamRequestHandler):
                 encrypted = True
             elif command.startswith("RCPT TO:"):
                 recipient = command.split(":", 1)[1].strip().strip("<>").lower()
+                if not encrypted or not recipient or Path(recipient).name != recipient:
+                    self.wfile.write(b"550 Invalid test recipient or transport\r\n")
+                    continue
                 if (self.server.message_directory / f"{recipient}.reject").exists():
                     self.wfile.write(b"550 Test delivery rejected\r\n")
                 else:
@@ -44,6 +47,9 @@ class MailHandler(socketserver.StreamRequestHandler):
             elif command.startswith("MAIL FROM:"):
                 self.wfile.write(b"250 Accepted\r\n")
             elif command == "DATA":
+                if not encrypted:
+                    self.wfile.write(b"530 Encryption required\r\n")
+                    continue
                 self.wfile.write(b"354 Send message\r\n")
                 content = bytearray()
                 while True:
@@ -56,7 +62,9 @@ class MailHandler(socketserver.StreamRequestHandler):
                 message_path = self.server.message_directory / (
                     f"{time.time_ns()}_{uuid.uuid4().hex}.eml"
                 )
-                message_path.write_bytes(content)
+                pending = message_path.with_suffix(".pending")
+                pending.write_bytes(content)
+                pending.replace(message_path)
                 self.wfile.write(b"250 Message accepted\r\n")
             elif command == "QUIT":
                 self.wfile.write(b"221 Goodbye\r\n")
@@ -75,6 +83,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", required=True)
     parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port-file", type=Path)
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--certificate", required=True)
     parser.add_argument("--key", required=True)
@@ -85,6 +94,10 @@ def main():
     with MailServer((arguments.host, arguments.port), MailHandler) as server:
         server.context = context
         server.message_directory = arguments.directory
+        if arguments.port_file:
+            pending = arguments.port_file.with_suffix(".pending")
+            pending.write_text(str(server.server_address[1]), encoding="ascii")
+            pending.replace(arguments.port_file)
         server.serve_forever()
 
 

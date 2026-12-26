@@ -5,8 +5,8 @@ import pytest
 import websocket
 
 from conftest import accept_room_invitations
-from test_chat import _register_and_login, _recv, _recv_until, _ws_connect
-from test_files import execute_statement
+from chat_client import _register_and_login, _recv, _recv_until, _ws_connect
+from database_support import execute_statement
 
 
 def authorization(token):
@@ -36,6 +36,7 @@ def upload_file(session, base_url, token, room_id):
 
 
 class TestRooms:
+    @pytest.mark.smoke
     def test_personal_room_file_and_history_visibility(self, session, base_url):
         creator_token, creator = _register_and_login(session, base_url, prefix="roomfileowner")
         member_token, member = _register_and_login(session, base_url, prefix="roomfilereader")
@@ -186,3 +187,17 @@ class TestRooms:
         denied = session.delete(f"{room_url}/members/{creator['username']}",
                                 headers=authorization(member_token))
         assert denied.status_code == 403, denied.text
+
+    def test_room_name_unicode_boundary_and_failed_creation(self, session, base_url):
+        token, _ = _register_and_login(session, base_url, prefix="roomboundary")
+        endpoint = f"{base_url}/api/v1/chat/rooms"
+        headers = authorization(token)
+        created = create_room(session, base_url, token, "界" * 120)
+        for invalid in ("界" * 121, "  ", "left\nright"):
+            rejected = session.post(endpoint, headers=headers, json={"name": invalid})
+            assert rejected.status_code == 400
+            assert rejected.json()["data"] is None
+        listed = session.get(endpoint, headers=headers)
+        assert listed.status_code == 200
+        rooms = listed.json()["data"]["rooms"]
+        assert [(room["id"], room["name"]) for room in rooms] == [(created["id"], "界" * 120)]

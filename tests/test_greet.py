@@ -51,3 +51,19 @@ class TestGreet:
         assert body["data"]["api_version"] == "v1"
         assert body["data"]["uptime_seconds"] >= 0
         assert body["data"]["health"] == {"status": "ok", "database": "reachable"}
+
+    def test_protected_endpoint_error_envelope(self, raw_session, base_url):
+        import uuid
+
+        identifiers = set()
+        for headers in ({}, {"Authorization": "Bearer invalid"}):
+            response = raw_session.get(f"{base_url}/api/v1/user/me", headers=headers)
+            assert response.status_code == 401
+            body = response.json()
+            assert body["code"] == "AUTHENTICATION_ERROR"
+            assert body["data"] is None
+            assert body["message"]
+            identifier = uuid.UUID(body["response_id"])
+            assert identifier.version == 7
+            assert identifier not in identifiers
+            identifiers.add(identifier)

@@ -1,92 +1,12 @@
-"""Integration tests for WS message content validation.
+"""Validate message boundaries through a live WebSocket connection."""
 
-Replaces the Rust unit tests that were removed from
-src/websocket/handler.rs (validate_message_content).
-
-Tests empty, whitespace-only, oversized, and valid content
-at the boundary via the live WebSocket endpoint.
-"""
 import json
-import time
-import uuid
 
 import pytest
 import requests
 import websocket
 
-
-def _unique(name: str) -> str:
-    suffix = uuid.uuid4().hex[:8]
-    name = name.replace("_", "-").lower()
-    return f"{name}-{suffix}"
-
-
-def _register_user(
-    session: requests.Session, base_url: str, *, prefix: str = "valuser"
-) -> dict:
-    uname = _unique(prefix)
-    resp = session.post(
-        f"{base_url}/api/v1/user/register",
-        json={
-            "username": uname,
-            "email": f"{uname}@example.com",
-            "password": "Baihua-test-password!",
-        },
-    )
-    assert resp.status_code == 201, resp.text
-    return resp.json()["data"]["user"]
-
-
-def _register_and_login(
-    session: requests.Session, base_url: str, *, prefix: str = "valuser"
-) -> tuple[str, dict]:
-    user = _register_user(session, base_url, prefix=prefix)
-    login_resp = session.post(
-        f"{base_url}/api/v1/user/login",
-        json={"username": user["username"], "password": "Baihua-test-password!"},
-    )
-    assert login_resp.status_code == 200, login_resp.text
-    body = login_resp.json()
-    assert body["code"] == "SUCCESS"
-    return body["data"]["token"], user
-
-
-def _auth(token: str) -> dict:
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _ws_connect(ws_base: str, token: str, timeout: int = 10) -> websocket.WebSocket:
-    return websocket.create_connection(
-        f"{ws_base}/websocket",
-        suppress_origin=True,
-        header={"authorization": f"Bearer {token}"},
-        timeout=timeout,
-    )
-
-
-def _recv(ws: websocket.WebSocket, timeout: int = 10) -> dict:
-    ws.settimeout(timeout)
-    raw = ws.recv()
-    return json.loads(raw)
-
-
-def _recv_until(
-    ws: websocket.WebSocket, expected_type: str, timeout: int = 10
-) -> dict:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            break
-        ws.settimeout(remaining)
-        try:
-            raw = ws.recv()
-            msg = json.loads(raw)
-            if msg["type"] == expected_type:
-                return msg
-        except websocket.WebSocketTimeoutException:
-            break
-    pytest.fail(f"Did not receive '{expected_type}' within {timeout}s")
+from chat_client import _recv, _recv_until, _register_and_login, _ws_connect, authorization
 
 
 class TestMessageValidation:
@@ -113,7 +33,7 @@ class TestMessageValidation:
 
     @pytest.fixture(autouse=True)
     def _setup_room(self, session: requests.Session, base_url: str) -> None:
-        """Set up a private room between two users for the duration of each test."""
+        """Set up a room between two users for the duration of each test."""
         token_a, user_a = _register_and_login(session, base_url, prefix="valfa")
         token_b, user_b = _register_and_login(session, base_url, prefix="valfb")
 
@@ -124,14 +44,14 @@ class TestMessageValidation:
                 "message": "hi",
                 "is_encrypted": False,
             },
-            headers=_auth(token_a),
+            headers=authorization(token_a),
         )
         assert resp.status_code == 201, resp.text
         request_id = resp.json()["data"]["request_id"]
 
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests/{request_id}/accept",
-            headers=_auth(token_b),
+            headers=authorization(token_b),
         )
         assert resp.status_code == 200, resp.text
         room_id = resp.json()["data"]["room"]["id"]

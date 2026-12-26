@@ -2,11 +2,10 @@
 
 import base64
 import hashlib
-import os
 import uuid
 from urllib.parse import parse_qs, urlsplit
 
-import psycopg2
+from database_support import database_connection
 import requests
 
 from conftest import open_verification_link
@@ -26,16 +25,6 @@ def register_unverified(client, base_url, *, email_address=None):
             cursor.execute("SELECT id FROM users WHERE username = %s", (username,))
             internal_identifier = cursor.fetchone()[0]
     return username, email_address, internal_identifier
-
-
-def database_connection():
-    return psycopg2.connect(
-        host=os.environ["POSTGRES_HOST"],
-        port=os.environ["POSTGRES_PORT"],
-        user=os.environ["POSTGRES_USER"],
-        password=os.environ["POSTGRES_PASSWORD"],
-        dbname=os.environ["POSTGRES_DB"],
-    )
 
 
 class TestEmailVerification:
@@ -218,7 +207,7 @@ class TestEmailVerification:
         delay.write_text("1.0")
         try:
             with ThreadPoolExecutor() as executor:
-                future = executor.submit(requests.post, f"{base_url}/api/v1/user/resend-verification", json={"email": email_address, "username": username})
+                future = executor.submit(requests.post, f"{base_url}/api/v1/user/resend-verification", timeout=15, json={"email": email_address, "username": username})
                 deadline = time.monotonic() + 3
                 while not sending.exists() and time.monotonic() < deadline:
                     time.sleep(0.02)

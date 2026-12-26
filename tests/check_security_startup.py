@@ -12,8 +12,7 @@ def run():
         test_run.prepare_mail_certificates()
         test_run.write_server_configuration(2424, host="0.0.0.0")
         test_run.environment["BAIHUA_VERIFICATION_BASE_URL"] = "https://localhost:2424"
-        test_run.start_database()
-        test_run.start_container_mail()
+        test_run.start_container_services()
         scenarios = (
             ("short token secret", {"BAIHUA_SESSION_RETRY_ENCRYPTION_KEY": "a"}, "32 hexadecimal bytes"),
             ("automatic DB fallback", {"POSTGRES_TRANSPORT_SECURITY": "prefer"},

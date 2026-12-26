@@ -6,13 +6,14 @@ import os
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 
 class TransitFixture:
     def __init__(self, directory):
         self.socket = Path(directory) / "transit.sock"
         self.failure = Path(directory) / "transit-unavailable"
+        self.rejected_request = Event()
         self.keys = {}
         self.version = 1
         self.lock = Lock()
@@ -24,6 +25,7 @@ class TransitFixture:
 
             def do_POST(self):
                 if fixture.failure.exists():
+                    fixture.rejected_request.set()
                     self.send_error(503)
                     return
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))

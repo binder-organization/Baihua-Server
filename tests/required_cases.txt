@@ -1,0 +1,224 @@
+test_chat.py::ChatTest::test_s1_create_request_room
+test_chat.py::ChatTest::test_s2_named_rooms_are_independent
+test_chat.py::ChatTest::test_s3_send_message
+test_chat.py::ChatTest::test_s4_get_messages_pagination
+test_chat.py::ChatTest::test_s5_unauthorized_access
+test_chat.py::ChatTest::test_s6_not_room_member
+test_chat.py::ChatTest::test_s7_target_user_not_found
+test_chat.py::ChatTest::test_s8_list_rooms
+test_chat.py::ChatTest::test_s9_search_users
+test_chat.py::ChatTest::test_s10_adjacent_surface_regression
+test_chat.py::ChatTest::test_s11_websocket_fresh_user_empty_rooms
+test_chat.py::ChatTest::test_s12_websocket_invalid_token
+test_chat.py::ChatTest::test_s13_websocket_typing_missing_room_id
+test_chat.py::ChatTest::test_s14_websocket_missing_type_field
+test_chat.py::ChatTest::test_s15_websocket_unknown_message_type
+test_chat.py::ChatTest::test_s16_websocket_pong_backward_compat
+test_chat.py::ChatTest::test_s17_websocket_rooms_listed_on_connect
+test_chat.py::ChatTest::test_s18_websocket_new_message_broadcast
+test_chat.py::ChatTest::test_s19_websocket_typing_indicator
+test_chat.py::ChatTest::test_typing_rejects_nonmember
+test_chat.py::ChatTest::test_s20_websocket_user_online_offline
+test_chat.py::ChatTest::test_s21_websocket_leave_stops_messages
+test_chat.py::ChatTest::test_s22_typing_not_sent_to_sender
+test_chat.py::TestDeletedAccountPreservesChat::test_rooms_and_messages_survive_account_deletion
+test_email_verification.py::TestEmailVerification::test_registration_requires_verification_and_uses_one_time_token
+test_email_verification.py::TestEmailVerification::test_resending_replaces_previous_link_and_respects_send_limit
+test_email_verification.py::TestEmailVerification::test_expired_link_cannot_verify_account
+test_email_verification.py::TestEmailVerification::test_invalid_requests_do_not_send_mail
+test_email_verification.py::TestEmailVerification::test_shared_email_requires_username_for_resending
+test_email_verification.py::TestEmailVerification::test_unverified_duplicate_cannot_disable_verified_email_login
+test_email_verification.py::TestEmailVerification::test_failed_delivery_counts_toward_limit_and_preserves_previous_link
+test_email_verification.py::TestEmailVerification::test_slow_delivery_releases_account_lock_and_reserves_send_slot
+test_encrypted_chat.py::EncryptedChatTest::test_account_room_cannot_create_anonymous_session
+test_encrypted_chat.py::EncryptedChatTest::test_queue_authorization_idempotency_and_confirmation
+test_encrypted_chat.py::EncryptedChatTest::test_attachment_withdrawal_expiry_and_revocation
+test_encrypted_chat.py::EncryptedChatTest::test_signed_invitation_and_rotation
+test_encrypted_chat.py::EncryptedChatTest::test_managed_upgrade_and_downgrade_consent
+test_files.py::TestFileChat::test_downloads_share_bandwidth_and_release_slots
+test_files.py::TestFileChat::test_upload_deadline_stops_continuous_small_chunks
+test_files.py::TestFileChat::test_server_wide_upload_limit_releases_slots_after_timeout
+test_files.py::TestFileChat::test_temporary_upload_budget_rejects_oversized_staging_file
+test_files.py::TestFileChat::test_server_storage_budget_counts_distinct_content_once
+test_files.py::TestFileChat::test_failed_database_write_reclaims_newly_saved_file
+test_files.py::TestFileChat::test_file_hash_deduplication_permissions_and_room_cleanup
+test_files.py::TestFileChat::test_managed_file_uses_ciphertext_and_survives_downgrade
+test_files.py::TestFileChat::test_single_request_file_upload_can_exceed_regular_body_limit
+test_files.py::TestFileChat::test_auxiliary_fields_are_bounded_and_quota_is_enforced
+test_files.py::TestFileChat::test_file_upload_is_exempt_from_regular_request_timeout
+test_files.py::TestFileChat::test_stalled_file_upload_times_out_and_removes_temporary_file
+test_files.py::TestFileChat::test_concurrent_upload_limit_is_enforced
+test_greet.py::TestGreet::test_security_headers_cover_success_and_errors {"method": "GET", "path": "/greet", "status": 200}
+test_greet.py::TestGreet::test_security_headers_cover_success_and_errors {"method": "GET", "path": "/missing-security-header-test", "status": 404}
+test_greet.py::TestGreet::test_security_headers_cover_success_and_errors {"method": "GET", "path": "/api/v1/user/search?username=alice", "status": 401}
+test_greet.py::TestGreet::test_security_headers_cover_success_and_errors {"method": "POST", "path": "/greet", "status": 405}
+test_greet.py::TestGreet::test_security_headers_cover_success_and_errors {"method": "GET", "path": "/api/v1/user/verify-email?token=invalid", "status": 400}
+test_greet.py::TestGreet::test_greet_ok
+test_greet.py::TestGreet::test_protected_endpoint_error_envelope
+test_group_chat.py::TestGroupChat::test_g1_create_group_room
+test_group_chat.py::TestGroupChat::test_g2_duplicate_username_rejected
+test_group_chat.py::TestGroupChat::test_g3_group_room_validation
+test_group_chat.py::TestGroupChat::test_g4_add_members
+test_group_chat.py::TestGroupChat::test_g5_non_admin_cannot_add_members
+test_group_chat.py::TestGroupChat::test_g6_list_members
+test_group_chat.py::TestGroupChat::test_g7_get_room_detail
+test_group_chat.py::TestGroupChat::test_g8_self_leave
+test_group_chat.py::TestGroupChat::test_g9_admin_kick
+test_group_chat.py::TestGroupChat::test_g10_non_member_access_denied
+test_group_chat.py::TestGroupChat::test_g11_send_message_in_group
+test_group_chat.py::TestGroupChat::test_g12_group_in_room_list
+test_group_chat.py::TestGroupChat::test_g13_target_user_not_found
+test_group_chat.py::TestGroupChat::test_g14_cannot_add_self_as_member
+test_group_chat.py::TestGroupChat::test_g15_adjacent_surface_regression
+test_message_quotes.py::TestMessageQuotes::test_quote_targets_follow_room_history_and_survive_source_deletion
+test_message_quotes.py::TestMessageQuotes::test_file_and_system_message_quotes
+test_message_quotes.py::TestMessageQuotes::test_managed_text_quote
+test_message_validation.py::TestMessageValidation::test_valid_content_short
+test_message_validation.py::TestMessageValidation::test_valid_content_100
+test_message_validation.py::TestMessageValidation::test_valid_content_boundary_5000
+test_message_validation.py::TestMessageValidation::test_empty_content
+test_message_validation.py::TestMessageValidation::test_whitespace_only_content
+test_message_validation.py::TestMessageValidation::test_content_too_long
+test_message_validation.py::TestMessageValidation::test_control_characters_stripped
+test_password_security.py::TestPasswordSecurity::test_new_password_requires_fifteen_characters {"password": "1"}
+test_password_security.py::TestPasswordSecurity::test_new_password_requires_fifteen_characters {"password": "aaaaaaaaaaaaaa"}
+test_password_security.py::TestPasswordSecurity::test_new_password_requires_fifteen_characters {"password": "界界界界界界界界界界界界界界"}
+test_password_security.py::TestPasswordSecurity::test_unicode_minimum_and_independent_salts
+test_password_security.py::TestPasswordSecurity::test_password_suffix_after_seventy_two_bytes_is_significant
+test_password_security.py::TestPasswordSecurity::test_legacy_short_password_upgrades_only_after_success
+test_password_security.py::TestPasswordSecurity::test_blocklisted_password_rejected
+test_password_security.py::TestPasswordSecurity::test_weak_argon2_parameters_upgrade_after_success
+test_password_security.py::TestPasswordSecurity::test_account_cooldown_applies_to_email_and_username
+test_password_security.py::TestPasswordSecurity::test_password_change_confirmation_is_single_use_and_invalidated_by_logout
+test_password_security.py::TestPasswordSecurity::test_failed_password_change_email_does_not_change_password
+test_password_security.py::TestPasswordSecurity::test_expired_request_and_concurrent_confirmations
+test_room_requests.py::RoomRequestChatTest::test_search_by_username
+test_room_requests.py::RoomRequestChatTest::test_search_requires_filter
+test_room_requests.py::RoomRequestChatTest::test_search_by_username_ignores_case
+test_room_requests.py::RoomRequestChatTest::test_search_pagination
+test_room_requests.py::RoomRequestChatTest::test_send_request_happy_path
+test_room_requests.py::RoomRequestChatTest::test_send_request_to_self
+test_room_requests.py::RoomRequestChatTest::test_send_request_user_not_found
+test_room_requests.py::RoomRequestChatTest::test_duplicate_pending_request
+test_room_requests.py::RoomRequestChatTest::test_message_validation
+test_room_requests.py::RoomRequestChatTest::test_pending_list_receiver
+test_room_requests.py::RoomRequestChatTest::test_sent_list_sender
+test_room_requests.py::RoomRequestChatTest::test_accept_creates_room
+test_room_requests.py::RoomRequestChatTest::test_accept_is_idempotent
+test_room_requests.py::RoomRequestChatTest::test_accept_only_receiver
+test_room_requests.py::RoomRequestChatTest::test_accept_unknown_request
+test_room_requests.py::RoomRequestChatTest::test_decline_flow
+test_room_requests.py::RoomRequestChatTest::test_username_only_creation_rejected
+test_room_requests.py::RoomRequestChatTest::test_request_room_can_add_members_and_share_history
+test_room_requests.py::RoomRequestChatTest::test_uuid_v7_room_id
+test_room_requests.py::RoomRequestChatTest::test_requests_require_auth
+test_room_requests.py::RoomRequestChatTest::test_expired_request_does_not_block_resend
+test_room_requests.py::RoomRequestChatTest::test_account_bound_encryption_requests_are_retired
+test_room_requests.py::RoomRequestChatTest::test_concurrent_accepts_create_one_room
+test_room_requests.py::RoomRequestChatTest::test_cancel_flow
+test_room_requests.py::RoomRequestChatTest::test_cancel_only_sender_and_pending
+test_room_requests.py::RoomRequestChatTest::test_cross_direction_concurrent_accepts_create_distinct_rooms
+test_rooms.py::TestRooms::test_personal_room_file_and_history_visibility
+test_rooms.py::TestRooms::test_online_member_subscribes_and_unsubscribes
+test_rooms.py::TestRooms::test_account_deletion_requires_successor_and_keeps_changes_atomic
+test_rooms.py::TestRooms::test_invitations_expire_and_failed_batches_roll_back
+test_rooms.py::TestRooms::test_room_administrators_have_equal_permissions
+test_rooms.py::TestRooms::test_room_name_unicode_boundary_and_failed_creation
+test_sessions.py::TestIndependentSessions::test_independent_session_and_websocket_revocation
+test_sessions.py::TestIndependentSessions::test_session_ownership_and_current_session_logout
+test_sessions.py::TestIndependentSessions::test_global_revocation_and_expiration
+test_sessions.py::TestIndependentSessions::test_revocation_cancels_pending_password_change_from_that_session
+test_sessions.py::TestIndependentSessions::test_invalid_device_name
+test_sessions.py::TestSessionRefresh::test_rotation_recovery_and_socket_reauthentication
+test_sessions.py::TestSessionRefresh::test_replayed_refresh_revokes_only_its_session
+test_sessions.py::TestSessionRefresh::test_reuse_device_and_current_logout
+test_stickers_and_reactions.py::TestStickersAndReactions::test_sticker_reuse_placement_and_reaction_visibility
+test_stickers_and_reactions.py::TestStickersAndReactions::test_repeated_removal_preserves_another_members_reaction
+test_stickers_and_reactions.py::TestStickersAndReactions::test_invalid_upload_does_not_modify_library
+test_user.py::TestRegister::test_missing_username
+test_user.py::TestRegister::test_missing_email
+test_user.py::TestRegister::test_missing_password
+test_user.py::TestRegister::test_register_success
+test_user.py::TestRegister::test_duplicate_username
+test_user.py::TestRegister::test_empty_username_string
+test_user.py::TestRegister::test_empty_email_string
+test_user.py::TestRegister::test_empty_password_string
+test_user.py::TestRegister::test_password_limit_counts_bytes
+test_user.py::TestLogin::test_missing_username
+test_user.py::TestLogin::test_missing_password
+test_user.py::TestLogin::test_login_without_email_succeeds_validation
+test_user.py::TestLogin::test_empty_body
+test_user.py::TestLogin::test_empty_username_string
+test_user.py::TestLogin::test_email_without_username_passes_validation
+test_user.py::TestLogin::test_username_and_email_together_are_rejected
+test_user.py::TestLogin::test_empty_password_string
+test_user.py::TestLogin::test_login_wrong_credentials
+test_user.py::TestLogin::test_unknown_account_and_wrong_password_return_same_error
+test_user.py::TestValidationMiddleware::test_register_wrong_content_type
+test_user.py::TestValidationMiddleware::test_register_invalid_json
+test_user.py::TestValidationMiddleware::test_login_wrong_content_type
+test_user.py::TestValidationMiddleware::test_login_invalid_json
+test_user.py::TestLoginFullFlow::test_register_then_login_success
+test_user.py::TestRegisterIdentifierShapedUsername::test_identifier_shaped_username_allowed
+test_user.py::TestRegisterIdentifierShapedUsername::test_uuid_like_username_still_allowed
+test_user.py::TestPublicProfile::test_get_by_username_without_auth
+test_user.py::TestPublicProfile::test_get_by_username_returns_public_fields
+test_user.py::TestPublicProfile::test_get_by_username_ignores_case
+test_user.py::TestPublicProfile::test_get_unknown_user_returns_404
+test_user.py::TestUpdateProfile::test_patch_without_auth
+test_user.py::TestUpdateProfile::test_update_nickname
+test_user.py::TestUpdateProfile::test_update_phone_e164
+test_user.py::TestUpdateProfile::test_partial_update_keeps_other_field
+test_user.py::TestUpdateProfile::test_null_clears_nickname
+test_user.py::TestUpdateProfile::test_empty_body_rejected
+test_user.py::TestUpdateProfile::test_nickname_too_long_rejected
+test_user.py::TestUpdateProfile::test_phone_not_e164_rejected
+test_user.py::TestChangePassword::test_change_without_auth
+test_user.py::TestChangePassword::test_wrong_old_password_rejected
+test_user.py::TestChangePassword::test_empty_passwords_rejected
+test_user.py::TestChangePassword::test_long_password_change_is_rejected
+test_user.py::TestChangePassword::test_change_password_rotates_login
+test_user.py::TestChangePassword::test_change_password_closes_existing_socket
+test_user.py::TestLogout::test_logout_without_auth
+test_user.py::TestLogout::test_logout_invalidates_token_and_relogin_works
+test_user.py::TestLogout::test_logout_closes_existing_sockets
+test_user.py::TestLogout::test_revoked_socket_rejects_every_application_event
+test_user.py::TestDeleteAccount::test_delete_without_auth
+test_user.py::TestDeleteAccount::test_delete_without_password_rejected
+test_user.py::TestDeleteAccount::test_delete_with_empty_password_rejected
+test_user.py::TestDeleteAccount::test_delete_with_wrong_password_rejected
+test_user.py::TestDeleteAccount::test_delete_account_success
+test_user.py::TestProfileBioAvatar::test_set_bio_and_avatar
+test_user.py::TestProfileBioAvatar::test_public_profile_shows_bio_and_avatar
+test_user.py::TestProfileBioAvatar::test_null_clears_bio_and_avatar
+test_user.py::TestProfileBioAvatar::test_bio_too_long_rejected
+test_user.py::TestProfileBioAvatar::test_avatar_without_http_scheme_rejected
+test_user.py::TestAvatarUpload::test_upload_avatar_success
+test_user.py::TestAvatarUpload::test_serve_uploaded_avatar
+test_user.py::TestAvatarUpload::test_replacement_preserves_media_filename
+test_user.py::TestAvatarUpload::test_rejects_spoofed_image_content
+test_user.py::TestAvatarUpload::test_rejects_mismatched_media_type
+test_user.py::TestAvatarUpload::test_rejects_excessive_source_pixels
+test_user.py::TestAvatarUpload::test_upload_requires_auth
+test_user.py::TestAvatarUpload::test_upload_oversize_rejected
+test_user.py::TestAvatarUpload::test_upload_non_image_rejected
+test_user.py::TestAvatarUpload::test_upload_missing_field
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "-alice"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "alice-"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "alice--smith"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "alice_smith"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "alice.smith"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "张三"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": " alice"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "alice "}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "admin"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "ME"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "verify-email"}
+test_username.py::TestUsername::test_reject_invalid_or_reserved_names {"username": "confirm-password-change"}
+test_username.py::TestUsername::test_accept_length_boundaries {"length": 1}
+test_username.py::TestUsername::test_accept_length_boundaries {"length": 39}
+test_username.py::TestUsername::test_case_insensitive_identity_and_concurrent_registration
+test_username.py::TestUsername::test_rename_preserves_relationships_and_retires_old_name
+test_username.py::TestUsername::test_competing_renames_reserve_one_identity
+test_username.py::TestUsername::test_internal_identifier_is_not_a_public_lookup_key
