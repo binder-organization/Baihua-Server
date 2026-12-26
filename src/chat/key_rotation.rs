@@ -163,6 +163,47 @@ async fn rewrap_room_objects(
         .await?;
         transaction.commit().await?;
     }
+    let revisions: Vec<(Uuid, i64)> = sqlx::query_as(
+        "SELECT message_revisions.message_id, message_revisions.revision
+         FROM message_revisions
+         JOIN messages ON messages.id = message_revisions.message_id
+         WHERE messages.room_id = $1 AND message_revisions.managed_payload IS NOT NULL
+         ORDER BY message_revisions.message_id, message_revisions.revision",
+    )
+    .bind(room_id)
+    .fetch_all(&state.pool)
+    .await?;
+    for (message_id, revision) in revisions {
+        let mut transaction = state.pool.begin().await?;
+        let stored: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT managed_payload FROM message_revisions
+             WHERE message_id = $1 AND revision = $2 AND managed_payload IS NOT NULL FOR UPDATE",
+        )
+        .bind(message_id)
+        .bind(revision)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if let Some(stored) = stored
+            && let Some(updated) = vault
+                .rewrap_envelope(
+                    message::message_context(room_id, message_id),
+                    &stored,
+                    version,
+                )
+                .await?
+        {
+            sqlx::query(
+                "UPDATE message_revisions SET managed_payload = $3
+                 WHERE message_id = $1 AND revision = $2",
+            )
+            .bind(message_id)
+            .bind(revision)
+            .bind(updated)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+    }
     let invitations: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM room_invitations WHERE room_id=$1 AND managed_message IS NOT NULL ORDER BY id")
         .bind(room_id).fetch_all(&state.pool).await?;
     for id in invitations {

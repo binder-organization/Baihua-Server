@@ -596,6 +596,11 @@ async fn handle_incoming(
                 "content": content,
                 "created_at": now.to_rfc3339(),
                 "quote": quote,
+                "edited_at": null,
+                "deleted_at": null,
+                "deleted_by_username": null,
+                "revision": 0,
+                "change_sequence": room_sequence,
             });
             state.connection_manager.broadcast(
                 room_id,

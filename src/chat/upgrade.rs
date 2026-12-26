@@ -477,6 +477,10 @@ async fn convert_batch(
     if batch.converted != 0 {
         return Ok(batch);
     }
+    batch.converted += convert_message_revisions(vault, transaction, room_id).await?;
+    if batch.converted != 0 {
+        return Ok(batch);
+    }
     batch.converted += convert_invitations_and_requests(vault, transaction, room_id).await?;
     if batch.converted != 0 {
         return Ok(batch);
@@ -539,7 +543,7 @@ async fn convert_messages(
 ) -> Result<i64, ErrorResponse> {
     let rows = sqlx::query(
         "SELECT id, content, system_event, quote, sticker_emoji, sticker_position
-         FROM messages WHERE room_id = $1 AND managed_payload IS NULL
+         FROM messages WHERE room_id = $1 AND managed_payload IS NULL AND deleted_at IS NULL
          ORDER BY room_sequence LIMIT 8 FOR UPDATE",
     )
     .bind(room_id)
@@ -567,6 +571,84 @@ async fn convert_messages(
                 sticker_position = NULL, managed_payload = $3 WHERE id = $1",
         ).bind(message_id).bind(message::quote_target(payload.quote.as_ref())).bind(sealed)
             .execute(&mut **transaction).await?;
+    }
+    Ok(rows.len() as i64)
+}
+
+async fn convert_message_revisions(
+    vault: &VaultTransit,
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+) -> Result<i64, ErrorResponse> {
+    let rows = sqlx::query(
+        "SELECT message_revisions.message_id, message_revisions.revision, message_revisions.content
+         FROM message_revisions
+         JOIN messages ON messages.id = message_revisions.message_id
+         WHERE messages.room_id = $1 AND messages.deleted_at IS NULL
+           AND message_revisions.managed_payload IS NULL
+         ORDER BY messages.room_sequence, message_revisions.revision
+         LIMIT 8 FOR UPDATE OF message_revisions",
+    )
+    .bind(room_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    for row in &rows {
+        let message_id: Uuid = row.get("message_id");
+        let revision: i64 = row.get("revision");
+        let payload = ProtectedMessage {
+            content: row.get("content"),
+            ..ProtectedMessage::default()
+        };
+        let sealed = vault
+            .seal(message::message_context(room_id, message_id), &payload)
+            .await?;
+        sqlx::query(
+            "UPDATE message_revisions SET content = NULL, managed_payload = $3
+             WHERE message_id = $1 AND revision = $2",
+        )
+        .bind(message_id)
+        .bind(revision)
+        .bind(sealed)
+        .execute(&mut **transaction)
+        .await?;
+    }
+    Ok(rows.len() as i64)
+}
+
+async fn convert_message_revisions_downgrade(
+    vault: &VaultTransit,
+    transaction: &mut Transaction<'_, Postgres>,
+    room_id: Uuid,
+) -> Result<i64, ErrorResponse> {
+    let rows = sqlx::query(
+        "SELECT message_revisions.message_id, message_revisions.revision,
+                message_revisions.managed_payload
+         FROM message_revisions
+         JOIN messages ON messages.id = message_revisions.message_id
+         WHERE messages.room_id = $1
+           AND message_revisions.managed_payload IS NOT NULL
+         ORDER BY messages.room_sequence, message_revisions.revision
+         LIMIT 8 FOR UPDATE OF message_revisions",
+    )
+    .bind(room_id)
+    .fetch_all(&mut **transaction)
+    .await?;
+    for row in &rows {
+        let message_id: Uuid = row.get("message_id");
+        let revision: i64 = row.get("revision");
+        let sealed: Vec<u8> = row.get("managed_payload");
+        let payload: ProtectedMessage = vault
+            .open(message::message_context(room_id, message_id), &sealed)
+            .await?;
+        sqlx::query(
+            "UPDATE message_revisions SET content = $3, managed_payload = NULL
+             WHERE message_id = $1 AND revision = $2",
+        )
+        .bind(message_id)
+        .bind(revision)
+        .bind(payload.content)
+        .execute(&mut **transaction)
+        .await?;
     }
     Ok(rows.len() as i64)
 }
@@ -659,9 +741,13 @@ async fn convert_downgrade(
         notification: None,
     };
     let messages: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, managed_payload FROM messages WHERE room_id = $1 AND managed_payload IS NOT NULL
+        "SELECT id, managed_payload FROM messages
+         WHERE room_id = $1 AND managed_payload IS NOT NULL AND deleted_at IS NULL
          ORDER BY room_sequence LIMIT 8 FOR UPDATE",
-    ).bind(room_id).fetch_all(&mut **transaction).await?;
+    )
+    .bind(room_id)
+    .fetch_all(&mut **transaction)
+    .await?;
     for (message_id, sealed) in &messages {
         let payload: ProtectedMessage = vault
             .open(message::message_context(room_id, *message_id), sealed)
@@ -681,6 +767,10 @@ async fn convert_downgrade(
     }
     if !messages.is_empty() {
         batch.converted = messages.len() as i64;
+        return Ok(batch);
+    }
+    batch.converted += convert_message_revisions_downgrade(vault, transaction, room_id).await?;
+    if batch.converted != 0 {
         return Ok(batch);
     }
     let invitations: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(

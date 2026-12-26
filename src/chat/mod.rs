@@ -152,6 +152,7 @@ async fn require_visible_message(
          JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
          LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
          WHERE messages.id = $1 AND messages.room_id = $2
+           AND messages.deleted_at IS NULL
            AND (rooms.history_visibility = 'all' OR
                 (messages.created_at >= room_members.joined_at AND
                  (target.id IS NULL OR target.created_at >= room_members.joined_at)))
@@ -208,6 +209,8 @@ pub(crate) async fn record_room_event(
     Ok(json!({"type": "new_message", "data": {
         "id": message_id, "room_id": room_id, "sender_username": username,
         "content": content, "created_at": created_at.to_rfc3339(), "system_event": event, "room_sequence": room_sequence,
+        "edited_at": null, "deleted_at": null, "deleted_by_username": null,
+        "revision": 0, "change_sequence": room_sequence,
     }})
     .to_string())
 }
@@ -273,6 +276,14 @@ pub fn router(state: Arc<ServerState>) -> Router<Arc<ServerState>> {
             axum::routing::delete(member::remove_member).patch(member::update_member_role),
         )
         .route("/rooms/{room_id}/messages", get(message::get_messages))
+        .route(
+            "/rooms/{room_id}/messages/{message_id}",
+            axum::routing::patch(message::edit_message).delete(message::delete_message),
+        )
+        .route(
+            "/rooms/{room_id}/messages/{message_id}/edits",
+            get(message::get_message_edits),
+        )
         .route("/reaction-emoji", get(reaction::catalogue))
         .route(
             "/rooms/{room_id}/messages/{message_id}/reactions",

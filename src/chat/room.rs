@@ -463,7 +463,7 @@ pub async fn list_rooms(
              FROM messages m \
              LEFT JOIN users u ON m.sender_id = u.id \
              LEFT JOIN file_attachments f ON f.message_id = m.id \
-             WHERE m.room_id = r.id AND m.sticker_target_id IS NULL \
+             WHERE m.room_id = r.id AND m.sticker_target_id IS NULL AND m.deleted_at IS NULL \
                AND (r.history_visibility = 'all' OR m.created_at >= r.joined_at) \
              ORDER BY m.created_at DESC, m.id DESC \
              LIMIT 1 \

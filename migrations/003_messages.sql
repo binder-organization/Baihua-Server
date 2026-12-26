@@ -11,6 +11,12 @@ CREATE TABLE messages (
     content TEXT,
     encrypted_content BYTEA,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    edited_at TIMESTAMPTZ,
+    deleted_at TIMESTAMPTZ,
+    deleted_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    deleted_by_username TEXT,
+    revision BIGINT NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    last_change_sequence BIGINT,
     system_event JSONB,
     quote JSONB,
     sticker_kind TEXT CHECK (sticker_kind IN ('sticker', 'emoticon')),
@@ -19,7 +25,8 @@ CREATE TABLE messages (
     sticker_target_id UUID REFERENCES messages(id) ON DELETE CASCADE,
     sticker_position JSONB,
     UNIQUE (room_id, room_sequence),
-    CHECK ((sticker_target_id IS NULL AND sticker_position IS NULL)
+    CHECK (deleted_at IS NOT NULL
+        OR (sticker_target_id IS NULL AND sticker_position IS NULL)
         OR (sticker_kind IS NOT DISTINCT FROM 'sticker'
             AND sticker_target_id IS NOT NULL AND (sticker_position IS NOT NULL OR managed_payload IS NOT NULL)))
 );
@@ -45,6 +52,20 @@ CREATE INDEX idx_messages_room_created
 
 CREATE INDEX messages_sticker_target_index ON messages (sticker_target_id)
     WHERE sticker_target_id IS NOT NULL;
+
+CREATE INDEX messages_room_change_sequence_index
+    ON messages (room_id, (COALESCE(last_change_sequence, room_sequence)));
+
+CREATE TABLE message_revisions (
+    message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    revision BIGINT NOT NULL CHECK (revision >= 0),
+    content TEXT,
+    managed_payload BYTEA,
+    editor_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (message_id, revision),
+    CHECK ((content IS NULL) <> (managed_payload IS NULL))
+);
 
 CREATE TABLE message_reactions (
     message_id UUID NOT NULL REFERENCES messages(id) ON DELETE CASCADE,

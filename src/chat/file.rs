@@ -567,6 +567,11 @@ pub async fn upload_file(
         },
         "created_at": now.to_rfc3339(),
         "quote": quote,
+        "edited_at": null,
+        "deleted_at": null,
+        "deleted_by_username": null,
+        "revision": 0,
+        "change_sequence": room_sequence,
     });
     state.connection_manager.broadcast(
         room_id,
@@ -699,6 +704,7 @@ pub async fn download_file(
          JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
          LEFT JOIN messages AS sticker_target ON sticker_target.id = messages.sticker_target_id
          WHERE messages.id = $1 AND messages.room_id = $2
+           AND messages.deleted_at IS NULL
            AND (rooms.history_visibility = 'all' OR
                 (messages.created_at >= room_members.joined_at AND
                  (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at))) FOR KEY SHARE OF rooms",
@@ -924,6 +930,7 @@ impl DownloadAuthorization {
              JOIN session_access_tokens tokens ON tokens.session_id = sessions.id AND tokens.id = $6 AND tokens.revoked_at IS NULL AND tokens.expires_at > clock_timestamp()
              LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
              WHERE messages.id = $1 AND messages.room_id = $2
+             AND messages.deleted_at IS NULL
              AND (rooms.history_visibility = 'all' OR
                   (messages.created_at >= room_members.joined_at
                    AND (target.id IS NULL OR target.created_at >= room_members.joined_at))))",
@@ -1823,6 +1830,7 @@ pub(super) async fn convert_one_attachment(
         "SELECT file_attachments.message_id, content_hash, original_name, media_type, byte_size
          FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id
          WHERE messages.room_id = $1 AND file_attachments.managed_metadata IS NULL
+           AND messages.deleted_at IS NULL
          ORDER BY messages.room_sequence LIMIT 1 FOR UPDATE OF file_attachments",
     )
     .bind(room_id)
@@ -1866,6 +1874,7 @@ pub(super) async fn restore_one_attachment(
                 file_attachments.managed_metadata
          FROM file_attachments JOIN messages ON messages.id = file_attachments.message_id
          WHERE messages.room_id = $1 AND file_attachments.managed_metadata IS NOT NULL
+           AND messages.deleted_at IS NULL
          ORDER BY messages.room_sequence LIMIT 1 FOR UPDATE OF file_attachments",
     ).bind(room_id).fetch_optional(&mut **transaction).await?;
     let Some(row) = row else {

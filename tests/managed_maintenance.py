@@ -15,6 +15,7 @@ OBJECTS = (
     ("rooms", "id", "managed_name"),
     ("rooms", "id", "managed_reaction_key"),
     ("messages", "id", "managed_payload"),
+    ("message_revisions", "message_id, revision", "managed_payload"),
     ("room_requests", "id", "managed_message"),
     ("room_invitations", "id", "managed_message"),
     ("message_reactions", "message_id, user_id, emoji", "managed_emoji"),
@@ -66,6 +67,12 @@ def prepare_samples(base_url, directory):
         with closing(_ws_connect(base_url.replace("http", "ws"), token)) as connection:
             _recv_until(connection, "connected")
             message = send_message(connection, identifier, content="Before maintenance")
+        edited = client.patch(
+            f"{endpoint}/messages/{message['id']}",
+            headers=headers,
+            json={"content": "Before maintenance edited"},
+        )
+        assert edited.status_code == 200, edited.text
         reactions = f"{endpoint}/messages/{message['id']}/reactions"
         assert client.put(reactions, headers=headers, json={"emoji": "😀"}).status_code == 200
         sticker = client.post(f"{endpoint}/stickers", headers=headers, json={
@@ -86,7 +93,14 @@ def prepare_samples(base_url, directory):
     def verify_after_restart():
         with BoundedSession() as reader:
             stored, = get_messages(reader, endpoint, token, message_id=message["id"])
-            assert stored["content"] == "Before maintenance"
+            assert stored["content"] == "Before maintenance edited"
+            history = reader.get(
+                f"{endpoint}/messages/{message['id']}/edits", headers=headers
+            )
+            assert history.status_code == 200, history.text
+            assert [
+                entry["content"] for entry in history.json()["data"]["revisions"]
+            ] == ["Before maintenance edited", "Before maintenance"]
             assert stored["reactions"] == [{"emoji": "😀", "count": 1, "reacted_by_me": True}]
             assert reader.get(download, headers=headers).content == content
             assert reader.get(download).status_code == 401

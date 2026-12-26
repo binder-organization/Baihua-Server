@@ -14,6 +14,7 @@ LOCAL_ONLY = {
     "test_encrypted_chat.py::EncryptedChatTest::test_managed_upgrade_and_downgrade_consent": ("call", TRANSIT),
     "test_files.py::TestFileChat::test_managed_file_uses_ciphertext_and_survives_downgrade": ("call", TRANSIT),
     "test_message_quotes.py::TestMessageQuotes::test_managed_text_quote": ("call", TRANSIT),
+    "test_message_editing.py::TestMessageEditingChatTest::test_managed_edit_history_survives_upgrade_and_downgrade": ("call", TRANSIT),
 }
 
 
