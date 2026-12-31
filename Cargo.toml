@@ -26,7 +26,7 @@ sqlx-core = { version = "=0.8.6", default-features = false, features = ["migrate
 sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["uuid", "chrono", "json", "migrate"] }
 dotenvy = "0.15.7"
 uuid = { version = "1.21.0", features = [ "serde", "v7"] }
-bcrypt = "0.18.0"
+bcrypt = "0.19.3"
 argon2 = { version = "0.5.3", features = ["zeroize"] }
 regex = "1.12.3"
 lazy_static = "1.5.0"
