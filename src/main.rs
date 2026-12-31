@@ -88,7 +88,8 @@ async fn main() -> Result<()> {
     }
 
     println!(
-        "Baihua Server - v0.2.0-develop ({}) by Gavin Zheng",
+        "Baihua Server - v{} ({}) by Gavin Zheng",
+        env!("CARGO_PKG_VERSION"),
         if environment.is_production() {
             "production"
         } else {
