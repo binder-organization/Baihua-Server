@@ -145,7 +145,7 @@ pub async fn service_unavailable(
     request: Request,
     next: Next,
 ) -> Response {
-    if state.shutting_down.load(Ordering::SeqCst) {
+    if state.shutting_down.load(Ordering::SeqCst) || state.deployment_lock_health.is_lost() {
         return ErrorResponse::ServiceUnavailable(
             "The server is shutting down. Please try again later.".to_string(),
         )

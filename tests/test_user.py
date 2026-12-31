@@ -1,14 +1,23 @@
+import json
+import os
 import re
+import struct
 import uuid
+import zlib
 
+import psycopg2
 import pytest
 import requests
+import websocket
+
+from conftest import confirm_password_change
 
 
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 class TestRegister:
@@ -58,7 +67,7 @@ class TestRegister:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -77,7 +86,7 @@ class TestRegister:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         # Register with the same username but different email
@@ -86,7 +95,7 @@ class TestRegister:
             json={
                 "username": uname,
                 "email": f"{uname}_other@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 400
@@ -96,7 +105,7 @@ class TestRegister:
         """Should reject register with empty username string."""
         resp = session.post(
             f"{base_url}/api/v1/user/register",
-            json={"username": "", "email": "a@b.com", "password": "P@ssw0rd!"},
+            json={"username": "", "email": "a@b.com", "password": "Baihua-test-password!"},
         )
         assert resp.status_code == 400
         body = resp.json()
@@ -107,7 +116,7 @@ class TestRegister:
         """Should reject register with empty email string."""
         resp = session.post(
             f"{base_url}/api/v1/user/register",
-            json={"username": "testuser", "email": "", "password": "P@ssw0rd!"},
+            json={"username": "testuser", "email": "", "password": "Baihua-test-password!"},
         )
         assert resp.status_code == 400
         body = resp.json()
@@ -125,10 +134,46 @@ class TestRegister:
         assert body["code"] == "VALIDATION_ERROR"
         assert "password is required" in body["message"].lower()
 
+    def test_password_limit_counts_bytes(self, session: requests.Session, base_url: str):
+        username = _unique("passwordbytes")
+        rejected = session.post(
+            f"{base_url}/api/v1/user/register",
+            json={
+                "username": username,
+                "email": f"{username}@example.com",
+                "password": "界" * 342,
+            },
+        )
+        assert rejected.status_code == 400, rejected.text
+        assert "Password must be at most 1024 bytes." in rejected.json()["message"]
+
+        accepted = session.post(
+            f"{base_url}/api/v1/user/register",
+            json={
+                "username": username,
+                "email": f"{username}@example.com",
+                "password": "界" * 341,
+            },
+        )
+        assert accepted.status_code == 201, accepted.text
+
+        login = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"username": username, "password": "界" * 341},
+        )
+        assert login.status_code == 200, login.text
+
+        too_long = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"username": username, "password": "界" * 341 + "ab"},
+        )
+        assert too_long.status_code == 400, too_long.text
+        assert "Password must be at most 1024 bytes." in too_long.json()["message"]
+
 
 class TestLogin:
     def test_missing_username(self, session: requests.Session, base_url: str):
-        """Login without username should fail validation."""
+        """Login without either identifier should fail validation."""
         resp = session.post(
             f"{base_url}/api/v1/user/login",
             json={"password": "somepass"},
@@ -137,7 +182,7 @@ class TestLogin:
 
         body = resp.json()
         assert body["code"] == "VALIDATION_ERROR"
-        assert "username is required" in body["message"].lower()
+        assert "username or email is required" in body["message"].lower()
 
     def test_missing_password(self, session: requests.Session, base_url: str):
         """Login without password should fail validation."""
@@ -176,7 +221,7 @@ class TestLogin:
         assert resp.status_code == 400
         body = resp.json()
         assert body["code"] == "VALIDATION_ERROR"
-        assert "username is required" in body["message"].lower()
+        assert "username or email is required" in body["message"].lower()
 
     def test_empty_username_string(self, session: requests.Session, base_url: str):
         """Should reject login with empty username string."""
@@ -187,7 +232,31 @@ class TestLogin:
         assert resp.status_code == 400
         body = resp.json()
         assert body["code"] == "VALIDATION_ERROR"
-        assert "username is required" in body["message"].lower()
+        assert "username or email is required" in body["message"].lower()
+
+    def test_email_without_username_passes_validation(
+        self, session: requests.Session, base_url: str
+    ):
+        response = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"email": "nobody@example.com", "password": "somepass"},
+        )
+        assert response.status_code == 401, response.text
+        assert response.json()["code"] == "AUTHENTICATION_ERROR"
+
+    def test_username_and_email_together_are_rejected(
+        self, session: requests.Session, base_url: str
+    ):
+        response = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={
+                "username": "someone",
+                "email": "someone@example.com",
+                "password": "somepass",
+            },
+        )
+        assert response.status_code == 400, response.text
+        assert response.json()["code"] == "VALIDATION_ERROR"
 
     def test_empty_password_string(self, session: requests.Session, base_url: str):
         """Should reject login with empty password string."""
@@ -210,6 +279,29 @@ class TestLogin:
 
         body = resp.json()
         assert body["code"] == "AUTHENTICATION_ERROR"
+
+    def test_unknown_account_and_wrong_password_return_same_error(
+        self, session: requests.Session, base_url: str
+    ):
+        username = _unique("loginerror")
+        registered = session.post(
+            f"{base_url}/api/v1/user/register",
+            json={
+                "username": username,
+                "email": f"{username}@example.com",
+                "password": "Baihua-test-password!",
+            },
+        )
+        assert registered.status_code == 201, registered.text
+        responses = [
+            session.post(
+                f"{base_url}/api/v1/user/login",
+                json={"username": account, "password": "Wrong-password!"},
+            )
+            for account in (username, _unique("unknownaccount"))
+        ]
+        assert all(response.status_code == 401 for response in responses)
+        assert responses[0].json()["message"] == responses[1].json()["message"]
 
 class TestValidationMiddleware:
     """Tests for shared middleware behavior (validate_json_body)."""
@@ -267,7 +359,7 @@ class TestLoginFullFlow:
         """Full flow: register a user, then login, expect token back."""
         uname = _unique("flowtest")
         email = f"{uname}@example.com"
-        password = "C0rrect!pass"
+        password = "Baihua-correct-password!"
 
         # Register
         reg = session.post(
@@ -293,10 +385,10 @@ def _auth(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
-class TestRegisterUuidUsernameRejected:
-    """Registration must reject usernames that parse as a UUID."""
+class TestRegisterIdentifierShapedUsername:
+    """Identifier-shaped usernames are unambiguous when lookup uses names only."""
 
-    def test_uuid_username_rejected(
+    def test_identifier_shaped_username_allowed(
         self, session: requests.Session, base_url: str
     ) -> None:
         uname = str(uuid.uuid4())
@@ -305,13 +397,12 @@ class TestRegisterUuidUsernameRejected:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
-        assert resp.status_code == 400, resp.text
-        body = resp.json()
-        assert body["code"] == "VALIDATION_ERROR"
-        assert "uuid" in body["message"].lower()
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["data"]["user"]["username"] == uname
+        assert "id" not in resp.json()["data"]["user"]
 
     def test_uuid_like_username_still_allowed(
         self, session: requests.Session, base_url: str
@@ -324,7 +415,7 @@ class TestRegisterUuidUsernameRejected:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -343,62 +434,62 @@ class TestPublicProfile:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
         return body["data"]["token"], body["data"]["user"]
 
-    def test_get_by_id_without_auth(
+    def test_get_by_username_without_auth(
         self, session: requests.Session, base_url: str
     ) -> None:
         _, user = self._register_and_login(
             session, base_url, prefix="pubprof"
         )
-        resp = session.get(f"{base_url}/api/v1/user/{user['id']}")
+        resp = session.get(f"{base_url}/api/v1/user/{user['username']}")
         assert resp.status_code == 401, resp.text
         assert resp.json()["code"] == "AUTHENTICATION_ERROR"
 
-    def test_get_by_id_returns_public_fields(
+    def test_get_by_username_returns_public_fields(
         self, session: requests.Session, base_url: str
     ) -> None:
         token, user = self._register_and_login(
             session, base_url, prefix="pubprof"
         )
         resp = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["code"] == "SUCCESS"
         data = body["data"]["user"]
-        assert data["id"] == user["id"]
+        assert "id" not in data
         assert data["username"] == user["username"]
         assert data["nickname"] is None
-        for private_key in ("email", "phone_number", "is_active", "created_at"):
+        for private_key in ("email", "phone_number", "is_enabled", "created_at"):
             assert private_key not in data
 
-    def test_get_by_username_matches_by_id(
+    def test_get_by_username_ignores_case(
         self, session: requests.Session, base_url: str
     ) -> None:
         token, user = self._register_and_login(
             session, base_url, prefix="pubprof"
         )
         by_id = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username'].upper()}", headers=_auth(token)
         )
         by_name = session.get(
             f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert by_id.status_code == 200, by_id.text
         assert by_name.status_code == 200, by_name.text
-        assert by_id.json()["data"]["user"]["id"] == by_name.json()["data"]["user"]["id"]
+        assert by_id.json()["data"]["user"] == by_name.json()["data"]["user"]
 
     def test_get_unknown_user_returns_404(
         self, session: requests.Session, base_url: str
@@ -426,13 +517,13 @@ class TestUpdateProfile:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -578,13 +669,13 @@ class TestChangePassword:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -595,7 +686,7 @@ class TestChangePassword:
     ) -> None:
         resp = session.patch(
             f"{base_url}/api/v1/user/me/password",
-            json={"old_password": "P@ssw0rd!", "new_password": "N3w-pass!"},
+            json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
         )
         assert resp.status_code == 401, resp.text
         assert resp.json()["code"] == "AUTHENTICATION_ERROR"
@@ -608,7 +699,7 @@ class TestChangePassword:
         )
         resp = session.patch(
             f"{base_url}/api/v1/user/me/password",
-            json={"old_password": "Wrong-password!", "new_password": "N3w-pass!"},
+            json={"old_password": "Wrong-password!", "new_password": "Baihua-new-password!"},
             headers=_auth(token),
         )
         assert resp.status_code == 401, resp.text
@@ -628,32 +719,80 @@ class TestChangePassword:
         assert resp.status_code == 400, resp.text
         assert resp.json()["code"] == "VALIDATION_ERROR"
 
-    def test_change_password_rotates_login(
+    def test_long_password_change_is_rejected(
         self, session: requests.Session, base_url: str
+    ) -> None:
+        token, user = self._register_and_login(session, base_url, prefix="longchange")
+        response = session.patch(
+            f"{base_url}/api/v1/user/me/password",
+            json={"old_password": "Baihua-test-password!", "new_password": "x" * 1025},
+            headers=_auth(token),
+        )
+        assert response.status_code == 400, response.text
+        assert "Password must be at most 1024 bytes." in response.json()["message"]
+
+        login = session.post(
+            f"{base_url}/api/v1/user/login",
+            json={"username": user["username"], "password": "Baihua-test-password!"},
+        )
+        assert login.status_code == 200, login.text
+
+    def test_change_password_rotates_login(
+        self, session: requests.Session, base_url: str, mail_capture
     ) -> None:
         token, user = self._register_and_login(
             session, base_url, prefix="chgpw"
         )
         resp = session.patch(
             f"{base_url}/api/v1/user/me/password",
-            json={"old_password": "P@ssw0rd!", "new_password": "N3w-pass!"},
+            json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
             headers=_auth(token),
         )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["code"] == "SUCCESS"
-        assert resp.json()["data"] is None
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["data"]["expires_at"]
+        before = session.post(f"{base_url}/api/v1/user/login", json={"username": user["username"], "password": "Baihua-test-password!"})
+        assert before.status_code == 200, before.text
+        confirmation = confirm_password_change(session, base_url, mail_capture, user["email"])
+        assert confirmation.status_code == 200, confirmation.text
+        assert confirmation.json()["data"] is None
 
         old_login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "P@ssw0rd!"},
+            json={"username": user["username"], "password": "Baihua-test-password!"},
         )
         assert old_login.status_code == 401, old_login.text
 
         new_login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "N3w-pass!"},
+            json={"username": user["username"], "password": "Baihua-new-password!"},
         )
         assert new_login.status_code == 200, new_login.text
+
+    def test_change_password_closes_existing_socket(
+        self, session: requests.Session, base_url: str, mail_capture
+    ) -> None:
+        token, user = self._register_and_login(session, base_url, prefix="chgpwsocket")
+        socket = websocket.create_connection(
+            f"{base_url.replace('http', 'ws')}/websocket",
+            suppress_origin=True,
+            header={"authorization": f"Bearer {token}"},
+            timeout=3,
+        )
+        try:
+            assert json.loads(socket.recv())["type"] == "connected"
+            response = session.patch(
+                f"{base_url}/api/v1/user/me/password",
+                json={"old_password": "Baihua-test-password!", "new_password": "Baihua-new-password!"},
+                headers=_auth(token),
+            )
+            assert response.status_code == 202, response.text
+            confirmation = confirm_password_change(session, base_url, mail_capture, user["email"])
+            assert confirmation.status_code == 200, confirmation.text
+            socket.settimeout(3)
+            assert json.loads(socket.recv())["data"]["reason"] == "SESSION_REVOKED"
+            assert socket.recv() == ""
+        finally:
+            socket.close()
 
 
 class TestLogout:
@@ -669,13 +808,13 @@ class TestLogout:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -704,7 +843,7 @@ class TestLogout:
 
         # The pre-logout token must now be rejected everywhere.
         protected = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert protected.status_code == 401, protected.text
         assert protected.json()["code"] == "AUTHENTICATION_ERROR"
@@ -712,14 +851,92 @@ class TestLogout:
         # A fresh login issues a token that works again.
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "P@ssw0rd!"},
+            json={"username": user["username"], "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         new_token = login.json()["data"]["token"]
         ok = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(new_token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(new_token)
         )
         assert ok.status_code == 200, ok.text
+
+    def test_logout_closes_existing_sockets(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, _ = self._register_and_login(session, base_url, prefix="logoutsocket")
+        sockets = [
+            websocket.create_connection(
+                f"{base_url.replace('http', 'ws')}/websocket",
+                suppress_origin=True,
+                header={"authorization": f"Bearer {token}"},
+                timeout=3,
+            )
+            for _ in range(2)
+        ]
+        try:
+            for socket in sockets:
+                assert json.loads(socket.recv())["type"] == "connected"
+            response = session.post(
+                f"{base_url}/api/v1/user/me/logout", headers=_auth(token)
+            )
+            assert response.status_code == 200, response.text
+            for socket in sockets:
+                socket.settimeout(3)
+                assert json.loads(socket.recv())["data"]["reason"] == "SESSION_REVOKED"
+                assert socket.recv() == ""
+        finally:
+            for socket in sockets:
+                socket.close()
+
+    def test_revoked_socket_rejects_every_application_event(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, user = self._register_and_login(session, base_url, prefix="revokedevents")
+        room_id = str(uuid.uuid4())
+        messages = [
+            {"type": "typing", "room_id": room_id},
+            {"type": "pong"},
+            {"type": "send_message", "data": {"room_id": room_id, "content": "text"}},
+            {"type": "encrypt_request", "data": {"room_id": room_id}},
+            {"type": "encrypt_accept", "data": {"room_id": room_id}},
+            {"type": "encrypt_ready", "data": {"room_id": room_id}},
+            {"type": "encrypt_message", "data": {"room_id": room_id}},
+            {"type": "encrypt_leave", "data": {"room_id": room_id}},
+        ]
+        sockets = [
+            websocket.create_connection(
+                f"{base_url.replace('http', 'ws')}/websocket",
+                suppress_origin=True,
+                header={"authorization": f"Bearer {token}"},
+                timeout=3,
+            )
+            for _ in messages
+        ]
+        try:
+            for socket in sockets:
+                assert json.loads(socket.recv())["type"] == "connected"
+            with psycopg2.connect(
+                host=os.environ["POSTGRES_HOST"],
+                port=os.environ["POSTGRES_PORT"],
+                user=os.environ["POSTGRES_USER"],
+                password=os.environ["POSTGRES_PASSWORD"],
+                dbname=os.environ["POSTGRES_DB"],
+            ) as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE users SET token_version = token_version + 1 WHERE username = %s",
+                        (user["username"],),
+                    )
+            for socket, message in zip(sockets, messages):
+                socket.send(json.dumps(message))
+                socket.settimeout(3)
+                error_message = json.loads(socket.recv())
+                assert error_message["type"] == "error"
+                assert error_message["data"]["reason"] == "SESSION_REVOKED"
+                assert socket.recv() == ""
+        finally:
+            for socket in sockets:
+                socket.close()
 
 
 class TestDeleteAccount:
@@ -735,13 +952,13 @@ class TestDeleteAccount:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -802,7 +1019,7 @@ class TestDeleteAccount:
         )
         resp = session.delete(
             f"{base_url}/api/v1/user/me",
-            json={"password": "P@ssw0rd!"},
+            json={"password": "Baihua-test-password!"},
             headers=_auth(token),
         )
         assert resp.status_code == 200, resp.text
@@ -812,7 +1029,7 @@ class TestDeleteAccount:
 
         # The deleted account no longer exists: the old token is rejected...
         protected = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert protected.status_code == 401, protected.text
         assert protected.json()["code"] == "AUTHENTICATION_ERROR"
@@ -820,7 +1037,7 @@ class TestDeleteAccount:
         # ...and the credentials cannot log in again.
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": user["username"], "password": "P@ssw0rd!"},
+            json={"username": user["username"], "password": "Baihua-test-password!"},
         )
         assert login.status_code == 401, login.text
         assert login.json()["code"] == "AUTHENTICATION_ERROR"
@@ -839,13 +1056,13 @@ class TestProfileBioAvatar:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -887,7 +1104,7 @@ class TestProfileBioAvatar:
         assert set_resp.status_code == 200, set_resp.text
 
         resp = session.get(
-            f"{base_url}/api/v1/user/{user['id']}", headers=_auth(token)
+            f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)
         )
         assert resp.status_code == 200, resp.text
         data = resp.json()["data"]["user"]
@@ -953,7 +1170,24 @@ class TestProfileBioAvatar:
 class TestAvatarUpload:
     """POST /api/v1/user/me/avatar uploads an image stored under /static/avatars/."""
 
-    PNG_PAYLOAD = b"\x89PNG\r\n\x1a\n" + b"x" * 100
+    @staticmethod
+    def image_payload(
+        color: bytes = b"\xff\x00\x00", width: int = 1, height: int = 1
+    ) -> bytes:
+        def chunk(name: bytes, data: bytes) -> bytes:
+            return (
+                struct.pack(">I", len(data))
+                + name
+                + data
+                + struct.pack(">I", zlib.crc32(name + data))
+            )
+
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(b"\x00" + color))
+            + chunk(b"IEND", b"")
+        )
 
     @staticmethod
     def _register_and_login(
@@ -965,13 +1199,13 @@ class TestAvatarUpload:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert reg.status_code == 201, reg.text
         login = session.post(
             f"{base_url}/api/v1/user/login",
-            json={"username": uname, "password": "P@ssw0rd!"},
+            json={"username": uname, "password": "Baihua-test-password!"},
         )
         assert login.status_code == 200, login.text
         body = login.json()
@@ -980,18 +1214,16 @@ class TestAvatarUpload:
     def test_upload_avatar_success(
         self, session: requests.Session, base_url: str
     ) -> None:
-        token, _ = self._register_and_login(session, base_url, prefix="avtup")
+        token, user = self._register_and_login(session, base_url, prefix="avtup")
         resp = session.post(
             f"{base_url}/api/v1/user/me/avatar",
-            files={"file": ("a.png", self.PNG_PAYLOAD, "image/png")},
+            files={"file": ("a.png", self.image_payload(), "image/png")},
             headers=_auth(token),
         )
         assert resp.status_code == 200, resp.text
         body = resp.json()
         assert body["code"] == "SUCCESS"
-        assert re.match(
-            r"^/static/avatars/[0-9a-f-]{36}\.png$", body["data"]["user"]["avatar"]
-        ), body["data"]["user"]["avatar"]
+        assert re.fullmatch(r"/static/avatars/[0-9a-f-]{36}\.png", body["data"]["user"]["avatar"])
 
     def test_serve_uploaded_avatar(
         self, session: requests.Session, base_url: str
@@ -999,7 +1231,7 @@ class TestAvatarUpload:
         token, _ = self._register_and_login(session, base_url, prefix="avtsrv")
         upload = session.post(
             f"{base_url}/api/v1/user/me/avatar",
-            files={"file": ("a.png", self.PNG_PAYLOAD, "image/png")},
+            files={"file": ("a.png", self.image_payload(), "image/png")},
             headers=_auth(token),
         )
         assert upload.status_code == 200, upload.text
@@ -1008,14 +1240,74 @@ class TestAvatarUpload:
         resp = session.get(f"{base_url}{avatar_path}")
         assert resp.status_code == 200, resp.text
         assert resp.headers["Content-Type"] == "image/png"
-        assert resp.content == self.PNG_PAYLOAD
+        assert resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+        assert resp.headers["Cache-Control"] == "no-store"
+
+    def test_replacement_uses_independent_media_filename(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, user = self._register_and_login(session, base_url, prefix="avtreplace")
+        first = session.post(
+            f"{base_url}/api/v1/user/me/avatar",
+            files={"file": ("first.png", self.image_payload(), "image/png")},
+            headers=_auth(token),
+        )
+        expected_path = first.json()["data"]["user"]["avatar"]
+        first_bytes = session.get(f"{base_url}{expected_path}").content
+        second = session.post(
+            f"{base_url}/api/v1/user/me/avatar",
+            files={"file": ("second.png", self.image_payload(b"\x00\xff\x00"), "image/png")},
+            headers=_auth(token),
+        )
+        assert first.status_code == second.status_code == 200
+        assert first.json()["data"]["user"]["avatar"] == expected_path
+        assert second.json()["data"]["user"]["avatar"] != expected_path
+        assert session.get(f"{base_url}{expected_path}").status_code == 404
+        assert session.get(f"{base_url}{second.json()['data']['user']['avatar']}").content != first_bytes
+
+    def test_rejects_spoofed_image_content(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, user = self._register_and_login(session, base_url, prefix="avtspoof")
+        response = session.post(
+            f"{base_url}/api/v1/user/me/avatar",
+            files={"file": ("malicious.png", b"\x89PNG\r\n\x1a\n<script>alert(1)</script>", "image/png")},
+            headers=_auth(token),
+        )
+        assert response.status_code == 400
+        assert response.json()["code"] == "VALIDATION_ERROR"
+        assert session.get(f"{base_url}/api/v1/user/{user['username']}", headers=_auth(token)).json()["data"]["user"]["avatar"] is None
+
+    def test_rejects_mismatched_media_type(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, _ = self._register_and_login(session, base_url, prefix="avtmismatch")
+        response = session.post(
+            f"{base_url}/api/v1/user/me/avatar",
+            files={"file": ("disguised.jpg", self.image_payload(), "image/jpeg")},
+            headers=_auth(token),
+        )
+        assert response.status_code == 400
+        assert "does not match" in response.json()["message"]
+
+    def test_rejects_excessive_source_pixels(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        token, _ = self._register_and_login(session, base_url, prefix="avtpixels")
+        response = session.post(
+            f"{base_url}/api/v1/user/me/avatar",
+            files={"file": ("huge.png", self.image_payload(width=5000, height=5000), "image/png")},
+            headers=_auth(token),
+        )
+        assert response.status_code == 400
+        assert "dimensions exceed" in response.json()["message"]
 
     def test_upload_requires_auth(
         self, session: requests.Session, base_url: str
     ) -> None:
         resp = session.post(
             f"{base_url}/api/v1/user/me/avatar",
-            files={"file": ("a.png", self.PNG_PAYLOAD, "image/png")},
+            files={"file": ("a.png", self.image_payload(), "image/png")},
         )
         assert resp.status_code == 401, resp.text
         assert resp.json()["code"] == "AUTHENTICATION_ERROR"

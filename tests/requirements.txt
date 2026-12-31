@@ -3,3 +3,4 @@ requests>=2.31
 psycopg2-binary>=2.9
 websocket-client>=1.8
 tomli>=2.0; python_version < "3.11"
+bcrypt>=5.0

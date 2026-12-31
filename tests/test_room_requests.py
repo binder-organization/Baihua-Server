@@ -8,7 +8,7 @@ Covers the endpoints:
   - POST /api/v1/chat/rooms/requests/{request_id}/accept
   - POST /api/v1/chat/rooms/requests/{request_id}/decline
   - POST /api/v1/chat/rooms/requests/{request_id}/cancel
-  - POST /api/v1/chat/rooms (private-room gate)
+  - POST /api/v1/chat/rooms (named room creation)
 
 The server envelope is {response_id, code, message, data}; success means
 code == "SUCCESS". Errors use codes such as VALIDATION_ERROR,
@@ -41,7 +41,8 @@ import requests
 def _unique(name: str) -> str:
     """Generate a unique username/email to avoid cross-run conflicts."""
     suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
+    name = name.replace("_", "-").lower()
+    return f"{name}-{suffix}"
 
 
 def _auth(token: str) -> dict:
@@ -58,7 +59,7 @@ def _register_user(
         json={
             "username": uname,
             "email": f"{uname}@example.com",
-            "password": "P@ssw0rd!",
+            "password": "Baihua-test-password!",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -72,7 +73,7 @@ def _register_and_login(
     user = _register_user(session, base_url, prefix=prefix)
     login_resp = session.post(
         f"{base_url}/api/v1/user/login",
-        json={"username": user["username"], "password": "P@ssw0rd!"},
+        json={"username": user["username"], "password": "Baihua-test-password!"},
     )
     assert login_resp.status_code == 200, login_resp.text
     body = login_resp.json()
@@ -93,7 +94,7 @@ def _send_request(
     return session.post(
         f"{base_url}/api/v1/chat/rooms/requests",
         json={
-            "receiver_id": receiver_id,
+            "receiver_username": receiver_id,
             "message": message,
             "is_encrypted": is_encrypted,
         },
@@ -130,7 +131,7 @@ def _expire_request(request_id: str) -> None:
 # ── tests ─────────────────────────────────────────────────────────────
 
 class RoomRequestChatTest:
-    """26 scenarios for the room request endpoints and the private-room gate."""
+    """26 scenarios for room requests and the rooms they create."""
 
     # ── R1 ────────────────────────────────────────────────────────────
 
@@ -144,7 +145,7 @@ class RoomRequestChatTest:
 
         resp = session.get(
             f"{base_url}/api/v1/user/search",
-            params={"username": user_b["username"]},
+            params={"username": user_b["username"].upper()},
             headers=_auth(token_a),
         )
         assert resp.status_code == 200, resp.text
@@ -156,7 +157,7 @@ class RoomRequestChatTest:
         assert users[0]["username"] == user_b["username"]
 
         # The search result must never leak private profile fields.
-        for private_key in ("email", "phone_number", "is_active"):
+        for private_key in ("email", "phone_number", "is_enabled"):
             assert private_key not in users[0]
 
     # ── R2 ────────────────────────────────────────────────────────────
@@ -177,7 +178,7 @@ class RoomRequestChatTest:
 
     # ── R3 ────────────────────────────────────────────────────────────
 
-    def test_search_by_user_id(
+    def test_search_by_username_ignores_case(
         self, session: requests.Session, base_url: str
     ) -> None:
         """Search by exact user_id finds the target user."""
@@ -186,7 +187,7 @@ class RoomRequestChatTest:
 
         resp = session.get(
             f"{base_url}/api/v1/user/search",
-            params={"user_id": user_b["id"]},
+            params={"username": user_b["username"].upper()},
             headers=_auth(token_a),
         )
         assert resp.status_code == 200, resp.text
@@ -195,7 +196,7 @@ class RoomRequestChatTest:
 
         users = body["data"]["users"]
         assert len(users) == 1
-        assert users[0]["id"] == user_b["id"]
+        assert "id" not in users[0]
         assert users[0]["username"] == user_b["username"]
 
     # ── R4 ────────────────────────────────────────────────────────────
@@ -234,15 +235,15 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqa")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqb")
 
-        resp = _send_request(session, base_url, token_a, user_b["id"])
+        resp = _send_request(session, base_url, token_a, user_b["username"])
         assert resp.status_code == 201, resp.text
         body = resp.json()
         assert body["code"] == "SUCCESS"
 
         data = body["data"]
         assert data["status"] == "pending"
-        assert data["sender_id"] == user_a["id"]
-        assert data["receiver_id"] == user_b["id"]
+        assert data["sender_username"] == user_a["username"]
+        assert data["receiver_username"] == user_b["username"]
         uuid.UUID(data["request_id"])
 
     # ── R6 ────────────────────────────────────────────────────────────
@@ -253,7 +254,7 @@ class RoomRequestChatTest:
         """Sending a room request to yourself is rejected with 400."""
         token, user = _register_and_login(session, base_url, prefix="rqself")
 
-        resp = _send_request(session, base_url, token, user["id"])
+        resp = _send_request(session, base_url, token, user["username"])
         assert resp.status_code == 400, resp.text
         assert resp.json()["code"] == "BAD_REQUEST_ERROR"
 
@@ -280,10 +281,10 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqdupa")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqdupb")
 
-        first = _send_request(session, base_url, token_a, user_b["id"])
+        first = _send_request(session, base_url, token_a, user_b["username"])
         assert first.status_code == 201, first.text
 
-        second = _send_request(session, base_url, token_a, user_b["id"])
+        second = _send_request(session, base_url, token_a, user_b["username"])
         assert second.status_code == 409, second.text
         assert second.json()["code"] == "CONFLICT_ERROR"
 
@@ -299,7 +300,7 @@ class RoomRequestChatTest:
 
         for bad_message in ("", "\x00\x01", "a" * 501):
             resp = _send_request(
-                session, base_url, token_a, user_b["id"], message=bad_message
+                session, base_url, token_a, user_b["username"], message=bad_message
             )
             assert resp.status_code == 400, resp.text
             assert resp.json()["code"] == "VALIDATION_ERROR"
@@ -314,7 +315,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqpena")
         token_b, _user_b = _register_and_login(session, base_url, prefix="rqpenb")
 
-        sent = _send_request(session, base_url, token_a, _user_b["id"])
+        sent = _send_request(session, base_url, token_a, _user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -343,7 +344,7 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqsenta")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqsentb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -367,12 +368,11 @@ class RoomRequestChatTest:
     def test_accept_creates_room(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Accepting a request creates a private room with exactly the
-        two users as members."""
+        """Accepting a request creates a room with both users as members."""
         token_a, user_a = _register_and_login(session, base_url, prefix="rqacca")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqaccb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -391,12 +391,26 @@ class RoomRequestChatTest:
         room = data["room"]
         room_id = room["id"]
         uuid.UUID(room_id)
-        assert room["is_group"] is False
+        assert "is_group" not in room
+        assert room["member_count"] == 2
 
         members = room["members"]
         assert len(members) == 2
-        assert user_a["id"] in members
-        assert user_b["id"] in members
+        assert user_a["username"] in members
+        assert user_b["username"] in members
+        details = session.get(
+            f"{base_url}/api/v1/chat/rooms/{room_id}",
+            headers=_auth(token_b),
+        )
+        assert details.status_code == 200, details.text
+        roles = {
+            member["username"]: member["role"]
+            for member in details.json()["data"]["members"]
+        }
+        assert roles == {
+            user_a["username"]: "admin",
+            user_b["username"]: "admin",
+        }
 
     # ── R13 ───────────────────────────────────────────────────────────
 
@@ -408,7 +422,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqidema")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqidemb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -439,7 +453,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqonlya")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqonlyb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -477,7 +491,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqdecla")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqdeclb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -511,11 +525,10 @@ class RoomRequestChatTest:
 
     # ── R17 ───────────────────────────────────────────────────────────
 
-    def test_direct_private_room_gated(
+    def test_username_only_creation_rejected(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Without an accepted request, creating a private room directly
-        is rejected with 403 FORBIDDEN_ERROR."""
+        """The retired username-only lookup cannot replace named creation."""
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqgatea")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqgateb")
 
@@ -524,20 +537,24 @@ class RoomRequestChatTest:
             json={"username": user_b["username"]},
             headers=_auth(token_a),
         )
-        assert resp.status_code == 403, resp.text
-        assert resp.json()["code"] == "FORBIDDEN_ERROR"
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["code"] == "VALIDATION_ERROR"
 
     # ── R18 ───────────────────────────────────────────────────────────
 
-    def test_room_gate_after_accept(
+    def test_request_room_can_add_members_and_share_history(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """After an accepted request, direct room creation returns 200
-        with the same room, and both users see it in their room list."""
+        """The administrator can add a third member who can read room history."""
+        from contextlib import closing
+
+        from chat_client import _recv_until, _ws_connect, get_messages, send_message
+
         token_a, user_a = _register_and_login(session, base_url, prefix="rqgate2a")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqgate2b")
+        token_c, user_c = _register_and_login(session, base_url, prefix="rqgate2c")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -546,22 +563,50 @@ class RoomRequestChatTest:
             headers=_auth(token_b),
         )
         assert accept.status_code == 200, accept.text
-        room_id = accept.json()["data"]["room"]["id"]
+        accepted_room = accept.json()["data"]["room"]
+        room_id = accepted_room["id"]
+        room_url = f"{base_url}/api/v1/chat/rooms/{room_id}"
+        assert "is_group" not in accepted_room
 
-        # Direct creation by A now passes the gate (accepted request
-        # exists) and returns the existing room.
-        resp = session.post(
-            f"{base_url}/api/v1/chat/rooms",
-            json={"username": user_b["username"]},
-            headers=_auth(token_a),
+        with closing(
+            _ws_connect(base_url.replace("http", "ws"), token_a)
+        ) as connection:
+            _recv_until(connection, "connected")
+            original = send_message(connection, room_id, content="shared history")
+
+        invitation = session.post(
+            f"{room_url}/invitations",
+            json={"usernames": [user_c["username"]]},
+            headers=_auth(token_b),
         )
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
-        assert body["code"] == "SUCCESS"
-        assert body["data"]["id"] == room_id
+        assert invitation.status_code == 201, invitation.text
+        invitation_id = invitation.json()["data"]["invitations"][0]["id"]
+        joined = session.post(
+            f"{base_url}/api/v1/chat/rooms/invitations/{invitation_id}/accept",
+            headers=_auth(token_c),
+        )
+        assert joined.status_code == 200, joined.text
 
-        # Both users see the room in their room list.
-        for token in (token_a, token_b):
+        detail = session.get(room_url, headers=_auth(token_c))
+        assert detail.status_code == 200, detail.text
+        room = detail.json()["data"]
+        assert "is_group" not in room
+        assert room["member_count"] == 3
+        assert {member["username"] for member in room["members"]} == {
+            user_a["username"],
+            user_b["username"],
+            user_c["username"],
+        }
+        roles = {member["username"]: member["role"] for member in room["members"]}
+        assert roles[user_a["username"]] == "admin"
+        assert roles[user_b["username"]] == "admin"
+        assert roles[user_c["username"]] == "member"
+
+        history = get_messages(session, room_url, token_c)
+        assert any(message["id"] == original["id"] for message in history)
+
+        # All members see the room in their room list.
+        for token in (token_a, token_b, token_c):
             listing = session.get(
                 f"{base_url}/api/v1/chat/rooms",
                 headers=_auth(token),
@@ -580,7 +625,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rquuida")
         token_b, user_b = _register_and_login(session, base_url, prefix="rquuidb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -605,7 +650,7 @@ class RoomRequestChatTest:
         # create request
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
-            json={"receiver_id": random_id, "message": "hello"},
+            json={"receiver_username": random_id, "message": "hello"},
         )
         assert resp.status_code == 401, resp.text
         assert resp.json()["code"] == "AUTHENTICATION_ERROR"
@@ -651,7 +696,7 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqexpa")
         _token_b, user_b = _register_and_login(session, base_url, prefix="rqexpb")
 
-        first = _send_request(session, base_url, token_a, user_b["id"])
+        first = _send_request(session, base_url, token_a, user_b["username"])
         assert first.status_code == 201, first.text
         request_id = first.json()["data"]["request_id"]
 
@@ -659,66 +704,31 @@ class RoomRequestChatTest:
         # marks it expired before any pending-based checks run.
         _expire_request(request_id)
 
-        resend = _send_request(session, base_url, token_a, user_b["id"])
+        resend = _send_request(session, base_url, token_a, user_b["username"])
         assert resend.status_code == 201, resend.text
 
     # ── R22 ───────────────────────────────────────────────────────────
 
-    def test_gate_matches_encryption_flag(
-        self, session: requests.Session, base_url: str
-    ) -> None:
-        """An accepted encrypted request only opens the gate for an
-        encrypted room; creating a non-encrypted room is still blocked."""
-        token_a, _user_a = _register_and_login(session, base_url, prefix="rqenca")
-        token_b, user_b = _register_and_login(session, base_url, prefix="rqencb")
-
-        sent = _send_request(
-            session, base_url, token_a, user_b["id"], is_encrypted=True
-        )
-        assert sent.status_code == 201, sent.text
-        request_id = sent.json()["data"]["request_id"]
-
-        accept = session.post(
-            f"{base_url}/api/v1/chat/rooms/requests/{request_id}/accept",
-            headers=_auth(token_b),
-        )
-        assert accept.status_code == 200, accept.text
-        room_id = accept.json()["data"]["room"]["id"]
-        assert accept.json()["data"]["room"]["is_encrypted"] is True
-
-        # Non-encrypted direct creation stays blocked: the accepted
-        # request matches the encrypted flag only.
-        plain = session.post(
-            f"{base_url}/api/v1/chat/rooms",
-            json={"username": user_b["username"], "is_encrypted": False},
-            headers=_auth(token_a),
-        )
-        assert plain.status_code == 403, plain.text
-        assert plain.json()["code"] == "FORBIDDEN_ERROR"
-
-        # Encrypted direct creation returns the existing encrypted room.
-        encrypted = session.post(
-            f"{base_url}/api/v1/chat/rooms",
-            json={"username": user_b["username"], "is_encrypted": True},
-            headers=_auth(token_a),
-        )
-        assert encrypted.status_code == 200, encrypted.text
-        assert encrypted.json()["code"] == "SUCCESS"
-        assert encrypted.json()["data"]["id"] == room_id
+    def test_account_bound_encryption_requests_are_retired(self, session, base_url):
+        token_a, _ = _register_and_login(session, base_url, prefix="rqenca")
+        _, user_b = _register_and_login(session, base_url, prefix="rqencb")
+        sent = _send_request(session, base_url, token_a, user_b["username"], is_encrypted=True)
+        assert sent.status_code == 409, sent.text
+        plain = _send_request(session, base_url, token_a, user_b["username"])
+        assert plain.status_code == 201, plain.text
 
     # ── R23 ───────────────────────────────────────────────────────────
 
     def test_concurrent_accepts_create_one_room(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Two concurrent accepts of the same request both succeed and
-        yield the same single private room (no duplicate rooms)."""
+        """Two concurrent accepts of the same request yield one room."""
         from concurrent.futures import ThreadPoolExecutor
 
         token_a, user_a = _register_and_login(session, base_url, prefix="rqconc")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqconcb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -737,17 +747,17 @@ class RoomRequestChatTest:
         assert len(room_ids) == 1
         assert all(result["status"] == "accepted" for result in results)
 
-        # Exactly one private room exists between the two users.
+        # Exactly one room is created for the request.
         listing = session.get(
             f"{base_url}/api/v1/chat/rooms",
             headers=_auth(token_a),
         )
         assert listing.status_code == 200, listing.text
         rooms = listing.json()["data"]["rooms"]
-        private_rooms = [
-            room for room in rooms if room["id"] in room_ids and not room["is_group"]
+        created_rooms = [
+            room for room in rooms if room["id"] in room_ids
         ]
-        assert len(private_rooms) == 1
+        assert len(created_rooms) == 1
 
     # ── R24 ───────────────────────────────────────────────────────────
 
@@ -759,7 +769,7 @@ class RoomRequestChatTest:
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqcala")
         token_b, _user_b = _register_and_login(session, base_url, prefix="rqcalb")
 
-        sent = _send_request(session, base_url, token_a, _user_b["id"])
+        sent = _send_request(session, base_url, token_a, _user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -784,7 +794,7 @@ class RoomRequestChatTest:
         assert request_id not in pending_ids
 
         # The pair is free again: a fresh request is accepted.
-        resend = _send_request(session, base_url, token_a, _user_b["id"])
+        resend = _send_request(session, base_url, token_a, _user_b["username"])
         assert resend.status_code == 201, resend.text
 
     # ── R25 ───────────────────────────────────────────────────────────
@@ -797,7 +807,7 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqcalauth")
         token_b, user_b = _register_and_login(session, base_url, prefix="rqcalauthb")
 
-        sent = _send_request(session, base_url, token_a, user_b["id"])
+        sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
 
@@ -842,12 +852,10 @@ class RoomRequestChatTest:
 
     # ── R26 ───────────────────────────────────────────────────────────
 
-    def test_cross_direction_concurrent_accepts_create_one_room(
+    def test_cross_direction_concurrent_accepts_create_distinct_rooms(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """Two pending requests in opposite directions accepted concurrently
-        still yield exactly one private room (the pair-level lock prevents
-        double creation)."""
+        """Opposite requests are independent and each create their own room."""
         from concurrent.futures import ThreadPoolExecutor
 
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqxda")
@@ -855,11 +863,11 @@ class RoomRequestChatTest:
 
         # Both directions can hold a pending request because the unique
         # partial index only guards the same (sender, receiver) pair.
-        req_ab = _send_request(session, base_url, token_a, _user_b["id"])
+        req_ab = _send_request(session, base_url, token_a, _user_b["username"])
         assert req_ab.status_code == 201, req_ab.text
         request_ab = req_ab.json()["data"]["request_id"]
 
-        req_ba = _send_request(session, base_url, token_b, _user_a["id"])
+        req_ba = _send_request(session, base_url, token_b, _user_a["username"])
         assert req_ba.status_code == 201, req_ba.text
         request_ba = req_ba.json()["data"]["request_id"]
 
@@ -885,18 +893,18 @@ class RoomRequestChatTest:
             result_ab = future_ab.result()
             result_ba = future_ba.result()
 
-        # Both accepts must resolve to the same single room.
+        # Each accepted request creates an independent room.
         room_ids = {result_ab["room"]["id"], result_ba["room"]["id"]}
-        assert len(room_ids) == 1
+        assert len(room_ids) == 2
 
-        # Exactly one private room exists between the two users.
+        # Both rooms are listed for the participants.
         listing = session.get(
             f"{base_url}/api/v1/chat/rooms",
             headers=_auth(token_a),
         )
         assert listing.status_code == 200, listing.text
         rooms = listing.json()["data"]["rooms"]
-        private_rooms = [
-            room for room in rooms if room["id"] in room_ids and not room["is_group"]
+        created_rooms = [
+            room for room in rooms if room["id"] in room_ids
         ]
-        assert len(private_rooms) == 1
+        assert len(created_rooms) == 2

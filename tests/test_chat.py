@@ -1,6 +1,6 @@
 import json
-import time
 import uuid
+from contextlib import closing
 from datetime import datetime
 
 import pytest
@@ -8,110 +8,19 @@ import requests
 import websocket
 
 
-# ── helpers (module-level, mirroring test_user.py style) ──────────────
+from conftest import accept_room_invitations
+from database_support import execute_statement
+from chat_client import (
+    _recv, _recv_until, _register_and_login, _unique, _ws_connect,
+    assert_event_absent, send_message,
+)
 
-def _unique(name: str) -> str:
-    """Generate a unique username/email to avoid cross-run conflicts."""
-    suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
-
-
-def _register_user(
-    session: requests.Session, base_url: str, *, prefix: str = "chatuser"
-) -> dict:
-    """Register a user with a unique name and return the user data dict."""
-    uname = _unique(prefix)
-    resp = session.post(
-        f"{base_url}/api/v1/user/register",
-        json={
-            "username": uname,
-            "email": f"{uname}@example.com",
-            "password": "P@ssw0rd!",
-        },
-    )
-    assert resp.status_code == 201, resp.text
-    return resp.json()["data"]["user"]
-
-
-def _register_and_login(
-    session: requests.Session, base_url: str, *, prefix: str = "chatuser"
-) -> tuple[str, dict]:
-    """Register + login a unique user.  Returns (token, user_data)."""
-    user = _register_user(session, base_url, prefix=prefix)
-    login_resp = session.post(
-        f"{base_url}/api/v1/user/login",
-        json={"username": user["username"], "password": "P@ssw0rd!"},
-    )
-    assert login_resp.status_code == 200, login_resp.text
-    body = login_resp.json()
-    assert body["code"] == "SUCCESS"
-    return body["data"]["token"], user
-
-
-# ── WebSocket helpers ──────────────────────────────────────────────
-
-def _ws_connect(ws_base: str, token: str, timeout: int = 10) -> websocket.WebSocket:
-    """Create a WebSocket connection with JWT token in Authorization header."""
-    return websocket.create_connection(
-        f"{ws_base}/websocket",
-        header={"authorization": f"Bearer {token}"},
-        timeout=timeout,
-    )
-
-
-def _recv(ws: websocket.WebSocket, timeout: int = 10) -> dict:
-    """Receive one WebSocket message, parse JSON, with timeout."""
-    ws.settimeout(timeout)
-    raw = ws.recv()
-    return json.loads(raw)
-
-
-def _recv_until(
-    ws: websocket.WebSocket, expected_type: str, timeout: int = 10
-) -> dict:
-    """Consume messages until one of the expected type arrives. Skips others."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            break
-        ws.settimeout(remaining)
-        try:
-            raw = ws.recv()
-            msg = json.loads(raw)
-            if msg["type"] == expected_type:
-                return msg
-        except websocket.WebSocketTimeoutException:
-            break
-    pytest.fail(f"Did not receive '{expected_type}' within {timeout}s")
-
-
-# ── shared state (class-level, survives across test methods) ──────────
-
-# ── tests ─────────────────────────────────────────────────────────────
 
 class ChatTest:
-    """21 scenarios for the /api/v1/chat feature (HTTP + WebSocket)."""
+    """Room scenarios (HTTP + WebSocket)."""
 
-    @pytest.fixture(autouse=True)
-    def _prepare_shared_room(self, request, session: requests.Session, base_url: str):
-        room_scenarios = {
-            "test_s2_idempotent_create",
-            "test_s3_send_message",
-            "test_s4_get_messages_pagination",
-            "test_s6_not_room_member",
-            "test_s7_target_user_not_found",
-            "test_s8_list_rooms",
-            "test_s9_search_users",
-            "test_s17_websocket_rooms_listed_on_connect",
-            "test_s18_websocket_new_message_broadcast",
-            "test_s19_websocket_typing_indicator",
-            "test_s20_websocket_user_online_offline",
-            "test_s21_websocket_leave_stops_messages",
-        }
-        if request.node.name not in room_scenarios:
-            return
-
+    @pytest.fixture
+    def request_room(self, session, base_url):
         self.token_a, self.user_a = _register_and_login(
             session, base_url, prefix="chatrooma"
         )
@@ -121,7 +30,7 @@ class ChatTest:
         request_response = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": self.user_b["id"],
+                "receiver_username": self.user_b["username"],
                 "message": "hello",
                 "is_encrypted": False,
             },
@@ -136,17 +45,37 @@ class ChatTest:
         assert accept_response.status_code == 200, accept_response.text
         self.room_id = accept_response.json()["data"]["room"]["id"]
 
-        if request.node.name == "test_s4_get_messages_pagination":
-            socket = _ws_connect(base_url.replace("http", "ws"), self.token_a)
+    def test_websocket_database_errors_are_private(self, request_room, base_url):
+        with closing(_ws_connect(base_url.replace("http", "ws"), self.token_a)) as connection:
+            _recv_until(connection, "connected")
+            execute_statement(
+                "UPDATE rooms SET next_event_sequence = 9223372036854775807 WHERE id = %s",
+                (self.room_id,),
+            )
             try:
-                _recv(socket)
-                socket.send(json.dumps({
-                    "type": "send_message",
-                    "data": {"room_id": self.room_id, "content": "hello"},
-                }))
-                _recv_until(socket, "message_sent")
+                failure = send_message(connection, self.room_id, expected="error")
+                assert failure == {
+                    "code": "DATABASE_ERROR",
+                    "message": "An internal error occurred. Please try again later.",
+                }
             finally:
-                socket.close()
+                execute_statement(
+                    "UPDATE rooms SET next_event_sequence = 1 WHERE id = %s", (self.room_id,)
+                )
+            assert send_message(connection, self.room_id)["room_sequence"] == 1
+
+    @pytest.fixture
+    def room_with_message(self, request_room, base_url):
+        socket = _ws_connect(base_url.replace("http", "ws"), self.token_a)
+        try:
+            _recv(socket)
+            socket.send(json.dumps({
+                "type": "send_message",
+                "data": {"room_id": self.room_id, "content": "hello"},
+            }))
+            _recv_until(socket, "message_sent")
+        finally:
+            socket.close()
 
     @staticmethod
     def _auth(token: str) -> dict:
@@ -154,23 +83,23 @@ class ChatTest:
 
     # ── S1 ────────────────────────────────────────────────────────────
 
-    def test_s1_create_private_room(
+    def test_s1_create_request_room(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """S1 – Create private room via room request (happy path).
+        """S1 – Create a room via a room request (happy path).
 
         Register user A (login) and user B (login).  A sends B a room
-        request, B accepts it, and the server creates the private room.
+        request, B accepts it, and the server creates the room.
         Expect 201 on the request, 200 on the accept, a UUID room id,
         and exactly 2 members."""
         token_a, user_a = _register_and_login(session, base_url, prefix="chata")
         token_b, user_b = _register_and_login(session, base_url, prefix="chatb")
 
-        # A sends B a private room request
+        # A sends B a room request
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": user_b["id"],
+                "receiver_username": user_b["username"],
                 "message": "hello",
                 "is_encrypted": False,
             },
@@ -194,7 +123,7 @@ class ChatTest:
         pending_ids = [request["id"] for request in pending_data["requests"]]
         assert request_id in pending_ids
 
-        # B accepts the request and the server creates the private room
+        # B accepts the request and the server creates the room
         accept_resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests/{request_id}/accept",
             headers=self._auth(token_b),
@@ -213,29 +142,37 @@ class ChatTest:
         # exactly 2 members containing both A and B
         members = room["members"]
         assert len(members) == 2
-        assert user_a["id"] in members
-        assert user_b["id"] in members
+        assert user_a["username"] in members
+        assert user_b["username"] in members
 
 
     # ── S2 ────────────────────────────────────────────────────────────
 
-    def test_s2_idempotent_create(
+    @pytest.mark.usefixtures("request_room")
+    def test_s2_named_rooms_are_independent(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """S2 – Idempotent create.
+        """S2 – Named rooms do not share identity by member pair.
 
-        Sending the same room-creation request again returns 200 and the
-        same room id."""
-        resp = session.post(
+        Creating two rooms with the same name and initial members yields
+        two independent room identifiers."""
+        first = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"username": self.user_b["username"]},
+            json={"name": "Independent room", "usernames": [self.user_b["username"]]},
             headers=self._auth(self.token_a),
         )
-        assert resp.status_code == 200, resp.text
-        assert resp.json()["data"]["id"] == self.room_id
+        assert first.status_code == 201, first.text
+        second = session.post(
+            f"{base_url}/api/v1/chat/rooms",
+            json={"name": "Independent room", "usernames": [self.user_b["username"]]},
+            headers=self._auth(self.token_a),
+        )
+        assert second.status_code == 201, second.text
+        assert first.json()["data"]["id"] != second.json()["data"]["id"]
 
     # ── S3 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s3_send_message(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -257,7 +194,7 @@ class ChatTest:
             )
             msg = _recv_until(ws, "message_sent")
             data = msg["data"]
-            assert data["sender_id"] == self.user_a["id"]
+            assert data["sender_username"] == self.user_a["username"]
             assert data["content"] == "hello"
             assert data["room_id"] == self.room_id
         finally:
@@ -265,6 +202,7 @@ class ChatTest:
 
     # ── S4 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("room_with_message")
     def test_s4_get_messages_pagination(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -341,6 +279,7 @@ class ChatTest:
 
     # ── S5 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.smoke
     def test_s5_unauthorized_access(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -365,6 +304,8 @@ class ChatTest:
 
     # ── S6 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
+    @pytest.mark.smoke
     def test_s6_not_room_member(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -384,13 +325,17 @@ class ChatTest:
 
     # ── S7 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s7_target_user_not_found(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """S7 – Creating a room with a non-existent username → 404."""
+        """S7 – Creating a room that invites a non-existent user → 404."""
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
-            json={"username": "nonexistent_user_12345"},
+            json={
+                "name": "Target lookup",
+                "usernames": ["nonexistent-user-12345"],
+            },
             headers=self._auth(self.token_a),
         )
         assert resp.status_code == 404, resp.text
@@ -398,6 +343,7 @@ class ChatTest:
 
     # ── S8 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s8_list_rooms(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -405,7 +351,6 @@ class ChatTest:
         create_response = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "pagination-group",
                 "usernames": [self.user_b["username"]],
             },
@@ -456,6 +401,7 @@ class ChatTest:
 
     # ── S9 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s9_search_users(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -476,7 +422,7 @@ class ChatTest:
         assert isinstance(users, list)
         assert len(users) > 0
         for user in users:
-            assert "id" in user
+            assert "id" not in user
             assert "username" in user
             assert "email" not in user
             assert "phone_number" not in user
@@ -502,10 +448,6 @@ class ChatTest:
         resp = session.get(f"{base_url}/greet")
         assert resp.status_code == 200
 
-        # health
-        resp = session.get(f"{base_url}/health")
-        assert resp.status_code == 200
-
         # register
         uname = _unique("s10reg")
         resp = session.post(
@@ -513,7 +455,7 @@ class ChatTest:
             json={
                 "username": uname,
                 "email": f"{uname}@example.com",
-                "password": "P@ssw0rd!",
+                "password": "Baihua-test-password!",
             },
         )
         assert resp.status_code == 201, resp.text
@@ -543,10 +485,10 @@ class ChatTest:
     def test_s12_websocket_invalid_token(
         self, base_url: str
     ) -> None:
-        """S12 – Invalid JWT on WS upgrade → HTTP 401 before upgrade."""
+        """S12 – Invalid access token on WS upgrade → HTTP 401 before upgrade."""
         ws_url = base_url.replace("http", "ws") + "/websocket?token=garbage"
         with pytest.raises(websocket.WebSocketBadStatusException) as exc_info:
-            websocket.create_connection(ws_url, timeout=5)
+            websocket.create_connection(ws_url, suppress_origin=True, timeout=5)
         assert exc_info.value.status_code == 401
 
     # ── S13 ────────────────────────────────────────────────────────────
@@ -624,6 +566,7 @@ class ChatTest:
 
     # ── S17 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s17_websocket_rooms_listed_on_connect(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -639,6 +582,8 @@ class ChatTest:
 
     # ── S18 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
+    @pytest.mark.smoke
     def test_s18_websocket_new_message_broadcast(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -663,12 +608,11 @@ class ChatTest:
                 )
 
                 # A receives ack
-                _recv_until(ws_a, "message_sent")
-
-                # B receives broadcast
-                msg = _recv_until(ws_b, "new_message")
+                confirmation = _recv_until(ws_a, "message_sent")
+                msg = _recv_until(ws_b, "new_message", matches=lambda event:
+                                  event["data"]["id"] == confirmation["data"]["id"])
                 assert msg["data"]["room_id"] == self.room_id
-                assert msg["data"]["sender_id"] == self.user_a["id"]
+                assert msg["data"]["sender_username"] == self.user_a["username"]
                 assert msg["data"]["content"] == "hello from S18"
             finally:
                 ws_a.close()
@@ -677,6 +621,7 @@ class ChatTest:
 
     # ── S19 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s19_websocket_typing_indicator(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -697,7 +642,7 @@ class ChatTest:
 
                 msg = _recv_until(ws_b, "typing")
                 assert msg["data"]["room_id"] == self.room_id
-                assert msg["data"]["user_id"] == self.user_a["id"]
+                assert msg["data"]["username"] == self.user_a["username"]
                 assert msg["data"]["username"] == self.user_a["username"]
                 assert msg["data"]["typing"] is True
             finally:
@@ -705,8 +650,38 @@ class ChatTest:
         finally:
             ws_b.close()
 
+    @pytest.mark.usefixtures("request_room")
+    def test_typing_rejects_nonmember(
+        self, session: requests.Session, base_url: str
+    ) -> None:
+        outsider_token, _ = _register_and_login(
+            session, base_url, prefix="typingoutsider"
+        )
+        websocket_address = base_url.replace("http", "ws")
+        room_member_socket = _ws_connect(websocket_address, self.token_b)
+        try:
+            _recv(room_member_socket)
+            outsider_socket = _ws_connect(websocket_address, outsider_token)
+            try:
+                _recv(outsider_socket)
+                outsider_socket.send(
+                    json.dumps({"type": "typing", "room_id": self.room_id})
+                )
+                error_message = _recv_until(outsider_socket, "error")
+                assert error_message["data"]["message"] == (
+                    "Insufficient permissions: You are not a member of this room."
+                )
+                room_member_socket.settimeout(1)
+                with pytest.raises(websocket.WebSocketTimeoutException):
+                    room_member_socket.recv()
+            finally:
+                outsider_socket.close()
+        finally:
+            room_member_socket.close()
+
     # ── S20 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s20_websocket_user_online_offline(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -722,19 +697,20 @@ class ChatTest:
                 _recv(ws_a)
 
                 msg = _recv_until(ws_b, "user_online")
-                assert msg["data"]["user_id"] == self.user_a["id"]
+                assert msg["data"]["username"] == self.user_a["username"]
                 assert msg["data"]["username"] == self.user_a["username"]
             finally:
                 ws_a.close()
 
             msg = _recv_until(ws_b, "user_offline")
-            assert msg["data"]["user_id"] == self.user_a["id"]
+            assert msg["data"]["username"] == self.user_a["username"]
             assert msg["data"]["username"] == self.user_a["username"]
         finally:
             ws_b.close()
 
     # ── S21 ────────────────────────────────────────────────────────────
 
+    @pytest.mark.usefixtures("request_room")
     def test_s21_websocket_leave_stops_messages(
         self, session: requests.Session, base_url: str
     ) -> None:
@@ -772,7 +748,7 @@ class ChatTest:
                 # B leaves the room
                 resp = session.delete(
                     f"{base_url}/api/v1/chat/rooms/"
-                    f"{self.room_id}/members/{self.user_b['id']}",
+                    f"{self.room_id}/members/{self.user_b['username']}",
                     headers=self._auth(self.token_b),
                 )
                 assert resp.status_code == 200, resp.text
@@ -790,17 +766,7 @@ class ChatTest:
                 _recv_until(ws_a, "message_sent")  # consume ack
 
                 # B should NOT receive this message
-                ws_b.settimeout(3)
-                try:
-                    while True:
-                        raw = ws_b.recv()
-                        m = json.loads(raw)
-                        if m["type"] == "new_message":
-                            pytest.fail(
-                                f"Received new_message after leave: {m}"
-                            )
-                except websocket.WebSocketTimeoutException:
-                    pass  # expected — no message arrived
+                assert_event_absent(ws_b, "new_message")
             finally:
                 ws_a.close()
         finally:
@@ -827,11 +793,11 @@ class ChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="s22a")
         token_b, user_b = _register_and_login(session, base_url, prefix="s22b")
 
-        # A sends B a private room request
+        # A sends B a room request
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": user_b["id"],
+                "receiver_username": user_b["username"],
                 "message": "hello",
                 "is_encrypted": False,
             },
@@ -865,22 +831,11 @@ class ChatTest:
 
                 # B must receive the typing indicator
                 msg = _recv_until(ws_b, "typing", timeout=5)
-                assert msg["data"]["user_id"] == user_a["id"]
                 assert msg["data"]["username"] == user_a["username"]
                 assert msg["data"]["typing"] is True
 
                 # A must NOT receive the typing indicator
-                ws_a.settimeout(3)
-                try:
-                    while True:
-                        raw = ws_a.recv()
-                        m = json.loads(raw)
-                        if m["type"] == "typing":
-                            pytest.fail(
-                                f"A received their own typing indicator: {m}"
-                            )
-                except websocket.WebSocketTimeoutException:
-                    pass  # expected — no typing broadcast to sender
+                assert_event_absent(ws_a, "typing")
             finally:
                 ws_b.close()
         finally:
@@ -901,7 +856,7 @@ class TestDeletedAccountPreservesChat:
     def test_rooms_and_messages_survive_account_deletion(
         self, session: requests.Session, base_url: str
     ) -> None:
-        """A and B chat in a private room, A deletes the account.
+        """A and B chat in a request-created room, A deletes the account.
 
         B must still see the room and every message, with A's
         references nulled out (sender_id / created_by)."""
@@ -912,7 +867,6 @@ class TestDeletedAccountPreservesChat:
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={
-                "is_group": True,
                 "name": "del-test-group",
                 "usernames": [user_b["username"]],
             },
@@ -920,6 +874,7 @@ class TestDeletedAccountPreservesChat:
         )
         assert resp.status_code == 201, resp.text
         room_id = resp.json()["data"]["id"]
+        accept_room_invitations(session, base_url, resp.json()["data"]["invitations"])
 
         # A sends a message over WebSocket.
         ws_base = base_url.replace("http", "ws")
@@ -933,14 +888,14 @@ class TestDeletedAccountPreservesChat:
                 })
             )
             ack = _recv_until(ws_a, "message_sent")
-            assert ack["data"]["sender_id"] == user_a["id"]
+            assert ack["data"]["sender_username"] == user_a["username"]
         finally:
             ws_a.close()
 
         # A deletes the account (password verified).
         del_resp = session.delete(
             f"{base_url}/api/v1/user/me",
-            json={"password": "P@ssw0rd!"},
+            json={"password": "Baihua-test-password!"},
             headers=self._auth(token_a),
         )
         assert del_resp.status_code == 200, del_resp.text
@@ -954,7 +909,7 @@ class TestDeletedAccountPreservesChat:
         messages = msgs.json()["data"]["messages"]
         assert len(messages) == 1, messages
         assert messages[0]["content"] == "bye from A"
-        assert messages[0]["sender_id"] is None
+        assert messages[0]["sender_username"] is None
 
         # B still sees the room detail; A's creator reference is null.
         detail = session.get(
