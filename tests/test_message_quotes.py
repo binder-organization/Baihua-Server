@@ -228,3 +228,21 @@ class TestMessageQuotes:
             reply = send_message(connection,room_id,quote)
             stored, = get_messages(session,f"{base_url}/api/v1/chat/rooms/{room_id}",token,message_id=reply["id"])
             assert stored["quote"] == {**quote,"available":True}
+
+            second = send_message(connection, room_id, quote)
+            address = f"{base_url}/api/v1/chat/rooms/{room_id}"
+            page = get_messages(session, address, token, limit=10)
+            replies = [item for item in page if item["id"] in (reply["id"], second["id"])]
+            assert len(replies) == 2
+            assert all(item["quote"] == {**quote, "available": True} for item in replies)
+            edited = session.patch(f"{address}/messages/{original['id']}",
+                                   headers=authorization(token), json={"content": "A"})
+            assert edited.status_code == 200
+            page = get_messages(session, address, token, limit=10)
+            replies = [item for item in page if item["id"] in (reply["id"], second["id"])]
+            assert all("range" not in item["quote"] for item in replies)
+            deleted = session.delete(f"{address}/messages/{original['id']}", headers=authorization(token))
+            assert deleted.status_code == 200
+            page = get_messages(session, address, token, limit=10)
+            replies = [item for item in page if item["id"] in (reply["id"], second["id"])]
+            assert all(item["quote"] == {"message_id": original["id"], "available": False} for item in replies)

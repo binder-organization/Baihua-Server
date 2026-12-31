@@ -50,3 +50,128 @@ Each invocation writes into its own directory under `tests/logs/reports/`. The w
 - `results.xml` provides JUnit results. The structured reports exclude raw parameter values, exception bodies, credentials, mail contents and server logs. Treat local diagnostic logs separately.
 
 Read existing reports with `python3 tests/summarize_reports.py tests/logs/reports`. Use separate input directories for cold builds, warm builds and different runner sizes. The summary groups comparable modes and prints the median from five successful samples and the 95th percentile from twenty. These are runner durations. Measure total workflow latency, image construction and queue time separately. Compare the common cases across both environments before attributing a slowdown to the test language.
+
+## Stage three deployment and concurrency checks
+
+Run formatting and linting once after the changes, followed by the unit tests,
+`check_runner.py`, the complete local suite with `--verify-rewrap`, and the complete
+container suite. Run `check_database_roles.py`, `check_deployment_lock.py`,
+`check_security_startup.py`, `check_deployments.py` and `check_recovery.py` against
+the same final source and freshly built server image. The deployment lock check
+also interrupts an active upload, restarts PostgreSQL and interrupts then resumes
+offline maintenance. It never operates on the development project.
+
+`test_revocation_races.py` races refresh and login against global logout with an
+expired session, bypasses in-process notifications to check socket authorization,
+revokes each upload authorization scope, interrupts downloads after revocation,
+and resumes a download with a refreshed credential. Stream interruption is
+measured at the client; already buffered bytes are not proof of a server send
+after revocation. The suite retains the request identifiers for unexpected errors.
+Server database diagnostics log error codes, table and constraint names without
+logging row values. The earlier intermittent logout failure has no established
+root cause; passing stress repetitions is evidence of coverage, not proof that
+all scheduling orders are safe.
+
+Install the optional browser tools with `python3 -m pip install playwright` and
+`python3 -m playwright install chromium`. Then run
+`python3 tests/check_deployments.py --deployment standard --browser`. Chromium
+uses a disposable context and ignores only the test certificate. The probe
+loads a route-fulfilled same-origin HTML document because API responses carry
+`default-src 'none'`, and disables the Chromium local-network-access WebSocket
+check for localhost. The check uses the actual Nginx entry and verifies login,
+protected cookie attributes, cookie refresh, WebSocket authentication, cookie
+clearing, cross-origin preflight rejection and server recreation. No personal
+browser profile is accessed.
+
+For performance measurements, run:
+
+```bash
+python3 tests/check_performance.py --output tests/logs/performance.json
+```
+
+Optionally pass `--baseline-binary /absolute/path/to/previous/baihua-server` for a
+binary built from the same schema baseline. The script adds a three-millisecond
+delay to the local Transit fixture and measures ordinary and managed pages of
+10, 50 and 100 messages with text, repeated quotes, attachments and reactions.
+It also measures 1, 10 and 50 receiving connections, history requests with 0,
+2, 4 and 8 concurrent uploads, and one-mebibyte downloads for both binaries.
+The history data set is shared; fanout, download and upload-load cases use
+fresh rooms or accounts for each binary. Connection states and database
+statement counts come from PostgreSQL; they are not client-side pool acquisition
+times. Reports include raw aggregate samples and medians; five samples do not
+support a tail percentile or a production capacity claim. Test credentials,
+message contents and keys are never written into the performance report. Keep
+the same hardware, configuration and fixture delays when comparing results.
+
+### Stage three verification results
+
+The 2026-12-31 run used macOS 27.0.1 on arm64, Python 3.14.11, PostgreSQL 18.6
+and Chromium 161.0.8219.4. The baseline binary was built from commit `9ff7b8f`
+before the working-tree changes.
+
+The first complete local run with `--verify-rewrap` reported 240 passed and one
+failure: `test_rotation_recovery_and_socket_reauthentication` received HTTP 500
+with `session_refresh_tokens_check1`. A focused login and refresh stress loop
+also reproduced `user_sessions_check4`, and the database clock stepped backwards
+by about 0.2 seconds once in 20,000 round-trip readings. Session, token and
+device timestamp writes now use `GREATEST(...)` with the row timestamps they
+must not precede. The new
+`test_wall_clock_rollback_keeps_session_updates_available` shifts stored
+timestamps into the future and covers refresh, login replacement and global
+logout. After the fix the complete local run passed 242 tests and verified
+managed key rotation, retry, restart and readback. The complete container run
+passed 235 tests with seven expected fixture skips. The six affected local
+files were rerun separately (110 passed), as was their container selection
+(109 passed, one expected skip). The 18 unit tests, 12 runner checks,
+`check_database_roles.py`, `check_recovery.py`, `check_deployment_lock.py`,
+`check_security_startup.py` (10 rejection scenarios) and all four
+`check_deployments.py --browser` deployments passed on the final source.
+
+The first deployment lock attempt before the fix failed after its database
+restart with a connection-pool timeout; an immediate rerun passed, as did the
+post-fix run. The source of that timeout was not established. The browser probe
+initially loaded `/greet`, whose `default-src 'none'` policy blocked its fetch.
+It now uses a route-fulfilled same-origin HTML document and disables the
+Chromium local-network-access WebSocket check for localhost. All four
+deployment modes then passed.
+
+#### Performance comparison
+
+Each of two baseline-versus-current runs shared the same fixture, configuration
+and history data set for both binaries. Each value is a median of five warm
+samples; the first request and the individual samples remain in the report.
+
+| Managed quote page size | Baseline run 1 | Current run 1 | Baseline run 2 | Current run 2 |
+|---:|---:|---:|---:|---:|
+| 10 messages | 146.9 | 99.5 | 132.5 | 86.8 |
+| 50 messages | 550.0 | 328.9 | 532.9 | 320.1 |
+| 100 messages | 1071.1 | 566.4 | 1058.9 | 550.0 |
+
+Values are milliseconds. Transit reveal calls for those pages were 20, 100 and
+200 before and 11, 51 and 101 after, in both runs. The other 21 history cases
+did not change in a consistent direction across the two runs (percentage change
+between -36% and +70%). With five warm samples per case, those differences are
+not attributable to the change.
+
+The remaining medians were:
+
+| Workload (median milliseconds) | Baseline 1 | Current 1 | Baseline 2 | Current 2 |
+|---|---:|---:|---:|---:|
+| Receive fanout, 1 distinct account | 13.4 | 13.0 | 15.9 | 11.1 |
+| Receive fanout, 10 distinct accounts | 18.5 | 28.5 | 22.0 | 41.9 |
+| Receive fanout, 50 distinct accounts | 24.1 | 40.5 | 28.6 | 28.8 |
+| Receive fanout, 50 connections for one account | 27.0 | 32.4 | 29.1 | 28.4 |
+| History request with 0 uploads | 18.9 | 19.1 | 18.9 | 18.9 |
+| History request with 2 uploads | 16.1 | 17.9 | 16.2 | 20.3 |
+| History request with 4 uploads | 12.1 | 21.3 | 19.8 | 21.7 |
+| History request with 8 uploads | 17.9 | 33.9 | 16.6 | 22.1 |
+| One-mebibyte download | 1179.1 | 1256.5 | 1169.8 | 1186.3 |
+
+These fanout and upload-load medians were noisy. A control run with the same
+binary on both sides measured 24.0 against 18.6 milliseconds for the 10-receiver
+fanout and 20.7 against 16.1 milliseconds for the eight-upload case. The
+five-sample medians therefore do not establish a regression, and no capacity
+conclusion follows. No request failed at any tested upload count, and
+PostgreSQL showed 2, 4 and 8 `idle in transaction` connections while the
+corresponding upload connections were held. The configured download rate was
+eight mebibits per second.

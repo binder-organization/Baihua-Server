@@ -151,12 +151,12 @@ pub async fn login(
                 "Replacement requires a new device.".to_string(),
             ));
         }
-        let result = sqlx::query("UPDATE login_devices SET display_name = COALESCE($3, display_name), last_seen_at = $4 WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL")
+        let result = sqlx::query("UPDATE login_devices SET display_name = COALESCE($3, display_name), last_seen_at = GREATEST($4, created_at, last_seen_at) WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL")
             .bind(device_identifier).bind(user.id).bind(&device_name).bind(created_at).execute(&mut *transaction).await?;
         if result.rows_affected() != 1 {
             return Err(ErrorResponse::NotFound("Device not found.".to_string()));
         }
-        replaced_sessions = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = $2, revocation_reason = CASE WHEN expires_at <= $2 OR idle_expires_at <= $2 THEN 'expired' ELSE 'replaced' END WHERE device_id = $1 AND revoked_at IS NULL RETURNING id")
+        replaced_sessions = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = GREATEST($2, created_at, last_used_at), revocation_reason = CASE WHEN expires_at <= $2 OR idle_expires_at <= $2 THEN 'expired' ELSE 'replaced' END WHERE device_id = $1 AND revoked_at IS NULL RETURNING id")
             .bind(device_identifier).bind(created_at).fetch_all(&mut *transaction).await?;
         device_identifier
     } else {
@@ -172,12 +172,12 @@ pub async fn login(
             }
             let oldest: Uuid = sqlx::query_scalar("SELECT devices.id FROM login_devices devices WHERE devices.user_id = $1 AND devices.revoked_at IS NULL ORDER BY EXISTS(SELECT 1 FROM user_sessions sessions WHERE sessions.device_id = devices.id AND sessions.revoked_at IS NULL AND sessions.expires_at > $2 AND sessions.idle_expires_at > $2), devices.last_seen_at, devices.id LIMIT 1")
                 .bind(user.id).bind(created_at).fetch_one(&mut *transaction).await?;
-            sqlx::query("UPDATE login_devices SET revoked_at = $2 WHERE id = $1")
+            sqlx::query("UPDATE login_devices SET revoked_at = GREATEST($2, created_at, last_seen_at) WHERE id = $1")
                 .bind(oldest)
                 .bind(created_at)
                 .execute(&mut *transaction)
                 .await?;
-            replaced_sessions = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = $2, revocation_reason = 'device_revoked' WHERE device_id = $1 AND revoked_at IS NULL RETURNING id")
+            replaced_sessions = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = GREATEST($2, created_at, last_used_at), revocation_reason = 'device_revoked' WHERE device_id = $1 AND revoked_at IS NULL RETURNING id")
                 .bind(oldest).bind(created_at).fetch_all(&mut *transaction).await?;
         } else if user_login.replace_oldest_device {
             return Err(ErrorResponse::Validation(

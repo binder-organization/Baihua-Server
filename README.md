@@ -285,3 +285,34 @@ We sincerely thank the following individuals for their outstanding contributions
 
 ## License
 [Apache v2](LICENSE), Copyright 2026 Gavin Zheng.
+
+### Stage three operational boundaries
+
+Browser sessions should use the same HTTPS origin as the account service. The
+origin allowlist does not enable cross-origin resource sharing: the standard
+entry does not grant credentialed cross-origin preflight requests. Serve a web
+client behind the same origin, and keep its exact origin in `BAIHUA_ALLOWED_ORIGINS`.
+See [the test guide](tests/README.md#stage-three-deployment-and-concurrency-checks)
+for the real-browser proxy check and the isolated fault and performance checks.
+
+Each uploaded avatar receives a new media address. Clients must use the address
+returned by the latest upload or profile response. The previous media file is
+retired after a successful replacement. This prevents an old deployment's failed
+upload from restoring over a new deployment's avatar. An uncertain database
+commit retains its new file until a fenced reference check can establish that it
+is unused; operators should investigate a reconciliation warning before deleting
+files manually.
+
+Managed history reuses the decoded quote length only within one request, keyed
+by room, message and the exact encrypted envelope. Visibility checks still run for
+every selected message. Download permissions are still checked before each
+64-kibibyte block after rate-limit waiting. Larger blocks and permission caching
+have not been introduced.
+
+The 2026-12-31 verification passed the complete local suite (242 tests) with
+offline rewrap, the complete container suite (235 passed and 7 expected fixture
+skips), the deployment checks and the isolated fault checks. Managed quote
+pages at 100 messages still performed the 100 per-message payload reveals but
+shared one quote reveal, cutting Transit calls from 200 to 101. See the
+[stage three verification results](tests/README.md#stage-three-verification-results)
+for the recorded failure, the reruns and both comparison tables.

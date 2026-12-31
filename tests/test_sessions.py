@@ -201,3 +201,49 @@ class TestSessionRefresh:
         response = session.post(f"{base_url}/api/v1/user/me/logout-current", headers=authorization(replacement))
         assert response.status_code == 200, response.text
         assert session.get(session_url(base_url), headers=authorization(replacement)).json()["reason"] == "SESSION_REVOKED"
+
+    def test_wall_clock_rollback_keeps_session_updates_available(self, session, base_url):
+        def move_session_forward(session_identifier):
+            with database_connection() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "UPDATE user_sessions SET created_at = clock_timestamp() + interval '2 seconds', "
+                        "last_used_at = clock_timestamp() + interval '2 seconds' WHERE id = %s",
+                        (session_identifier,),
+                    )
+                    cursor.execute(
+                        "UPDATE session_access_tokens SET created_at = clock_timestamp() + interval '2 seconds' "
+                        "WHERE session_id = %s",
+                        (session_identifier,),
+                    )
+                    cursor.execute(
+                        "UPDATE session_refresh_tokens SET created_at = clock_timestamp() + interval '2 seconds' "
+                        "WHERE session_id = %s",
+                        (session_identifier,),
+                    )
+                    cursor.execute(
+                        "UPDATE login_devices SET created_at = clock_timestamp() + interval '2 seconds', "
+                        "last_seen_at = clock_timestamp() + interval '2 seconds' WHERE id = "
+                        "(SELECT device_id FROM user_sessions WHERE id = %s)",
+                        (session_identifier,),
+                    )
+
+        username = register(session, base_url)
+        credentials = login(session, base_url, username, "Clock")
+        move_session_forward(credentials["session"]["id"])
+        refresh_url = f"{base_url}/api/v1/user/session/refresh"
+        response = session.post(refresh_url, json={
+            "refresh_token": credentials["refresh_token"], "request_identifier": str(uuid.uuid4()),
+        })
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["refresh_generation"] == 1
+        response = session.post(f"{base_url}/api/v1/user/login", json={
+            "username": username, "password": PASSWORD, "device_id": credentials["device"]["id"],
+        })
+        assert response.status_code == 200, response.text
+        replacement = response.json()["data"]
+        assert session.get(session_url(base_url), headers=authorization(credentials)).status_code == 401
+        move_session_forward(replacement["session"]["id"])
+        response = session.post(f"{base_url}/api/v1/user/me/logout", headers=authorization(replacement))
+        assert response.status_code == 200, response.text
+        assert session.get(session_url(base_url), headers=authorization(replacement)).json()["reason"] == "SESSION_REVOKED"

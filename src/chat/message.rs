@@ -276,11 +276,16 @@ fn quote_range_is_valid(range: &Value, maximum: u64) -> bool {
     start < end && end <= maximum
 }
 
+// Request-local lengths reuse only envelopes selected by the visibility query.
+// The exact envelope binds the cached value to its version and encrypted context.
+type QuotedMessageLengths = std::collections::HashMap<(Uuid, Uuid, Vec<u8>), u64>;
+
 async fn build_message_view(
     state: &ServerState,
     room_id: Uuid,
     row: &sqlx::postgres::PgRow,
     reaction_summary: Option<&std::collections::HashMap<String, (i64, bool)>>,
+    quoted_lengths: &mut QuotedMessageLengths,
 ) -> Result<Value, ErrorResponse> {
     let message_id = row.get::<Uuid, _>("id");
     let managed_payload = managed::reveal::<ProtectedMessage>(
@@ -323,17 +328,24 @@ async fn build_message_view(
             let quoted_message_id = row
                 .get::<Option<Uuid>, _>("quoted_message_id")
                 .ok_or_else(managed::integrity_failure)?;
-            let quoted_message: ProtectedMessage = managed::reveal(
-                state,
-                message_context(room_id, quoted_message_id),
-                Some(quoted_payload),
-                None,
-            )
-            .await?
-            .ok_or_else(managed::integrity_failure)?;
-            quoted_message
-                .content
-                .map_or(0, |content| content.chars().count() as u64)
+            let cache_key = (room_id, quoted_message_id, quoted_payload);
+            if let Some(length) = quoted_lengths.get(&cache_key) {
+                *length
+            } else {
+                let quoted_message: ProtectedMessage = managed::reveal(
+                    state,
+                    message_context(room_id, quoted_message_id),
+                    Some(cache_key.2.clone()),
+                    None,
+                )
+                .await?
+                .ok_or_else(managed::integrity_failure)?;
+                let length = quoted_message
+                    .content
+                    .map_or(0, |content| content.chars().count() as u64);
+                quoted_lengths.insert(cache_key, length);
+                length
+            }
         } else if let Some(byte_count) = row.get::<Option<i32>, _>("quoted_ciphertext_byte_count") {
             byte_count.max(0) as u64
         } else {
@@ -482,7 +494,14 @@ async fn load_message_view(
         return Ok(None);
     };
     let reactions = load_reaction_summaries(state, room_id, &[message_id], viewer_id).await?;
-    let message = build_message_view(state, room_id, &row, reactions.get(&message_id)).await?;
+    let message = build_message_view(
+        state,
+        room_id,
+        &row,
+        reactions.get(&message_id),
+        &mut QuotedMessageLengths::new(),
+    )
+    .await?;
     Ok(Some(message))
 }
 
@@ -587,9 +606,19 @@ pub async fn get_messages(
         load_reaction_summaries(&state, room_id, &message_ids, auth_user.user_id).await?;
 
     let mut messages = Vec::new();
+    let mut quoted_lengths = QuotedMessageLengths::new();
     for row in visible {
         let message_id = row.get::<Uuid, _>("id");
-        messages.push(build_message_view(&state, room_id, row, reactions.get(&message_id)).await?);
+        messages.push(
+            build_message_view(
+                &state,
+                room_id,
+                row,
+                reactions.get(&message_id),
+                &mut quoted_lengths,
+            )
+            .await?,
+        );
     }
 
     let next_cursor = if has_more {

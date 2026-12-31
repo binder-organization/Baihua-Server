@@ -60,15 +60,15 @@ def certificates(directory, environment, algorithm="ML-DSA-44"):
         execute([openssl, *command], environment)
 
 
-def check_deployment(mode):
+def check_deployment(mode, browser=False):
     fixture = TestRun(container_mode=True)
     try:
-        verify_deployment(mode, fixture)
+        verify_deployment(mode, fixture, browser)
     finally:
         fixture.cleanup()
 
 
-def verify_deployment(mode, fixture):
+def verify_deployment(mode, fixture, browser):
     project = fixture.project_name + "-deployment"
     environment = fixture.environment.copy()
     encrypted_port = choose_port()
@@ -77,6 +77,7 @@ def verify_deployment(mode, fixture):
         greeting_port = choose_port()
     environment.update({
         "BAIHUA_DOMAIN": "localhost",
+        "BAIHUA_ALLOWED_ORIGINS": f"https://localhost:{encrypted_port}",
         "BAIHUA_TRUSTED_PROXY_SECRET": os.urandom(32).hex(),
         "BAIHUA_PUBLIC_BIND_ADDRESS": "127.0.0.1",
         "BAIHUA_PUBLIC_PORT": str(encrypted_port),
@@ -200,6 +201,17 @@ def verify_deployment(mode, fixture):
                         time.sleep(1)
                 else:
                     raise RuntimeError("Standard encrypted entry did not become available.") from last_connection_error
+                if browser:
+                    import bcrypt
+                    from browser_probe import check_browser
+                    password = "Baihua-browser-deployment-password!"
+                    password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=4)).decode()
+                    inserted = database_sql(command, environment,
+                        "INSERT INTO users (id, username, email, password, email_verified_at) VALUES "
+                        f"(gen_random_uuid(), 'browser-probe', 'browser@example.test', '{password_hash}', clock_timestamp())")
+                    if inserted.returncode:
+                        raise RuntimeError("Could not prepare the synthetic browser account.")
+                    check_browser(f"https://localhost:{encrypted_port}", "browser-probe", password)
                 redirect = client.get(f"http://localhost:{greeting_port}/api/v1/user/me?probe=1",
                                       allow_redirects=False, timeout=5)
                 assert redirect.status_code == 308
@@ -224,6 +236,9 @@ def verify_deployment(mode, fixture):
                     time.sleep(1)
                 else:
                     raise RuntimeError("Proxy recreation interrupted protected requests.")
+                if browser:
+                    execute([*command, "up", "-d", "--no-deps", "--force-recreate", "--wait", "server"], environment)
+                    check_browser(f"https://localhost:{encrypted_port}", "browser-probe", password)
         else:
             probe = [sys.executable, "tests/post_quantum_probe.py", f"127.0.0.1:{encrypted_port}",
                      "localhost", str(fixture.mail_directory / "root.pem"), "--openssl",
@@ -252,8 +267,9 @@ def verify_deployment(mode, fixture):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--browser", action="store_true")
     parser.add_argument("--deployment", action="append",
                         choices=("standard", "standard-automatic", "post-quantum", "relay"))
     arguments = parser.parse_args()
     for deployment in arguments.deployment or ("standard", "standard-automatic", "post-quantum", "relay"):
-        check_deployment(deployment)
+        check_deployment(deployment, browser=arguments.browser)
