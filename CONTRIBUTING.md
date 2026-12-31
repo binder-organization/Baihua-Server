@@ -59,7 +59,7 @@ When submitting code, please follow these conventions **in order**:
 
 1.  **Code Style**: Run `cargo fmt` and `cargo clippy --locked -- -D warnings` to format and lint your code.
 2.  **Integration Tests**: Run the full test suite with `python3 tests/run_tests.py`. See [Testing](#testing) below for details.
-3.  **Documentation**: Update relevant documentation, including files in the `/docs/` directory, the `README.md` file in the root directory, etc. API documentation is published on the [Baihua Server Documentations](https://binder-organize.github.io/Baihua-Server-Docs). When adding or modifying API documentation, edit the corresponding Markdown files in the [Baihua-Server-Docs](https://github.com/Binder-organize/Baihua-Server-Docs) repository (under `docs/` for English, `i18n/zh-CN/` for Chinese).
+3.  **Documentation**: Update relevant documentation, including files in the `/docs/` directory, the `README.md` file in the root directory, etc. API documentation is published on the [Baihua Server Documentations](https://binder-organize.github.io/Baihua-Server-Docs). The documentation site builds only the versions listed in its `docusaurus.config.ts`; the `docs/` directory is the unreleased working copy and is not published. When adding or modifying API documentation, edit the versioned directories in the [Baihua-Server-Docs](https://github.com/Binder-organize/Baihua-Server-Docs) repository: `versioned_docs/version-<release>/apiv1/` for English and `i18n/zh-CN/docusaurus-plugin-content-docs/version-<release>/apiv1/` for Chinese. Update the corresponding versioned sidebar, and run `npm run build` for both locales.
 
 > [!CAUTION]
 > Please be sure to follow the above rules, otherwise your code may be rejected for merging.

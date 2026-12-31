@@ -17,6 +17,7 @@
 - [目录](#目录)
 - [为什么我们需要白桦](#为什么我们需要白桦)
 - [快速启动](#快速启动)
+- [第三阶段的运行边界](#第三阶段的运行边界)
 - [如何参与白桦的开发](#如何参与白桦的开发)
 - [特别致谢](#特别致谢)
 - [贡献者](#贡献者)
@@ -37,13 +38,14 @@
 ### 前置条件
 
 - **Docker**（用于 PostgreSQL 数据库）
-- **Rust 工具链**（stable，包含 rustfmt 和 clippy）
+- **Rust 1.88.0 工具链**（包含 rustfmt 和 clippy）
+- **CMake、C++ 编译器、OpenSSL 开发头文件和 pkg-config**（用于构建 AWS-LC 和 TLS 依赖）
 - **Python 3.10+**，并执行 `pip install -r tests/requirements.txt`（用于测试）
-- **OpenSSL**（用于创建隔离测试邮件证书）
+- **OpenSSL 3.5 或更高版本**（用于创建隔离测试证书并签署匿名中继策略）
 
 ### 开发模式
 
-本开发版仅支持全新安装。请使用空数据库、独立的应用目录（`BAIHUA_DIR`）和新的存储卷。旧版数据库无法原地升级。
+本发行版仅支持全新安装。请使用空数据库、独立的应用目录（`BAIHUA_DIR`）和新的存储卷。旧版数据库无法原地升级。
 
 ```bash
 # 1. 配置环境变量
@@ -69,6 +71,8 @@ python3 tests/run_tests.py
 ```
 
 使用 `python3 tests/run_tests.py --docker` 在容器内运行服务端。在 macOS 上使用 Colima 时，测试运行器会将临时文件目录放在用户主目录下，以便 Docker 访问绑定挂载。如果手动运行容器并使用其他绑定挂载，请选择与 Colima 虚拟机共享且 `baihua` 用户可写的宿主机目录。
+
+[测试指南](../../tests/README.md)介绍了快速反馈、环境差异、必需用例、维护检查和耗时报告。
 
 ### 生产部署
 
@@ -100,7 +104,7 @@ docker compose --env-file .env.production --profile production up -d --build
 - 将 `BAIHUA_ALLOWED_ORIGINS` 设置为允许使用 Cookie 会话和浏览器 WebSocket 连接的精确来源。
 - 将自动模式证书管理所需的 `BAIHUA_ACME_EMAIL` 设置为运维联系邮箱。
 - 不要将 `.env.production` 提交到版本控制。
-- 升级前备份数据库、头像和文件消息数据卷。
+- 维护或恢复前备份数据库、头像和文件消息数据卷。
 
 启动后包含数据库、服务端和加密公开入口：
 
@@ -112,13 +116,13 @@ docker compose --env-file .env.production --profile production up -d --build
 
 数据库端口只绑定到部署主机的本地地址，不会暴露到互联网。服务端没有主机端口映射；Nginx 通过受保护的共享 Unix 套接字访问服务端。客户端使用 `https://BAIHUA_DOMAIN:2424` 连接，WebSocket 客户端使用 `wss://BAIHUA_DOMAIN:2424/websocket` 连接。80 端口直接提供明文 `/greet`，并用于证书验证及其他路径的跳转。上传的头像保存在 `baihua-account-avatar-data` 卷，文件消息字节保存在 `baihua-account-file-data` 卷，数据库记录保存在 `baihua-account-postgres-data` 卷。
 
-生产环境要求加密传输时，服务端只接受经由已配置的受保护代理套接字并携带匹配代理共享秘密的加密请求。公开的 `/greet` 接口允许任意来源直接明文访问，无需代理身份验证。所有部署入口均在 80 端口提供该接口，可通过 `BAIHUA_GREETING_PORT` 修改问候端口。其他反向代理必须在终止加密连接后将 `X-Forwarded-Proto` 覆盖为 `https`，将 `X-Real-IP` 设置为客户端地址，并发送匹配的代理共享秘密。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
+生产环境要求加密传输时，服务端只接受经由已配置的受保护代理套接字并携带匹配代理共享秘密的加密请求。公开的 `/greet` 接口允许任意来源直接明文访问，无需代理身份验证。标准部署和严格后量子账户部署的入口在 80 端口提供该接口，可通过 `BAIHUA_GREETING_PORT` 修改问候端口；匿名中继只提供自己的中继入口，不提供 `/greet`。其他反向代理必须在终止加密连接后将 `X-Forwarded-Proto` 覆盖为 `https`，将 `X-Real-IP` 设置为客户端地址，并发送匹配的代理共享秘密。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
 
 严格后量子部署使用[独立的 Compose 文件](../../compose.post-quantum.yml)和[环境变量模板](../../.env.post-quantum.example)，需要自建后量子根证书和兼容客户端。[部署指南](https://binder-organize.github.io/Baihua-Server-Docs/zh-CN/docs/v0.1.5/deployment)说明如何分发证书、授权发信和验收入站连接。
 
 ### 数据库凭证
 
-标准部署将 PostgreSQL 初始化管理员与应用账号分开。`POSTGRES_BOOTSTRAP_PASSWORD` 只传给数据库容器，仅在空数据目录初始化时使用。初始化脚本创建 `POSTGRES_USER` 登录角色（`NOSUPERUSER`、`NOCREATEDB`、`NOCREATEROLE`、`NOREPLICATION`、`NOINHERIT`），将 `POSTGRES_DB` 的所有权交给它，并撤销该数据库对 PUBLIC 的默认访问权限。脚本还会拒绝空的应用密码、与初始化密码相同的应用密码，以及把初始化角色作为应用角色的配置。服务端只接收应用账号和密码。两个 Compose 文件都设置 `BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION=true`，因此启动时还会拒绝具有管理权限、角色成员关系或继承权限的连接角色。
+标准部署将 PostgreSQL 初始化管理员与应用账号分开。`POSTGRES_BOOTSTRAP_PASSWORD` 只传给数据库容器，仅在空数据目录初始化时使用。初始化脚本创建 `POSTGRES_USER` 登录角色（`NOSUPERUSER`、`NOCREATEDB`、`NOCREATEROLE`、`NOREPLICATION`、`NOINHERIT`），将 `POSTGRES_DB` 的所有权交给它，并撤销该数据库对 PUBLIC 的默认访问权限。脚本还会拒绝空的应用密码、与初始化密码相同的应用密码，以及把初始化角色作为应用角色的配置。服务端只接收应用账号和密码。标准部署和严格后量子部署的 Compose 文件都设置 `BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION=true`，因此启动时还会拒绝具有管理权限、角色成员关系或继承权限的连接角色。
 
 初始化脚本只在新的数据目录上运行。仅修改已有数据卷的环境变量不会改变已有角色；在确认权限收紧前，应检查 `current_user`、`pg_roles`、`pg_auth_members` 和数据库所有者。应用角色拥有应用数据库，可以创建基线迁移需要的表、索引、函数和触发器。可使用 `python3 tests/check_database_roles.py` 在一次性环境上验证这些属性。下文的备份与恢复命令通过 `BAIHUA_DB_ROLE` 和 `BAIHUA_DB_PASSWORD` 使用应用角色，而不是初始化账号。
 
@@ -130,11 +134,23 @@ docker compose --env-file .env.production --profile production up -d --build
 
 服务端使用一条专用 PostgreSQL 会话级 advisory lock 连接。与该连接本身（而非业务连接池）的周期探测可以发现锁失效。探测失败或数据库重启时，服务端会用 503 停止接收请求、关闭 WebSocket 连接、停止清理和托管房间转换并退出，让部署系统启动新进程。新进程必须重新取得锁后才能执行迁移和文件校验。`deployment_ownership` 行的行锁和逐行触发器约束数据库写入和文件变更，因此旧进程的事务在接管后无法提交，接管也会等待已在进行的写入完成。启动流程和 `--rewrap-managed-keys` 都使用相同保护。可使用 `python3 tests/check_deployment_lock.py` 在一次性环境上演练失锁、接管和维护互斥。
 
-### 消息权限与文件上传
+### 消息权限
 
 普通房间和托管加密房间按接收者当前的历史权限投递消息、编辑、删除、贴纸和表情回应通知。`since_join` 以最近一次加入时间为准。引用目标不可见时，`quote` 只包含 `message_id` 和 `available: false`。回执、实时事件和历史记录共用数据库保存的 `created_at`。生产环境的 WebSocket 数据库及内部错误只返回错误码和通用提示。
 
-托管加密房间降级为普通房间需要一名现任管理员确认，发起人可以自行确认，双人房间也适用。上传开始时需要有效的访问令牌，传输中令牌正常到期不会中断已受理的上传。提交前仍会复核账号、设备、会话及房间成员资格。上传总时限默认为 7200 秒，由 `file.upload_maximum_duration_secs` 控制。
+### 聊天加密
+
+普通房间可以升级为服务端托管加密；降级为普通房间需要一名现任管理员确认，发起人可以自行确认，双人房间也适用。托管房间的内容和附件在存储时使用 Vault Transit 数据密钥封装进行加密。使用受保护的外部 Vault 代理时，请为账户服务部署添加 [Vault 套接字叠加文件](../../compose.vault.yml)。
+
+新建端到端会话使用独立的匿名中继。[匿名中继的 Compose 部署](../../compose.relay.yml) 提供独立的数据库、源站套接字和公开入口。它需要独立签名的协议准入策略和兼容的客户端实现。[加密与部署指南](https://binder-organize.github.io/Baihua-Server-Docs/zh-CN/docs/v0.1.5/encrypted-chat) 说明队列能力、密文过期和密钥管理。
+
+更换外部 Vault 包装密钥后，停止账户服务，并带上目标密钥版本和常规部署配置运行 `baihua-server --rewrap-managed-keys <version>`。离线执行可以安全重试。
+
+每个数据库和本地文件卷只运行一个服务器实例。文件存储、活动上传跟踪和 WebSocket 连接都只存在于单个服务器进程内。专属的账户数据库部署锁也保护离线维护。多服务器实例需要共享文件存储和分布式协调，当前版本不提供这些能力。
+
+文件上传默认限制为 5 GiB；每个用户的逻辑配额为 50 GiB，每用户最多两个并发上传，等待下一上传分块最长 30 秒。可在 `config.toml` 中通过 `file.max_bytes`、`file.per_user_quota_bytes`、`file.maximum_concurrent_uploads_per_user` 和 `file.upload_idle_timeout_secs` 配置这些值。上传请求不受普通请求超时限制，每个分块都会重置空闲超时。总时限默认为 7200 秒（`file.upload_maximum_duration_secs`）。上传获准开始时需要有效的访问令牌；令牌在传输期间正常过期不会中断已被接受的上传，但完成时账号、设备、会话和房间成员资格必须仍然有效。
+
+容器入口先以 root 身份准备应用目录，然后以 `baihua` 用户运行服务端。如果绑定挂载拒绝更改所有权，只有在 `baihua` 用户仍可写入该挂载目录时，启动才会继续。
 
 ### 公开访问
 
@@ -234,7 +250,19 @@ docker compose --env-file .env.production --profile production up -d reverse-pro
 
 严格后量子部署默认使用项目名 `baihua-post-quantum`。全新安装时通过 `BAIHUA_POST_QUANTUM_PROJECT` 选择尚未使用的项目名，确保使用独立的数据卷。
 
-提交验证工作流对开发、主线和发布分支使用相同策略。对于相同提交以及文件树与已验证父提交一致的合并提交，工作流会复用已记录的验证结果；同时运行 Rust 单元测试，并使用与生产构建一致的 Rust 1.88.0 检查所有目标。集成测试包括容器测试套件和本地模拟测试套件，覆盖 Vault、匿名中继和离线密钥重新包装。`python3 tests/check_deployments.py` 还会使用临时项目和可丢弃的数据卷检查全部三个部署文件；它要求预先构建 `baihua-server-integration:latest`、`baihua-entry-integration:latest`（`strict` 目标）和 `baihua-standard-entry-integration:latest`（`standard` 目标）镜像，并需要具备所需算法的 OpenSSL。可通过 `BAIHUA_TEST_SERVER_IMAGE`、`BAIHUA_TEST_ENTRY_IMAGE`、`BAIHUA_TEST_STANDARD_ENTRY_IMAGE` 或 `BAIHUA_TEST_OPENSSL_BINARY` 指定其他测试镜像或可执行文件。在 Linux 上，`tests/openssl_container.sh` 使用入口镜像中的 OpenSSL，仅共享临时目录和主机网络以执行部署探针。
+拉取请求会验证合并候选提交。`commit validation` 工作流也可以通过 Actions 页面或 `gh workflow run check.yml --ref <branch>` 在任意分支上手动启动；手动运行始终执行完整验证策略。推送可以复用过去 24 小时内对同一提交或文件树相同的父提交的成功的完整推送验证结果。显式重试会要求重新验证。该工作流运行 Python 测试运行器检查、Rust 单元测试，并使用与生产构建器一致的 Rust 1.88.0 检查所有目标。集成测试包括容器测试套件和本地模拟测试套件，覆盖 Vault、匿名中继和离线密钥重新包装。`python3 tests/check_deployments.py` 还会使用临时项目和可丢弃的数据卷检查全部三个部署文件；它要求预先构建 `baihua-server-integration:latest`、`baihua-entry-integration:latest`（`strict` 目标）和 `baihua-standard-entry-integration:latest`（`standard` 目标）镜像，并需要具备所需算法的 OpenSSL。可通过 `BAIHUA_TEST_SERVER_IMAGE`、`BAIHUA_TEST_ENTRY_IMAGE`、`BAIHUA_TEST_STANDARD_ENTRY_IMAGE` 或 `BAIHUA_TEST_OPENSSL_BINARY` 指定其他测试镜像或可执行文件。在 Linux 上，`tests/openssl_container.sh` 使用入口镜像中的 OpenSSL，仅共享临时目录和主机网络以执行部署探针。
+
+---
+
+## 第三阶段的运行边界
+
+浏览器会话应与账号服务使用同一个 HTTPS 来源。来源白名单不会自动开启跨来源资源共享，标准入口不允许携带凭证的跨来源预检请求。请将网页客户端部署在同一来源下，并在 `BAIHUA_ALLOWED_ORIGINS` 中填写准确的来源。真实浏览器代理验证、隔离故障演练和性能量测命令见主仓库的 [测试指南](../../tests/README.md#stage-three-deployment-and-concurrency-checks)。
+
+每次头像上传都会获得新的媒体地址。客户端应使用最新上传结果或个人资料中的地址；成功替换后，旧文件会被删除。这样旧实例上传失败后的回滚不会覆盖新实例的头像。数据库提交结果不确定时，只有在部署所有权保护下确认没有引用，才会删除新文件；出现核对失败告警时，应先调查，不要直接手工清理文件。
+
+托管历史查询只在单次请求内复用引用目标的文本长度，缓存键包含房间、消息和完整的加密封装。消息可见性仍按接收者检查。下载仍在限速等待后、每个 64 KiB 数据块发送前重新检查权限，没有通过增大数据块或缓存权限来放宽撤权边界。
+
+2026-12-31 的验证通过了本地完整套件（242 项，含离线重新封装校验）、容器完整套件（235 项通过，7 项预期夹具跳过）、部署检查与隔离故障检查。托管引用消息分页在 100 条消息时仍完成 100 次逐消息内容解密，但只共享一次引用文本解密，把 Transit 解密调用从 200 次降到 101 次。初始失败记录、复测结果和两次对照运行见[第三阶段验证结果](../../tests/README.md#stage-three-verification-results)。
 
 ---
 
@@ -273,13 +301,3 @@ docker compose --env-file .env.production --profile production up -d reverse-pro
 
 ## 许可证
 [Apache v2](../../LICENSE), Copyright 2026 Gavin Zheng.
-
-### 第三阶段的运行边界
-
-浏览器会话应与账号服务使用同一个 HTTPS 来源。来源白名单不会自动开启跨来源资源共享，标准入口不允许携带凭证的跨来源预检请求。请将网页客户端部署在同一来源下，并在 `BAIHUA_ALLOWED_ORIGINS` 中填写准确的来源。真实浏览器代理验证、隔离故障演练和性能量测命令见主仓库的 [测试指南](../../tests/README.md#stage-three-deployment-and-concurrency-checks)。
-
-每次头像上传都会获得新的媒体地址。客户端应使用最新上传结果或个人资料中的地址；成功替换后，旧文件会被删除。这样旧实例上传失败后的回滚不会覆盖新实例的头像。数据库提交结果不确定时，只有在部署所有权保护下确认没有引用，才会删除新文件；出现核对失败告警时，应先调查，不要直接手工清理文件。
-
-托管历史查询只在单次请求内复用引用目标的文本长度，缓存键包含房间、消息和完整的加密封装。消息可见性仍按接收者检查。下载仍在限速等待后、每个 64 KiB 数据块发送前重新检查权限，没有通过增大数据块或缓存权限来放宽撤权边界。
-
-2026-12-31 的验证通过了本地完整套件（242 项，含离线重新封装校验）、容器完整套件（235 项通过，7 项预期夹具跳过）、部署检查与隔离故障检查。托管引用消息分页在 100 条消息时仍完成 100 次逐消息内容解密，但只共享一次引用文本解密，把 Transit 解密调用从 200 次降到 101 次。初始失败记录、复测结果和两次对照运行见[第三阶段验证结果](../../tests/README.md#stage-three-verification-results)。

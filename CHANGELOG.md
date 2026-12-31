@@ -2,6 +2,42 @@
 
 All notable changes to Baihua Server will be documented in this file.
 
+## [0.1.6] - 2026-12-31
+
+### Breaking Changes
+
+- **Database baseline replaced** — consolidate the schema into three new baseline migrations. Existing `v0.1.5` databases, volumes and environment files cannot be upgraded in place; this release requires a fresh installation.
+- **Health endpoint removed** — `/health` is gone. `/greet` now includes server identity, version, uptime and database health, and is used by the Docker health check.
+- **Authentication changed** — JSON Web Tokens and the `JWT_SECRET` setting are removed. Authentication now uses persistent device sessions, access tokens, browser cookie sessions, explicit origin configuration and per-session revocation.
+- **Deployment changed** — Caddy is removed and deployment entries now use Nginx. The standard, strict post-quantum and anonymous relay deployments require the new Compose files, environment templates and proxy configuration.
+- **Room and membership model changed** — room creation and membership now use the unified room model with invitation flows and administrator-confirmed encryption transitions. Review the updated endpoints and permission rules before updating clients.
+
+### Added
+
+- **Email verification and account controls** — email verification, shared mailbox accounts, breached-password checks, password-attempt limits, device and session listing and revocation, and username changes.
+- **Message management** — message editing with edit history, administrator deletion, quoted replies, stickers and emoji reactions.
+- **Managed encryption and anonymous relay** — server-managed room encryption through Vault Transit, encrypted content and attachments, and an independent anonymous relay for end-to-end sessions.
+- **Strict post-quantum deployment** — a separate deployment profile with ML-DSA certificates for post-quantum transport and mail.
+- **Deployment safety** — a database deployment lock with row-level ownership fencing, startup file-storage identity checks, database role separation, and verification before cleanup.
+- **Upload and download controls** — per-user quotas, concurrent-upload and total-duration limits, and download concurrency and aggregate bandwidth limits.
+- **Browser sessions** — cookie-based login, refresh and logout, exact origin allowlists for browser WebSocket upgrades, and the `X-Baihua-Session-Request` header check.
+- **Message visibility** — history visibility rules for ordinary and managed rooms, with quote details hidden when the target is not visible.
+
+### Changed
+
+- **Greeting and health** — `/greet` accepts `BAIHUA_GREET_MESSAGE`, includes health information and serves as the Docker health check.
+- **Configuration** — the server profile gained session, password, file, WebSocket, email and deployment settings used by the new features.
+- **File storage** — file operations use budgeted upload resources, ownership markers and reference-safe cleanup.
+- **Room management** — room creation, membership and administrator permissions now share one model, including invitation handling.
+
+### Fixed
+
+- **Session security** — revoked sessions, expired refresh credentials and account changes are rejected consistently, including uploads, downloads and WebSocket traffic.
+- **Message and quote visibility** — hidden history and quote content are no longer delivered to recipients without permission.
+- **File storage integrity** — startup rejects incomplete or mismatched storage before cleanup, and deployment ownership prevents stale workers from mutating data after takeover.
+- **Message whitespace** — sent and edited messages preserve their formatting.
+- **Protocol validation** — encrypted handshake fields are validated, and typing events require room membership.
+
 ## [0.1.5] - 2026-10-06
 
 ### Added

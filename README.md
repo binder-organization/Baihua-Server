@@ -18,6 +18,7 @@ Baihua is a team communication tool customized for developers, built with **Rust
 - [Table of Contents](#table-of-contents)
 - [Why We Need Baihua](#why-we-need-baihua)
 - [Quick Start](#quick-start)
+- [Stage three operational boundaries](#stage-three-operational-boundaries)
 - [How to Participate in Baihua's Development](#how-to-participate-in-baihuas-development)
 - [Special Thanks](#special-thanks)
 - [Contributors](#contributors)
@@ -38,13 +39,14 @@ Baihua is born to end this fragmented experience. It is a team communication too
 ### Prerequisites
 
 - **Docker** (for PostgreSQL)
-- **Rust toolchain** (stable, with rustfmt + clippy)
+- **Rust 1.88.0 toolchain** (with rustfmt + clippy)
+- **CMake, a C++ compiler, OpenSSL development headers, and pkg-config** (for building AWS-LC and TLS dependencies)
 - **Python 3.10+** and `pip install -r tests/requirements.txt` (for tests)
-- **OpenSSL** (to create the isolated test mail certificate)
+- **OpenSSL 3.5 or newer** (to create isolated test certificates and sign the anonymous relay policy)
 
 ### Development
 
-This development baseline supports fresh installations only. Use an empty DB, a new application directory (`BAIHUA_DIR`) and new volumes. Earlier releases cannot be upgraded in place.
+This release supports fresh installations only. Use an empty DB, a new application directory (`BAIHUA_DIR`) and new volumes. Earlier releases cannot be upgraded in place.
 
 ```bash
 # 1. Set up environment variables
@@ -102,7 +104,7 @@ Before starting a public deployment, check these items:
 - Replace `POSTGRES_PASSWORD` and `POSTGRES_BOOTSTRAP_PASSWORD` with two different strong random values, replace `BAIHUA_SESSION_RETRY_ENCRYPTION_KEY` with a strong random value, and generate a separate `BAIHUA_TRUSTED_PROXY_SECRET`.
 - Set `BAIHUA_ALLOWED_ORIGINS` to the exact browser origins that may use cookie sessions and browser WebSocket connections.
 - Keep `.env.production` outside version control.
-- Back up the database, avatar, and file volumes before upgrades.
+- Back up the database, avatar, and file volumes before maintenance or recovery.
 
 This starts the database, server, and encrypted public entry point:
 
@@ -114,13 +116,13 @@ This starts the database, server, and encrypted public entry point:
 
 The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Nginx reaches it through a protected shared Unix socket. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-account-avatar-data` volume; file message bytes are stored in `baihua-account-file-data`; database records are stored in `baihua-account-postgres-data`.
 
-When encrypted transport is required in production, the server accepts encrypted requests only when they arrive through the configured protected proxy socket and carry the matching proxy secret. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. All deployment entries serve it on port 80; the greeting port can be changed with `BAIHUA_GREETING_PORT`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection, set `X-Real-IP` to the client address, and send the matching proxy secret. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
+When encrypted transport is required in production, the server accepts encrypted requests only when they arrive through the configured protected proxy socket and carry the matching proxy secret. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. The standard and strict post-quantum account deployments serve it on port 80; the greeting port can be changed with `BAIHUA_GREETING_PORT`. The anonymous relay exposes its relay entry point without `/greet`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection, set `X-Real-IP` to the client address, and send the matching proxy secret. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
 
 The strict post-quantum deployment uses [a separate Compose file](compose.post-quantum.yml) and [environment template](.env.post-quantum.example). It requires a private post-quantum certificate authority and a compatible client. The [deployment guide](https://binder-organize.github.io/Baihua-Server-Docs/docs/v0.1.5/deployment#strict-post-quantum-transport-development-server) covers certificate distribution, the configured mail provider and transport acceptance.
 
 ### Database credentials
 
-The standard deployment separates the PostgreSQL bootstrap administrator from the application role. `POSTGRES_BOOTSTRAP_PASSWORD` is passed only to the database container, which uses it while an empty data directory is initialized. The initialization script creates the `POSTGRES_USER` login role with `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, and `NOINHERIT`, makes it the owner of `POSTGRES_DB`, and removes the default public access to that database. It also refuses an empty application password, the bootstrap password as the application password, or the bootstrap role as the application role. The server receives only the application credentials. The Compose files set `BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION=true`, so startup also rejects a connected role with administrative privileges, role memberships, or inherited privileges.
+The standard deployment separates the PostgreSQL bootstrap administrator from the application role. `POSTGRES_BOOTSTRAP_PASSWORD` is passed only to the database container, which uses it while an empty data directory is initialized. The initialization script creates the `POSTGRES_USER` login role with `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, and `NOINHERIT`, makes it the owner of `POSTGRES_DB`, and removes the default public access to that database. It also refuses an empty application password, the bootstrap password as the application password, or the bootstrap role as the application role. The server receives only the application credentials. The standard and strict post-quantum Compose files set `BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION=true`, so startup also rejects a connected role with administrative privileges, role memberships, or inherited privileges.
 
 The initialization script runs only on a new data directory. Changing environment variables on an existing volume does not change existing roles; inspect `current_user`, `pg_roles`, `pg_auth_members`, and the database owner before claiming that permissions were tightened. The application role owns the application database and can create the tables, indexes, functions, and triggers required by the baseline migrations. Run `python3 tests/check_database_roles.py` to verify this on a disposable stack. The backup and restore commands below use the application role through `BAIHUA_DB_ROLE` and `BAIHUA_DB_PASSWORD`, never the bootstrap account.
 
@@ -250,6 +252,39 @@ Pull requests validate the merge candidate. The `commit validation` workflow can
 
 ---
 
+## Stage three operational boundaries
+
+Browser sessions should use the same HTTPS origin as the account service. The
+origin allowlist does not enable cross-origin resource sharing: the standard
+entry does not grant credentialed cross-origin preflight requests. Serve a web
+client behind the same origin, and keep its exact origin in `BAIHUA_ALLOWED_ORIGINS`.
+See [the test guide](tests/README.md#stage-three-deployment-and-concurrency-checks)
+for the real-browser proxy check and the isolated fault and performance checks.
+
+Each uploaded avatar receives a new media address. Clients must use the address
+returned by the latest upload or profile response. The previous media file is
+retired after a successful replacement. This prevents an old deployment's failed
+upload from restoring over a new deployment's avatar. An uncertain database
+commit retains its new file until a fenced reference check can establish that it
+is unused; operators should investigate a reconciliation warning before deleting
+files manually.
+
+Managed history reuses the decoded quote length only within one request, keyed
+by room, message and the exact encrypted envelope. Visibility checks still run for
+every selected message. Download permissions are still checked before each
+64-kibibyte block after rate-limit waiting. Larger blocks and permission caching
+have not been introduced.
+
+The 2026-12-31 verification passed the complete local suite (242 tests) with
+offline rewrap, the complete container suite (235 passed and 7 expected fixture
+skips), the deployment checks and the isolated fault checks. Managed quote
+pages at 100 messages still performed the 100 per-message payload reveals but
+shared one quote reveal, cutting Transit calls from 200 to 101. See the
+[stage three verification results](tests/README.md#stage-three-verification-results)
+for the recorded failure, the reruns and both comparison tables.
+
+---
+
 ## How to Participate in Baihua's Development
 Baihua is an open-source project. We warmly welcome and highly anticipate developers from all over the world to join and participate in Baihua's development process.
 You can contribute to Baihua's development in the following ways:
@@ -285,34 +320,3 @@ We sincerely thank the following individuals for their outstanding contributions
 
 ## License
 [Apache v2](LICENSE), Copyright 2026 Gavin Zheng.
-
-### Stage three operational boundaries
-
-Browser sessions should use the same HTTPS origin as the account service. The
-origin allowlist does not enable cross-origin resource sharing: the standard
-entry does not grant credentialed cross-origin preflight requests. Serve a web
-client behind the same origin, and keep its exact origin in `BAIHUA_ALLOWED_ORIGINS`.
-See [the test guide](tests/README.md#stage-three-deployment-and-concurrency-checks)
-for the real-browser proxy check and the isolated fault and performance checks.
-
-Each uploaded avatar receives a new media address. Clients must use the address
-returned by the latest upload or profile response. The previous media file is
-retired after a successful replacement. This prevents an old deployment's failed
-upload from restoring over a new deployment's avatar. An uncertain database
-commit retains its new file until a fenced reference check can establish that it
-is unused; operators should investigate a reconciliation warning before deleting
-files manually.
-
-Managed history reuses the decoded quote length only within one request, keyed
-by room, message and the exact encrypted envelope. Visibility checks still run for
-every selected message. Download permissions are still checked before each
-64-kibibyte block after rate-limit waiting. Larger blocks and permission caching
-have not been introduced.
-
-The 2026-12-31 verification passed the complete local suite (242 tests) with
-offline rewrap, the complete container suite (235 passed and 7 expected fixture
-skips), the deployment checks and the isolated fault checks. Managed quote
-pages at 100 messages still performed the 100 per-message payload reveals but
-shared one quote reveal, cutting Transit calls from 200 to 101. See the
-[stage three verification results](tests/README.md#stage-three-verification-results)
-for the recorded failure, the reruns and both comparison tables.

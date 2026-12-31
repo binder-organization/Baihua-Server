@@ -124,16 +124,17 @@ passed 235 tests with seven expected fixture skips. The six affected local
 files were rerun separately (110 passed), as was their container selection
 (109 passed, one expected skip). The 18 unit tests, 12 runner checks,
 `check_database_roles.py`, `check_recovery.py`, `check_deployment_lock.py`,
-`check_security_startup.py` (10 rejection scenarios) and all four
-`check_deployments.py --browser` deployments passed on the final source.
+`check_security_startup.py` (10 rejection scenarios) and all four deployment
+modes in `check_deployments.py` passed on the final source; the browser probe
+only covers the `standard` and `standard-automatic` modes.
 
 The first deployment lock attempt before the fix failed after its database
 restart with a connection-pool timeout; an immediate rerun passed, as did the
 post-fix run. The source of that timeout was not established. The browser probe
 initially loaded `/greet`, whose `default-src 'none'` policy blocked its fetch.
 It now uses a route-fulfilled same-origin HTML document and disables the
-Chromium local-network-access WebSocket check for localhost. All four
-deployment modes then passed.
+Chromium local-network-access WebSocket check for localhost. The browser probe
+then passed in both standard modes, and all four deployment modes passed.
 
 #### Performance comparison
 

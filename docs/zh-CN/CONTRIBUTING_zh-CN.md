@@ -59,7 +59,7 @@
 
 1. **代码风格**：运行 `cargo fmt` 和 `cargo clippy --locked -- -D warnings` 格式化并检查代码。
 2. **集成测试**：运行 `python3 tests/run_tests.py` 执行完整的集成测试套件。详见下方的[测试](#测试)章节。
-3. **文档**：更新相关的文档，包括`/docs/`目录下的文档文件，根目录下的`README.md`文件等等。API 文档发布在[白桦服务器文档](https://binder-organize.github.io/Baihua-Server-Docs)上。新增或修改 API 文档时，请编辑 [Baihua-Server-Docs](https://github.com/Binder-organize/Baihua-Server-Docs) 仓库中对应的 Markdown 文件（英文在 `docs/` 目录，中文在 `i18n/zh-CN/` 目录）。
+3. **文档**：更新相关的文档，包括`/docs/`目录下的文档文件，根目录下的`README.md`文件等等。API 文档发布在[白桦服务器文档](https://binder-organize.github.io/Baihua-Server-Docs)上。文档站只构建 `docusaurus.config.ts` 中列出的版本；`docs/` 是尚未发布的下一版本工作副本。新增或修改 API 文档时，请编辑 [Baihua-Server-Docs](https://github.com/Binder-organize/Baihua-Server-Docs) 仓库中的版本化目录：英文为 `versioned_docs/version-<release>/apiv1/`，中文为 `i18n/zh-CN/docusaurus-plugin-content-docs/version-<release>/apiv1/`。同时更新对应版本的侧栏，并在两个语言下运行 `npm run build`。
 
 > [!CAUTION]
 > 请务必遵守上述规则，否则可能会被我们拒绝合并你的代码。
@@ -72,10 +72,11 @@
 
 - **Docker**（用于通过 `docker compose` 启动 PostgreSQL 数据库）
 - **Python 3.10+**，并执行 `pip install -r tests/requirements.txt` 安装依赖
+- **OpenSSL 3.5 或更高版本**（用于生成隔离测试证书并签署匿名中继测试策略）
 
 ### 运行测试
 
-测试运行器负责完整的生命周期：编译 Rust 二进制、启动数据库、启动服务器、运行测试、清理环境。
+测试运行器负责完整的生命周期：创建可信测试证书、启动加密邮件接收器与数据库、编译并启动服务端、运行测试并清理环境。
 
 ```bash
 # 默认模式（推荐）：Docker 中的数据库 + 本地编译的服务器二进制
@@ -84,7 +85,8 @@ python3 tests/run_tests.py
 # 纯 Docker 模式（与 CI 一致）：所有组件在容器中构建和运行
 python3 tests/run_tests.py --docker
 
-# 本地 PostgreSQL 模式：使用本地已有的 PostgreSQL
+# 本地 PostgreSQL 模式：显式提供 POSTGRES_HOST、POSTGRES_PORT、
+# POSTGRES_USER、POSTGRES_PASSWORD，以及专用的 baihua_test_ 数据库
 python3 tests/run_tests.py --local
 ```
 
@@ -100,16 +102,13 @@ python3 tests/run_tests.py --skip-checks
 python3 tests/run_tests.py --keep
 ```
 
+测试运行器会为每次运行创建唯一的 Docker Compose 项目和数据库。`--local` 模式要求显式命名的测试数据库，绝不会自动选择已有应用数据库。本地服务端测试还会启动 Transit 合约测试服务和独立的匿名中继。使用 `--verify-rewrap` 可在集成测试后验证离线密钥维护。使用 `--smoke` 运行小型子集，或者重复 `--test` 选择单个测试路径或节点。
+
 ### CI 流水线
 
-每次推送或 Pull Request 会触发两个 GitHub Actions 工作流：
+提交验证工作流在推送到 `develop` 和 `main`、向这两个分支提交拉取请求，以及任意分支的手动运行时触发。每次符合条件的运行都使用相同的完整验证策略：Rust 检查与单元测试、容器和本地集成测试、部署探针以及依赖审计。同一提交的并发事件会排队。推送事件可以复用最近 24 小时内同一提交或具有相同文件树的父提交的成功验证结果；拉取请求、手动运行和显式重试则始终重新执行完整验证。失败的验证可以显式重试。合并提交在完整文件树相同时会复用父提交的验证结果；合并引入的改动需要重新验证。依赖审查仍只适用于每个拉取请求，因为它比较的是相对目标分支的依赖变更。
 
-| 工作流 | 文件 | 检查内容 |
-|--------|------|----------|
-| **check** | `.github/workflows/check.yml` | `cargo fmt --check`、`cargo check --locked`、`clippy` |
-| **integration** | `.github/workflows/integration.yml` | 完整的 Docker 构建、冒烟测试、pytest 集成测试 |
-
-两者都通过后，Pull Request 才能被合并。
+请在分支保护中要求 `validation` 结果。独立的依赖审计工作流每周定时并可按需运行，以发现新披露的漏洞。
 
 #### 提交信息规范
 
