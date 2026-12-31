@@ -1,8 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::RwLock;
-use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace};
 use uuid::Uuid;
 
 type RoomSubKey = (Uuid, Uuid);
@@ -19,27 +18,29 @@ pub struct ConnectionManager {
     // Each connection gets its own watch channel; leave/kick cancels all.
     subs: RwLock<HashMap<RoomSubKey, HashMap<Uuid, watch::Sender<bool>>>>,
 
-    // Encrypted session state
-    active_sessions: RwLock<HashMap<Uuid, Instant>>,
-    pending_states: RwLock<HashSet<Uuid>>,
-    ready_states: RwLock<HashMap<Uuid, (bool, bool)>>,
-    grace_periods: RwLock<HashMap<Uuid, (Uuid, Instant)>>,
-
     shutdown: broadcast::Sender<()>,
+    revoked_users: broadcast::Sender<Uuid>,
+    revoked_sessions: broadcast::Sender<Uuid>,
+    changed_memberships: broadcast::Sender<(Uuid, Uuid)>,
+    encryption_devices: broadcast::Sender<Uuid>,
 }
 
 impl ConnectionManager {
     pub fn new() -> Self {
         let (shutdown, _) = broadcast::channel(1);
+        let (revoked_users, _) = broadcast::channel(1024);
+        let (revoked_sessions, _) = broadcast::channel(1024);
+        let (changed_memberships, _) = broadcast::channel(1024);
+        let (encryption_devices, _) = broadcast::channel(1024);
         Self {
             rooms: RwLock::new(HashMap::new()),
             user_connections: RwLock::new(HashMap::new()),
             subs: RwLock::new(HashMap::new()),
-            active_sessions: RwLock::new(HashMap::new()),
-            pending_states: RwLock::new(HashSet::new()),
-            ready_states: RwLock::new(HashMap::new()),
-            grace_periods: RwLock::new(HashMap::new()),
             shutdown,
+            revoked_users,
+            revoked_sessions,
+            changed_memberships,
+            encryption_devices,
         }
     }
 
@@ -72,9 +73,8 @@ impl ConnectionManager {
                 Ok(n) => {
                     trace!("broadcast to {n} receiver(s) in room {room_id}");
                 }
-                Err(_) => {
-                    warn!("broadcast to room {room_id} failed: send error");
-                }
+                // No active receivers is normal while clients disconnect or reconnect.
+                Err(_) => {}
             }
         }
     }
@@ -170,134 +170,44 @@ impl ConnectionManager {
             .contains_key(&user_id)
     }
 
-    // ── Encrypted session helpers ─────────────────────────────────
-
-    // Mark a room as having an active encrypted session.
-    pub fn set_session_active(&self, room_id: Uuid) {
-        let mut map = self
-            .active_sessions
-            .write()
-            .expect("ConnectionManager active_sessions lock poisoned");
-        map.insert(room_id, Instant::now());
-    }
-
-    // Check whether a room has an active encrypted session.
-    pub fn is_session_active(&self, room_id: Uuid) -> bool {
-        let map = self
-            .active_sessions
+    // Number of users with at least one active connection.
+    pub fn online_user_count(&self) -> usize {
+        self.user_connections
             .read()
-            .expect("ConnectionManager active_sessions lock poisoned");
-        map.contains_key(&room_id)
+            .expect("ConnectionManager user_connections lock poisoned")
+            .len()
     }
 
-    // Mark a room as pending (encrypt_request sent, awaiting accept).
-    pub fn mark_pending(&self, room_id: Uuid) {
-        let mut map = self
-            .pending_states
-            .write()
-            .expect("ConnectionManager pending_states lock poisoned");
-        map.insert(room_id);
-    }
-
-    // Check whether a room has a pending encrypt_request.
-    pub fn is_pending(&self, room_id: Uuid) -> bool {
-        let map = self
-            .pending_states
+    // Total number of active connections across every online user.
+    pub fn total_connection_count(&self) -> usize {
+        self.user_connections
             .read()
-            .expect("ConnectionManager pending_states lock poisoned");
-        map.contains(&room_id)
+            .expect("ConnectionManager user_connections lock poisoned")
+            .values()
+            .sum()
     }
 
-    // Clear pending state (after accept received or on cleanup).
-    pub fn clear_pending(&self, room_id: Uuid) {
-        let mut map = self
-            .pending_states
-            .write()
-            .expect("ConnectionManager pending_states lock poisoned");
-        map.remove(&room_id);
-    }
-
-    // Remove a room from the active sessions set.
-    pub fn remove_session(&self, room_id: Uuid) {
-        let mut map = self
-            .active_sessions
-            .write()
-            .expect("ConnectionManager active_sessions lock poisoned");
-        map.remove(&room_id);
-    }
-
-    // Mark one side (by index 0 or 1) as ready for a room.
-    // Returns true when both sides have signalled ready.
-    pub fn set_ready(&self, room_id: Uuid, member_index: usize) -> bool {
-        let mut map = self
-            .ready_states
-            .write()
-            .expect("ConnectionManager ready_states lock poisoned");
-        let state = map.entry(room_id).or_insert((false, false));
-        match member_index {
-            0 => state.0 = true,
-            1 => state.1 = true,
-            _ => {}
+    // Number of subscriber connections per room, for rooms with at least one
+    // subscriber. A user with several connections in one room counts once per
+    // connection because each connection receives its own copy.
+    pub fn room_subscription_counts(&self) -> Vec<(Uuid, usize)> {
+        let subs = self
+            .subs
+            .read()
+            .expect("ConnectionManager subs lock poisoned");
+        let mut counts: HashMap<Uuid, usize> = HashMap::new();
+        for ((_, room_id), senders) in subs.iter() {
+            *counts.entry(*room_id).or_default() += senders.len();
         }
-        let both_ready = state.0 && state.1;
-        if both_ready {
-            map.remove(&room_id);
-        }
-        both_ready
+        counts.into_iter().collect()
     }
 
-    // Clean up ready state for a room (on failure / abort).
-    pub fn remove_ready_state(&self, room_id: Uuid) {
-        let mut map = self
-            .ready_states
-            .write()
-            .expect("ConnectionManager ready_states lock poisoned");
-        map.remove(&room_id);
+    pub(crate) fn notify_encryption_device(&self, device_id: Uuid) {
+        let _ = self.encryption_devices.send(device_id);
     }
 
-    // Keep the disconnect deadline aligned with the configured cleanup timer.
-    pub fn start_grace_period(&self, room_id: Uuid, offline_user_id: Uuid, grace_period: Duration) {
-        let mut map = self
-            .grace_periods
-            .write()
-            .expect("ConnectionManager grace_periods lock poisoned");
-        map.insert(room_id, (offline_user_id, Instant::now() + grace_period));
-    }
-
-    // Check the current grace period for a room, if any.
-    pub fn get_grace_period(&self, room_id: Uuid) -> Option<(Uuid, Instant)> {
-        let map = self
-            .grace_periods
-            .read()
-            .expect("ConnectionManager grace_periods lock poisoned");
-        map.get(&room_id).copied()
-    }
-
-    // Cancel a grace period (user reconnected in time).
-    pub fn cancel_grace_period(&self, room_id: Uuid) {
-        let mut map = self
-            .grace_periods
-            .write()
-            .expect("ConnectionManager grace_periods lock poisoned");
-        map.remove(&room_id);
-    }
-
-    // Cancel all grace periods for a specific user (on reconnect).
-    pub fn cancel_grace_periods_for_user(&self, user_id: Uuid) {
-        let mut map = self
-            .grace_periods
-            .write()
-            .expect("ConnectionManager grace_periods lock poisoned");
-        map.retain(|_, (offline, _)| *offline != user_id);
-    }
-
-    // Return all active session room IDs.
-    pub fn active_session_rooms(&self) -> Vec<Uuid> {
-        let map = self
-            .active_sessions
-            .read()
-            .expect("ConnectionManager active_sessions lock poisoned");
-        map.keys().copied().collect()
+    pub(crate) fn encryption_device_notifications(&self) -> broadcast::Receiver<Uuid> {
+        self.encryption_devices.subscribe()
     }
 
     // Signal every live connection to close so graceful shutdown does not
@@ -309,6 +219,31 @@ impl ConnectionManager {
     // Subscribe to the global shutdown signal.
     pub fn shutdown_notification(&self) -> broadcast::Receiver<()> {
         self.shutdown.subscribe()
+    }
+
+    // Notify existing connections when account access is disabled.
+    pub fn revoke_user_connections(&self, user_id: Uuid) {
+        let _ = self.revoked_users.send(user_id);
+    }
+
+    pub(crate) fn revoke_session_connections(&self, session_identifier: Uuid) {
+        let _ = self.revoked_sessions.send(session_identifier);
+    }
+
+    pub(crate) fn session_revocation_notification(&self) -> broadcast::Receiver<Uuid> {
+        self.revoked_sessions.subscribe()
+    }
+
+    pub(crate) fn room_membership_changed(&self, user_id: Uuid, room_id: Uuid) {
+        let _ = self.changed_memberships.send((user_id, room_id));
+    }
+
+    pub(crate) fn room_membership_notification(&self) -> broadcast::Receiver<(Uuid, Uuid)> {
+        self.changed_memberships.subscribe()
+    }
+
+    pub fn user_revocation_notification(&self) -> broadcast::Receiver<Uuid> {
+        self.revoked_users.subscribe()
     }
 }
 

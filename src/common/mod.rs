@@ -12,6 +12,8 @@ use uuid::Uuid;
 pub struct StandardResponseBody {
     pub response_id: String,
     pub code: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reason: Option<String>,
     pub message: String,
     pub data: Option<Value>,
 }
@@ -26,6 +28,7 @@ impl StandardResponse {
         let body = StandardResponseBody {
             response_id: Uuid::now_v7().to_string(),
             code: "SUCCESS".to_string(),
+            reason: None,
             message,
             data: Some(data),
         };
@@ -40,6 +43,7 @@ impl StandardResponse {
         let body = StandardResponseBody {
             response_id: Uuid::now_v7().to_string(),
             code: error_code,
+            reason: None,
             message,
             data: None,
         };

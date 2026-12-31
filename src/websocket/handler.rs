@@ -1,11 +1,11 @@
 use crate::ServerState;
-use crate::authenticate::jsonwebtoken::{extract_token_from_header, validate_token};
-use crate::chat::encrypted;
-use crate::chat::{find_room_by_id, is_room_member};
+use crate::authenticate::{AuthenticatedUser, authenticate_token, extract_token_from_header};
+use crate::chat::is_room_member;
 use crate::common::error::ErrorResponse;
 use crate::user::find_user_by_id;
+use crate::user::session::{WEBSOCKET_COOKIE, cookie};
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::http::HeaderMap;
 use axum::response::IntoResponse;
 use chrono::Utc;
@@ -15,10 +15,23 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
-use tokio::time::{Duration, interval};
-use tracing::{error, warn};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::{Duration, interval, timeout};
+use tracing::warn;
 use uuid::Uuid;
+
+const OUTGOING_QUEUE_CAPACITY: usize = 128;
+const SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+enum OutgoingMessage {
+    Direct(String),
+    Room(Uuid, serde_json::Value, watch::Receiver<bool>),
+}
+
+struct OutgoingMessages {
+    sender: mpsc::Sender<OutgoingMessage>,
+    overflow: Arc<Notify>,
+}
 
 // Client -> Server
 const WS_TYPING: &str = "typing";
@@ -42,68 +55,64 @@ const WS_ENCRYPT_READY: &str = "encrypt_ready";
 const WS_ENCRYPT_MESSAGE: &str = "encrypt_message";
 const WS_ENCRYPT_LEAVE: &str = "encrypt_leave";
 
-fn extract_ws_token(headers: &HeaderMap) -> Result<String, ErrorResponse> {
-    let auth_value = headers
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| {
-            ErrorResponse::Authentication("Missing Authorization header.".to_string())
-        })?;
-    let token = extract_token_from_header(auth_value)?;
-    Ok(token.to_string())
-}
-
-// HTTP handler that upgrades to WebSocket after JWT validation.
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
     State(state): State<Arc<ServerState>>,
 ) -> Result<impl IntoResponse, ErrorResponse> {
-    // Reject browser-originated upgrades whose Origin is not allowlisted.
-    // Non-browser clients (CLI, native apps) send no Origin header and are
-    // always allowed.
-    if let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) {
-        let allowed = &state.configuration.websocket.allowed_origins;
-        if !allowed.is_empty()
-            && !allowed
-                .iter()
-                .any(|allowed_origin| allowed_origin == origin)
-        {
+    let origin = headers.get("origin");
+    let cookie_token = cookie(&headers, WEBSOCKET_COOKIE, "ACCESS_TOKEN_INVALID")?;
+    if origin.is_some() || cookie_token.is_some() {
+        let allowed = origin
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|origin| {
+                !origin.is_empty()
+                    && origin != "null"
+                    && state
+                        .configuration
+                        .websocket
+                        .allowed_origins
+                        .iter()
+                        .any(|allowed| allowed == origin)
+            });
+        if !allowed {
             return Err(ErrorResponse::Forbidden(
                 "Origin is not allowed.".to_string(),
             ));
         }
     }
-
-    let token = extract_ws_token(&headers)?;
-    let claims = validate_token(&token, &state.jwt_secret)?;
-
-    let user_id = Uuid::parse_str(&claims.sub).map_err(|_| {
-        error!("JWT sub claim is not a valid UUID: {}", claims.sub);
-        ErrorResponse::Authentication("Invalid token.".to_string())
-    })?;
-
-    let user = find_user_by_id(user_id, &state.pool)
+    if headers.get_all("authorization").iter().count() > 1 {
+        return Err(ErrorResponse::Credential("ACCESS_TOKEN_INVALID"));
+    }
+    let (token, transport) = match (headers.get("authorization"), cookie_token) {
+        (Some(header), None) => (
+            extract_token_from_header(
+                header
+                    .to_str()
+                    .map_err(|_| ErrorResponse::Credential("ACCESS_TOKEN_INVALID"))?,
+            )?
+            .to_string(),
+            "native",
+        ),
+        (None, Some(cookie)) => (cookie, "browser"),
+        _ => return Err(ErrorResponse::Credential("ACCESS_TOKEN_INVALID")),
+    };
+    let claims = authenticate_token(&state.pool, &token, Some(transport)).await?;
+    let user = find_user_by_id(claims.user_id, &state.pool)
         .await?
-        .ok_or_else(|| ErrorResponse::Authentication("User not found or inactive.".to_string()))?;
+        .ok_or(ErrorResponse::Credential("ACCESS_TOKEN_INVALID"))?;
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user, claims)))
+}
 
-    if !user.is_active {
-        return Err(ErrorResponse::Authentication(
-            "User is inactive.".to_string(),
-        ));
+fn error_event(error: &ErrorResponse) -> String {
+    if error.status_code().is_server_error() {
+        warn!(code = error.error_code(), "WebSocket operation failed");
     }
-
-    if claims.token_version != user.token_version {
-        return Err(ErrorResponse::Authentication(
-            "Session expired. Please reconnect.".to_string(),
-        ));
-    }
-
-    // Snapshot the version before the user is moved into the socket task;
-    // every later check compares live data against this frozen value.
-    let token_version = user.token_version;
-
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, user, token, token_version)))
+    json!({
+        "type": WS_ERROR,
+        "data": { "code": error.error_code(), "message": error.client_message() }
+    })
+    .to_string()
 }
 
 // Main WebSocket lifecycle handler.
@@ -111,15 +120,26 @@ async fn handle_socket(
     socket: WebSocket,
     state: Arc<ServerState>,
     user: crate::user::User,
-    token: String,
-    token_version: i64,
+    mut claims: AuthenticatedUser,
 ) {
     let manager = &state.connection_manager;
 
     // Per-connection channels (created first so we can send error messages).
-    let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<String>();
+    let (message_sender, mut message_receiver) = mpsc::channel(OUTGOING_QUEUE_CAPACITY);
+    let outgoing = OutgoingMessages {
+        sender: message_sender,
+        overflow: Arc::new(Notify::new()),
+    };
+    let mut membership_changes = manager.room_membership_notification();
 
     let mut shutdown_rx = manager.shutdown_notification();
+    let mut user_revocation_rx = manager.user_revocation_notification();
+    let mut session_revocations = manager.session_revocation_notification();
+
+    // Close the gap between upgrade authentication and revocation subscription.
+    if claims.require_active_session(&state.pool).await.is_err() {
+        return;
+    }
 
     // Split the WebSocket into sender + receiver halves.
     let (mut ws_sender, mut ws_receiver) = socket.split();
@@ -128,56 +148,71 @@ async fn handle_socket(
     let user_room_ids = match get_user_room_ids(&state.pool, user.id).await {
         Ok(ids) => ids,
         Err(error) => {
-            let err_msg = json!({
-                "type": WS_ERROR,
-                "data": { "message": error.to_string() }
-            })
-            .to_string();
-            let _ = ws_sender.send(Message::Text(err_msg.into())).await;
+            let error_message = error_event(&error);
+            let _ = timeout(
+                SOCKET_WRITE_TIMEOUT,
+                ws_sender.send(Message::Text(error_message.into())),
+            )
+            .await;
             return;
         }
     };
-
-    // Presence: mark user online (only after rooms are loaded).
-    let just_came_online = manager.user_connected(user.id);
-
-    if just_came_online {
-        manager.cancel_grace_periods_for_user(user.id);
-
-        // Check for expired encrypted sessions.
-        encrypted::check_expired_session_on_connect(&state, user.id, &state.pool).await;
-
-        let online_msg = json!({
-            "type": WS_USER_ONLINE,
-            "data": {
-                "user_id": user.id,
-                "username": user.username,
-            }
-        })
-        .to_string();
-        for &room_id in &user_room_ids {
-            manager.broadcast(room_id, &online_msg);
-        }
-    }
 
     // Track which rooms this connection is subscribed to (room_id -> subscription_id).
     let mut subscribed_rooms: HashMap<Uuid, Uuid> = HashMap::new();
 
     // Auto-subscribe: connect → immediately subscribe to all rooms.
     for &room_id in &user_room_ids {
-        subscribe_to_room(user.id, room_id, &state, &msg_tx, &mut subscribed_rooms);
+        subscribe_to_room(
+            user.id,
+            &user.username,
+            room_id,
+            &state,
+            &outgoing,
+            &mut subscribed_rooms,
+        );
     }
 
+    let watermarks = match sqlx::query_as::<_, (Uuid, i64)>("SELECT id, next_event_sequence - 1 FROM rooms WHERE id = ANY($1)").bind(&user_room_ids).fetch_all(&state.pool).await {
+        Ok(rows) => rows.into_iter().map(|(room_id, through_sequence)| json!({"room_id": room_id, "through_sequence": through_sequence})).collect::<Vec<_>>(),
+        Err(error) => {
+            for (room_id, subscription_id) in subscribed_rooms {
+                manager.cancel_stale_subscription(user.id, room_id, subscription_id);
+            }
+            let error_message = error_event(&error.into());
+            let _ = timeout(
+                SOCKET_WRITE_TIMEOUT,
+                ws_sender.send(Message::Text(error_message.into())),
+            ).await;
+            return;
+        }
+    };
+    // Publish presence only after the connection can report its initial history cursor.
+    let just_came_online = manager.user_connected(user.id);
     // Send a "connected" confirmation.
     let connected_msg = json!({
         "type": "connected",
         "data": {
-            "user_id": user.id,
+            "username": user.username,
             "rooms": user_room_ids,
+            "room_watermarks": watermarks,
         }
     })
     .to_string();
-    let _ = msg_tx.send(connected_msg);
+    let _ = outgoing
+        .sender
+        .try_send(OutgoingMessage::Direct(connected_msg));
+
+    if just_came_online {
+        let online_message = json!({
+            "type": WS_USER_ONLINE,
+            "data": { "username": user.username }
+        })
+        .to_string();
+        for &room_id in &user_room_ids {
+            manager.broadcast(room_id, &online_message);
+        }
+    }
 
     let ws_config = &state.configuration.websocket;
 
@@ -194,18 +229,81 @@ async fn handle_socket(
     ));
     re_validate.tick().await; // skip the immediate first tick
 
+    // The token deadline also applies when a connection receives messages without sending any.
+    let expiration = tokio::time::sleep(
+        (claims.expires_at - Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    );
+    tokio::pin!(expiration);
+
     // Main event loop
     loop {
         tokio::select! {
-            // Outgoing: forward internal channel messages to WebSocket.
-            msg = msg_rx.recv() => {
-                match msg {
-                    Some(text) => {
-                        if ws_sender.send(Message::Text(text.into())).await.is_err() {
+            _ = outgoing.overflow.notified() => break,
+            _ = &mut expiration => {
+                let failure = claims.require_active_session(&state.pool).await.err().unwrap_or(ErrorResponse::Credential("ACCESS_TOKEN_EXPIRED"));
+                close_for_authentication(&mut ws_sender, failure).await;
+                break;
+            }
+
+            queued = message_receiver.recv() => {
+                if let Err(failure) = claims.require_active_session(&state.pool).await { close_for_authentication(&mut ws_sender, failure).await; break; }
+                let Some(queued) = queued else { break; };
+                match queued {
+                    OutgoingMessage::Direct(text) => {
+                        if !matches!(timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
                             break;
                         }
                     }
-                    None => break,
+                    OutgoingMessage::Room(room_id, event, mut membership) => {
+                        if *membership.borrow() {
+                            continue;
+                        }
+                        let text = match event["type"].as_str() {
+                            Some(WS_NEW_MESSAGE | "new_file" | "message_edited" | "message_deleted" | "room_stickers_changed" | "message_reactions_changed") => {
+                                match crate::chat::message::visible_event(&state.pool, room_id, user.id, event).await {
+                                    Ok(Some(text)) => text,
+                                    Ok(None) => continue,
+                                    Err(_) => break,
+                                }
+                            }
+                            _ => event.to_string(),
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = membership.changed() => break,
+                            result = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(text.into()))) => {
+                                if !matches!(result, Ok(Ok(()))) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            change = membership_changes.recv() => {
+                let Ok((changed_user_id, room_id)) = change else { break; };
+                if changed_user_id != user.id {
+                    continue;
+                }
+                let joined = match is_room_member(&state.pool, room_id, user.id).await {
+                    Ok(joined) => joined,
+                    Err(_) => break,
+                };
+                if let Some(subscription_id) = subscribed_rooms.remove(&room_id) {
+                    manager.cancel_stale_subscription(user.id, room_id, subscription_id);
+                }
+                if joined {
+                    subscribe_to_room(user.id, &user.username, room_id, &state, &outgoing, &mut subscribed_rooms);
+                }
+                let notification = json!({
+                    "type": "room_membership_changed",
+                    "data": {"room_id": room_id, "joined": joined},
+                }).to_string();
+                if outgoing.sender.try_send(OutgoingMessage::Direct(notification)).is_err() {
+                    break;
                 }
             }
 
@@ -223,22 +321,40 @@ async fn handle_socket(
                                 "type": WS_ERROR,
                                 "data": { "message": "Rate limit exceeded. Please slow down." }
                             }).to_string();
-                            let _ = msg_tx.send(err_msg);
+                            if outgoing.sender.try_send(OutgoingMessage::Direct(err_msg)).is_err() { break; }
                         } else {
                             msg_timestamps.push_back(now);
-                            match handle_incoming(
-                                &state, &user, &text, token_version,
-                            ).await {
+                            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+                                && value.get("type").and_then(|value| value.as_str()) == Some("reauthenticate") {
+                                if let Err(failure) = claims.require_active_session(&state.pool).await { close_for_authentication(&mut ws_sender, failure).await; break; }
+                                let next = authenticate_token(&state.pool, value["data"]["access_token"].as_str().unwrap_or_default(), Some(&claims.credential_transport)).await;
+                                match next {
+                                    Ok(next) if next.session_id == claims.session_id && next.user_id == claims.user_id && next.device_id == claims.device_id && next.generation >= claims.generation => {
+                                        claims = next;
+                                        expiration.as_mut().reset(tokio::time::Instant::now() + (claims.expires_at - Utc::now()).to_std().unwrap_or_default());
+                                        let acknowledgment = json!({"type":"reauthenticated","data":{"access_token_expires_at":claims.expires_at,"refresh_generation":claims.generation}}).to_string();
+                                        if outgoing.sender.try_send(OutgoingMessage::Direct(acknowledgment)).is_err() { break; }
+                                    }
+                                    Ok(next) if next.session_id == claims.session_id => {
+                                        let event = json!({"type":"error","data":{"code":"CONFLICT_ERROR","reason":"STALE_ACCESS_TOKEN","message":"Stale access token."}}).to_string();
+                                        if outgoing.sender.try_send(OutgoingMessage::Direct(event)).is_err() { break; }
+                                    }
+                                    Ok(_) => { close_for_authentication(&mut ws_sender, ErrorResponse::Credential("ACCESS_TOKEN_INVALID")).await; break; }
+                                    Err(failure) => { close_for_authentication(&mut ws_sender, failure).await; break; }
+                                }
+                                continue;
+                            }
+                            match handle_incoming(&state, &user, &claims, &text).await {
                                 Ok(Some(response)) => {
-                                    let _ = msg_tx.send(response);
+                                    if outgoing.sender.try_send(OutgoingMessage::Direct(response)).is_err() { break; }
                                 }
                                 Ok(None) => {}
                                 Err(error) => {
-                                    let err_msg = json!({
-                                        "type": WS_ERROR,
-                                        "data": { "message": error.to_string() }
-                                    }).to_string();
-                                    let _ = msg_tx.send(err_msg);
+                                    if matches!(error, ErrorResponse::Authentication(_) | ErrorResponse::Credential(_)) {
+                                        close_for_authentication(&mut ws_sender, error).await;
+                                        break;
+                                    }
+                                    if outgoing.sender.try_send(OutgoingMessage::Direct(error_event(&error))).is_err() { break; }
                                 }
                             }
                         }
@@ -249,47 +365,32 @@ async fn handle_socket(
             }
 
             _ = heartbeat.tick() => {
-                if ws_sender.send(Message::Ping(vec![].into())).await.is_err() {
+                if !matches!(timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Ping(vec![].into()))).await, Ok(Ok(()))) {
                     break;
                 }
             }
 
             _ = re_validate.tick() => {
-                let claims = match validate_token(&token, &state.jwt_secret) {
-                    Ok(claims) => claims,
-                    Err(_) => {
-                        let err_msg = json!({
-                            "type": WS_ERROR,
-                            "data": { "message": "Token expired. Please reconnect." }
-                        }).to_string();
-                        let _ = msg_tx.send(err_msg);
-                        break;
-                    }
-                };
-                match find_user_by_id(user.id, &state.pool).await {
-                    Ok(Some(u)) if u.is_active && u.token_version == claims.token_version => {}
-                    Ok(_) => {
-                        let err_msg = json!({
-                            "type": WS_ERROR,
-                            "data": { "message": "Session expired. Please reconnect." }
-                        }).to_string();
-                        let _ = msg_tx.send(err_msg);
-                        break;
-                    }
-                    Err(error) => {
-                        error!("Re-validation DB error for user {}: {}", user.id, error);
-                        let err_msg = json!({
-                            "type": WS_ERROR,
-                            "data": { "message": "Internal server error. Will retry." }
-                        }).to_string();
-                        let _ = msg_tx.send(err_msg);
-                    }
-                }
+                if let Err(failure) = claims.require_active_session(&state.pool).await { close_for_authentication(&mut ws_sender, failure).await; break; }
             }
 
             _ = shutdown_rx.recv() => {
-                let _ = ws_sender.send(Message::Close(None)).await;
+                let _ = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Close(None))).await;
                 break;
+            }
+            revoked = user_revocation_rx.recv() => {
+                if !matches!(revoked, Ok(revoked_user_id) if revoked_user_id != user.id)
+                    && let Err(failure) = claims.require_active_session(&state.pool).await {
+                    close_for_authentication(&mut ws_sender, failure).await;
+                    break;
+                }
+            }
+            revoked = session_revocations.recv() => {
+                if !matches!(revoked, Ok(session_identifier) if session_identifier != claims.session_id)
+                    && let Err(failure) = claims.require_active_session(&state.pool).await {
+                    close_for_authentication(&mut ws_sender, failure).await;
+                    break;
+                }
             }
         }
     }
@@ -302,18 +403,17 @@ async fn handle_socket(
 
     let fully_offline = manager.user_disconnected(user.id);
     if fully_offline {
-        // Start grace periods for all active encrypted sessions this user was in.
-        encrypted::start_grace_periods_for_user(&state, user.id, &state.pool).await;
-
         let offline_msg = json!({
             "type": WS_USER_OFFLINE,
             "data": {
-                "user_id": user.id,
                 "username": user.username,
             }
         })
         .to_string();
-        for &room_id in &user_room_ids {
+        for room_id in get_user_room_ids(&state.pool, user.id)
+            .await
+            .unwrap_or_default()
+        {
             manager.broadcast(room_id, &offline_msg);
         }
     }
@@ -326,9 +426,10 @@ async fn handle_socket(
 // connection closes.
 fn subscribe_to_room(
     user_id: Uuid,
+    username: &str,
     room_id: Uuid,
     state: &Arc<ServerState>,
-    msg_tx: &mpsc::UnboundedSender<String>,
+    outgoing: &OutgoingMessages,
     subscribed_rooms: &mut HashMap<Uuid, Uuid>,
 ) {
     if subscribed_rooms.contains_key(&room_id) {
@@ -339,11 +440,14 @@ fn subscribe_to_room(
     let (mut cancel_rx, subscription_id) = state
         .connection_manager
         .register_subscription(user_id, room_id);
-    let forward_tx = msg_tx.clone();
+    let forwarding = outgoing.sender.clone();
+    let overflow = outgoing.overflow.clone();
+    let username = username.to_string();
 
     tokio::spawn(async move {
         loop {
             tokio::select! {
+                biased;
                 _ = cancel_rx.changed() => {
                     // User left this room; stop forwarding.
                     break;
@@ -351,19 +455,24 @@ fn subscribe_to_room(
                 msg = rx.recv() => {
                     match msg {
                         Ok(text) => {
-                            if is_own_typing_indicator(&text, user_id) {
+                            let Ok(event) = serde_json::from_str::<serde_json::Value>(&text) else {
+                                overflow.notify_one();
+                                break;
+                            };
+                            if matches!(event["type"].as_str(), Some(WS_TYPING_INDICATOR | WS_USER_ONLINE)) && event["data"]["username"] == username {
                                 continue;
                             }
-                            if forward_tx.send(text).is_err() {
+                            if forwarding.try_send(OutgoingMessage::Room(room_id, event, cancel_rx.clone())).is_err() {
+                                overflow.notify_one();
                                 break;
                             }
                         }
                         Err(RecvError::Lagged(n)) => {
                             warn!(
-                                "forward task lagged by {n} messages for user {user_id} in room {room_id}; continuing"
+                                "Room forwarding fell behind by {n} messages for user {user_id} in room {room_id}."
                             );
-                            // Receiver is still valid — skipped messages are gone,
-                            // but future messages will still arrive.
+                            overflow.notify_one();
+                            break;
                         }
                         Err(RecvError::Closed) => break,
                     }
@@ -375,36 +484,6 @@ fn subscribe_to_room(
     subscribed_rooms.insert(room_id, subscription_id);
 }
 
-// Check whether a broadcast message is a typing indicator from the given user.
-// Used in forward tasks to avoid echoing a user's own typing events back to them.
-fn is_own_typing_indicator(message: &str, user_id: Uuid) -> bool {
-    let value: serde_json::Value = match serde_json::from_str(message) {
-        Ok(v) => v,
-        Err(_) => return false,
-    };
-    let msg_type = match value.get("type").and_then(|v| v.as_str()) {
-        Some(t) => t,
-        None => return false,
-    };
-    if msg_type != WS_TYPING_INDICATOR {
-        return false;
-    }
-    match value
-        .get("data")
-        .and_then(|d| d.get("user_id"))
-        .and_then(|u| u.as_str())
-    {
-        Some(id_str) => {
-            let id = match Uuid::parse_str(id_str) {
-                Ok(id) => id,
-                Err(_) => return false,
-            };
-            id == user_id
-        }
-        None => false,
-    }
-}
-
 // Process a JSON message received from the client.
 // Returns Ok(None) for messages that need no response,
 // Ok(Some(response)) for ack messages to send back,
@@ -412,11 +491,13 @@ fn is_own_typing_indicator(message: &str, user_id: Uuid) -> bool {
 async fn handle_incoming(
     state: &Arc<ServerState>,
     user: &crate::user::User,
+    claims: &AuthenticatedUser,
     text: &str,
-    token_version: i64,
 ) -> Result<Option<String>, ErrorResponse> {
+    claims.require_active_session(&state.pool).await?;
+
     let value: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| ErrorResponse::Json(format!("Invalid WS message JSON: {}", e)))?;
+        .map_err(|error| ErrorResponse::Json(format!("Invalid WS message JSON: {error}")))?;
 
     let msg_type = value.get("type").and_then(|v| v.as_str()).ok_or_else(|| {
         ErrorResponse::Validation("Missing 'type' field in WS message.".to_string())
@@ -433,11 +514,16 @@ async fn handle_incoming(
             let room_id = Uuid::parse_str(room_id_str)
                 .map_err(|_| ErrorResponse::Validation("Invalid room_id UUID.".to_string()))?;
 
+            if !is_room_member(&state.pool, room_id, user.id).await? {
+                return Err(ErrorResponse::Forbidden(
+                    "You are not a member of this room.".to_string(),
+                ));
+            }
+
             let typing_msg = json!({
                 "type": WS_TYPING_INDICATOR,
                 "data": {
                     "room_id": room_id,
-                    "user_id": user.id,
                     "username": user.username,
                     "typing": true,
                 }
@@ -451,20 +537,6 @@ async fn handle_incoming(
         WS_PONG => Ok(None),
 
         WS_SEND_MESSAGE => {
-            let current_user = find_user_by_id(user.id, &state.pool)
-                .await?
-                .ok_or_else(|| ErrorResponse::Authentication("User not found.".to_string()))?;
-            if !current_user.is_active {
-                return Err(ErrorResponse::Authentication(
-                    "User is inactive.".to_string(),
-                ));
-            }
-            if current_user.token_version != token_version {
-                return Err(ErrorResponse::Authentication(
-                    "Session expired. Please reconnect.".to_string(),
-                ));
-            }
-
             let data = value.get("data").ok_or_else(|| {
                 ErrorResponse::Validation("Missing 'data' field in send_message.".to_string())
             })?;
@@ -486,124 +558,76 @@ async fn handle_incoming(
                 })?;
 
             let content = crate::chat::validate_message_content(content.to_string(), 5000)?;
+            let quote = crate::chat::message::read_message_quote(data)?;
 
-            find_room_by_id(&state.pool, room_id).await?;
-
-            if !is_room_member(&state.pool, room_id, user.id).await? {
+            // Order message writes with room membership changes and account deletion.
+            let mut transaction = state.pool.begin().await?;
+            crate::chat::lock_active_user(&mut transaction, user.id).await?;
+            claims.require_active_session(&mut *transaction).await?;
+            let room_is_encrypted = crate::chat::lock_room(&mut transaction, room_id).await?;
+            if room_is_encrypted {
+                return Err(ErrorResponse::Conflict(
+                    "Plaintext messages cannot be sent to an encrypted room.".to_string(),
+                ));
+            }
+            if !is_room_member(&mut *transaction, room_id, user.id).await? {
                 return Err(ErrorResponse::Forbidden(
                     "You are not a member of this room.".to_string(),
                 ));
             }
+            crate::chat::message::validate_message_quote(
+                state,
+                &mut transaction,
+                room_id,
+                user.id,
+                quote.as_ref(),
+            )
+            .await?;
 
             let message_id = Uuid::now_v7();
             let now = Utc::now();
-
-            sqlx::query(
-                "INSERT INTO messages (id, room_id, sender_id, content, created_at) \
-                 VALUES ($1, $2, $3, $4, $5)",
+            let (room_sequence, created_at) = crate::chat::message::NewMessage::text(
+                message_id,
+                room_id,
+                user.id,
+                now,
+                content.clone(),
+                quote.as_ref(),
             )
-            .bind(message_id)
-            .bind(room_id)
-            .bind(user.id)
-            .bind(&content)
-            .bind(now)
-            .execute(&state.pool)
+            .insert(state, &mut transaction)
             .await?;
+            transaction.commit().await?;
 
-            let ws_message = json!({
-                "type": WS_NEW_MESSAGE,
-                "data": {
-                    "id": message_id,
-                    "room_id": room_id,
-                    "sender_id": user.id,
-                    "content": content,
-                    "created_at": now.to_rfc3339(),
-                }
-            })
-            .to_string();
-            state.connection_manager.broadcast(room_id, &ws_message);
-
-            let ack = json!({
-                "type": WS_MESSAGE_SENT,
-                "data": {
-                    "id": message_id,
-                    "room_id": room_id,
-                    "sender_id": user.id,
-                    "content": content,
-                    "created_at": now.to_rfc3339(),
-                }
-            })
-            .to_string();
-
-            Ok(Some(ack))
-        }
-
-        WS_ENCRYPT_REQUEST => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_request.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            let public_key = parse_string_field(data, "public_key")?;
-            let identity_key = parse_string_field(data, "identity_key")?;
-            let signature = parse_string_field(data, "signature")?;
-            encrypted::handle_encrypt_request(
-                state,
-                user,
+            let message = json!({
+                "id": message_id,
+                "room_id": room_id,
+                "room_sequence": room_sequence,
+                "sender_username": user.username,
+                "content": content,
+                "created_at": created_at.to_rfc3339(),
+                "quote": quote,
+                "edited_at": null,
+                "deleted_at": null,
+                "deleted_by_username": null,
+                "revision": 0,
+                "change_sequence": room_sequence,
+            });
+            state.connection_manager.broadcast(
                 room_id,
-                public_key,
-                identity_key,
-                signature,
-            )
-            .await
+                &json!({"type": WS_NEW_MESSAGE, "data": message}).to_string(),
+            );
+            Ok(Some(
+                json!({"type": WS_MESSAGE_SENT, "data": message}).to_string(),
+            ))
         }
 
-        WS_ENCRYPT_ACCEPT => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_accept.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            let public_key = parse_string_field(data, "public_key")?;
-            let identity_key = parse_string_field(data, "identity_key")?;
-            let signature = parse_string_field(data, "signature")?;
-            encrypted::handle_encrypt_accept(
-                state,
-                user,
-                room_id,
-                public_key,
-                identity_key,
-                signature,
-            )
-            .await
-        }
-
-        WS_ENCRYPT_READY => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_ready.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            encrypted::handle_encrypt_ready(state, user, room_id).await
-        }
-
-        WS_ENCRYPT_MESSAGE => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_message.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            let ciphertext = parse_string_field(data, "ciphertext")?;
-            encrypted::handle_encrypt_message(state, user, room_id, ciphertext).await
-        }
-
-        WS_ENCRYPT_LEAVE => {
-            let data = value.get("data").ok_or_else(|| {
-                ErrorResponse::Validation("Missing 'data' in encrypt_leave.".to_string())
-            })?;
-            let room_id = parse_uuid_field(data, "room_id")?;
-            encrypted::handle_encrypt_leave(state, user, room_id, &state.pool).await
-        }
+        WS_ENCRYPT_REQUEST | WS_ENCRYPT_ACCEPT | WS_ENCRYPT_READY | WS_ENCRYPT_MESSAGE
+        | WS_ENCRYPT_LEAVE => Err(ErrorResponse::Conflict(
+            "Use the device-scoped end-to-end encryption endpoints.".to_string(),
+        )),
 
         _ => Err(ErrorResponse::Validation(format!(
-            "Unknown WS message type: '{}'.",
-            msg_type
+            "Unknown WS message type: '{msg_type}'."
         ))),
     }
 }
@@ -618,18 +642,31 @@ async fn get_user_room_ids(pool: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<Uui
     )
 }
 
-fn parse_uuid_field(data: &serde_json::Value, field: &str) -> Result<Uuid, ErrorResponse> {
-    let raw = data
-        .get(field)
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ErrorResponse::Validation(format!("Missing '{}' field.", field)))?;
-    Uuid::parse_str(raw)
-        .map_err(|_| ErrorResponse::Validation(format!("Invalid UUID for '{}'.", field)))
-}
-
-fn parse_string_field(data: &serde_json::Value, field: &str) -> Result<String, ErrorResponse> {
-    data.get(field)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .ok_or_else(|| ErrorResponse::Validation(format!("Missing '{}' field.", field)))
+async fn close_for_authentication(
+    sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    failure: ErrorResponse,
+) {
+    let reason = failure.reason().unwrap_or("AUTHENTICATION_UNAVAILABLE");
+    let code = match reason {
+        "ACCESS_TOKEN_EXPIRED" => 4401,
+        "ACCESS_TOKEN_INVALID" => 4402,
+        "SESSION_REVOKED" => 4403,
+        "SESSION_EXPIRED" => 4404,
+        "ACCOUNT_UNAVAILABLE" => 4405,
+        _ => 1011,
+    };
+    let event = json!({"type":"error","data":{"code":failure.error_code(),"reason":reason,"message":if code == 1011 {"Authentication temporarily unavailable."} else {"Authentication failed."}}}).to_string();
+    let _ = timeout(
+        SOCKET_WRITE_TIMEOUT,
+        sender.send(Message::Text(event.into())),
+    )
+    .await;
+    let _ = timeout(
+        SOCKET_WRITE_TIMEOUT,
+        sender.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
 }

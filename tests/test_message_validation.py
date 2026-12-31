@@ -1,90 +1,12 @@
-"""Integration tests for WS message content validation.
+"""Validate message boundaries through a live WebSocket connection."""
 
-Replaces the Rust unit tests that were removed from
-src/websocket/handler.rs (validate_message_content).
-
-Tests empty, whitespace-only, oversized, and valid content
-at the boundary via the live WebSocket endpoint.
-"""
 import json
-import time
-import uuid
 
 import pytest
 import requests
 import websocket
 
-
-def _unique(name: str) -> str:
-    suffix = uuid.uuid4().hex[:8]
-    return f"{name}_{suffix}"
-
-
-def _register_user(
-    session: requests.Session, base_url: str, *, prefix: str = "valuser"
-) -> dict:
-    uname = _unique(prefix)
-    resp = session.post(
-        f"{base_url}/api/v1/user/register",
-        json={
-            "username": uname,
-            "email": f"{uname}@example.com",
-            "password": "P@ssw0rd!",
-        },
-    )
-    assert resp.status_code == 201, resp.text
-    return resp.json()["data"]["user"]
-
-
-def _register_and_login(
-    session: requests.Session, base_url: str, *, prefix: str = "valuser"
-) -> tuple[str, dict]:
-    user = _register_user(session, base_url, prefix=prefix)
-    login_resp = session.post(
-        f"{base_url}/api/v1/user/login",
-        json={"username": user["username"], "password": "P@ssw0rd!"},
-    )
-    assert login_resp.status_code == 200, login_resp.text
-    body = login_resp.json()
-    assert body["code"] == "SUCCESS"
-    return body["data"]["token"], user
-
-
-def _auth(token: str) -> dict:
-    return {"Authorization": f"Bearer {token}"}
-
-
-def _ws_connect(ws_base: str, token: str, timeout: int = 10) -> websocket.WebSocket:
-    return websocket.create_connection(
-        f"{ws_base}/websocket",
-        header={"authorization": f"Bearer {token}"},
-        timeout=timeout,
-    )
-
-
-def _recv(ws: websocket.WebSocket, timeout: int = 10) -> dict:
-    ws.settimeout(timeout)
-    raw = ws.recv()
-    return json.loads(raw)
-
-
-def _recv_until(
-    ws: websocket.WebSocket, expected_type: str, timeout: int = 10
-) -> dict:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            break
-        ws.settimeout(remaining)
-        try:
-            raw = ws.recv()
-            msg = json.loads(raw)
-            if msg["type"] == expected_type:
-                return msg
-        except websocket.WebSocketTimeoutException:
-            break
-    pytest.fail(f"Did not receive '{expected_type}' within {timeout}s")
+from chat_client import _recv, _recv_until, _register_and_login, _ws_connect, authorization
 
 
 class TestMessageValidation:
@@ -111,25 +33,25 @@ class TestMessageValidation:
 
     @pytest.fixture(autouse=True)
     def _setup_room(self, session: requests.Session, base_url: str) -> None:
-        """Set up a private room between two users for the duration of each test."""
+        """Set up a room between two users for the duration of each test."""
         token_a, user_a = _register_and_login(session, base_url, prefix="valfa")
         token_b, user_b = _register_and_login(session, base_url, prefix="valfb")
 
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests",
             json={
-                "receiver_id": user_b["id"],
+                "receiver_username": user_b["username"],
                 "message": "hi",
                 "is_encrypted": False,
             },
-            headers=_auth(token_a),
+            headers=authorization(token_a),
         )
         assert resp.status_code == 201, resp.text
         request_id = resp.json()["data"]["request_id"]
 
         resp = session.post(
             f"{base_url}/api/v1/chat/rooms/requests/{request_id}/accept",
-            headers=_auth(token_b),
+            headers=authorization(token_b),
         )
         assert resp.status_code == 200, resp.text
         room_id = resp.json()["data"]["room"]["id"]
@@ -166,6 +88,33 @@ class TestMessageValidation:
         ack = self._send_and_expect(ws, room_id, content, expect_success=True)
         assert len(ack["data"]["content"]) == 5000
 
+    def test_send_and_edit_preserve_markdown_whitespace(
+        self, _setup_room, session: requests.Session, base_url: str
+    ) -> None:
+        connection, token, _, room_id = _setup_room
+        content = "    first\n\tsecond  \n"
+        sent = self._send_and_expect(connection, room_id, content, expect_success=True)
+        assert sent["data"]["content"] == content
+
+        message_id = sent["data"]["id"]
+        edited_content = "\n" + content + "  "
+        response = session.patch(
+            f"{base_url}/api/v1/chat/rooms/{room_id}/messages/{message_id}",
+            json={"content": edited_content, "expected_revision": 0},
+            headers=authorization(token),
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["data"]["content"] == edited_content
+        assert response.json()["data"]["revision"] == 1
+
+    def test_preserved_whitespace_counts_toward_byte_limit(self, _setup_room) -> None:
+        connection, _, _, room_id = _setup_room
+        content = "\t" + "a" * 4999
+        sent = self._send_and_expect(connection, room_id, content, expect_success=True)
+        assert sent["data"]["content"] == content
+        rejected = self._send_and_expect(connection, room_id, content + " ", expect_success=False)
+        assert "5000" in rejected["data"]["message"]
+
     def test_empty_content(self, _setup_room) -> None:
         """Empty string → server replies with error."""
         ws, _token, _user, room_id = _setup_room
@@ -175,7 +124,7 @@ class TestMessageValidation:
     def test_whitespace_only_content(self, _setup_room) -> None:
         """Whitespace-only content → server replies with error."""
         ws, _token, _user, room_id = _setup_room
-        msg = self._send_and_expect(ws, room_id, "   ", expect_success=False)
+        msg = self._send_and_expect(ws, room_id, "  \t\n ", expect_success=False)
         assert "empty" in msg["data"]["message"].lower()
 
     def test_content_too_long(self, _setup_room) -> None:
@@ -186,7 +135,7 @@ class TestMessageValidation:
         assert "5000" in msg["data"]["message"]
 
     def test_control_characters_stripped(self, _setup_room) -> None:
-        """Control characters (except newline) are stripped from content."""
+        """Control characters other than newlines and tabs are stripped from content."""
         ws, _token, _user, room_id = _setup_room
         content = "he\x00llo\x01\x07 world"
         ack = self._send_and_expect(ws, room_id, content, expect_success=True)
@@ -202,7 +151,6 @@ class TestMessageValidation:
         msg = self._send_and_expect(ws, room_id, content_ctrl, expect_success=False)
         assert "empty" in msg["data"]["message"].lower()
 
-        # only newlines and controls → newlines remain and then trimmed → empty → rejected
-        content_nl_ctrl = "\x00\n\x01"
+        content_nl_ctrl = "\x00\n\t\x01"
         msg = self._send_and_expect(ws, room_id, content_nl_ctrl, expect_success=False)
         assert "empty" in msg["data"]["message"].lower()

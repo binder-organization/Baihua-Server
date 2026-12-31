@@ -59,7 +59,7 @@ When submitting code, please follow these conventions **in order**:
 
 1.  **Code Style**: Run `cargo fmt` and `cargo clippy --locked -- -D warnings` to format and lint your code.
 2.  **Integration Tests**: Run the full test suite with `python3 tests/run_tests.py`. See [Testing](#testing) below for details.
-3.  **Documentation**: Update relevant documentation, including files in the `/docs/` directory, the `README.md` file in the root directory, etc. API documentation is published on the [Baihua Server Documentations](https://binder-organize.github.io/Baihua-Server-Docs). When adding or modifying API documentation, edit the corresponding Markdown files in the [Baihua-Server-Docs](https://github.com/Binder-organize/Baihua-Server-Docs) repository (under `docs/` for English, `i18n/zh-CN/` for Chinese).
+3.  **Documentation**: Update relevant documentation, including files in the `/docs/` directory, the `README.md` file in the root directory, etc. API documentation is published on the [Baihua Server Documentations](https://binder-organize.github.io/Baihua-Server-Docs). The documentation site builds only the versions listed in its `docusaurus.config.ts`; the `docs/` directory is the unreleased working copy and is not published. When adding or modifying API documentation, edit the versioned directories in the [Baihua-Server-Docs](https://github.com/Binder-organize/Baihua-Server-Docs) repository: `versioned_docs/version-<release>/apiv1/` for English and `i18n/zh-CN/docusaurus-plugin-content-docs/version-<release>/apiv1/` for Chinese. Update the corresponding versioned sidebar, and run `npm run build` for both locales.
 
 > [!CAUTION]
 > Please be sure to follow the above rules, otherwise your code may be rejected for merging.
@@ -70,12 +70,13 @@ Baihua uses **Python pytest** for HTTP integration tests against a running serve
 
 ### Prerequisites
 
-- **Docker** (for PostgreSQL database via `docker compose`)
+- **Docker** (for the isolated PostgreSQL database and container mail server)
 - **Python 3.10+** with `pip install -r tests/requirements.txt`
+- **OpenSSL 3.5 or newer** (to generate isolated mail certificates and sign the anonymous relay test policy)
 
 ### Run Tests
 
-The test runner handles the full lifecycle: build the Rust binary, start the database, launch the server, run tests, and clean up.
+The test runner handles the full lifecycle: create a trusted test certificate, start an encrypted mail receiver and database, build and launch the server, run tests, and clean up.
 
 ```bash
 # Default mode (recommended): DB in Docker, server binary local
@@ -103,19 +104,14 @@ python3 tests/run_tests.py --keep
 
 The runner creates a unique Docker Compose project and database for each run.
 Local mode requires an explicitly named test database and never selects an
-existing application database automatically. Run a small subset with
+existing application database automatically. Local server tests also start a Transit contract fixture and a separate anonymous relay. Add `--verify-rewrap` to exercise offline key maintenance after the integration suite. Run a small subset with
 `--smoke`, or repeat `--test` to select individual test paths or cases.
 
 ### CI Pipeline
 
-Two GitHub Actions workflows run on every push/PR:
+The commit validation workflow runs for pushes to `develop` and `main`, pull requests targeting those branches, and manual runs on any branch. Every eligible run uses the same full validation policy: Rust checks and unit tests, container and local integration tests, deployment probes, and dependency auditing. Concurrent events for the same commit are queued. Push events can reuse a successful validation from the last 24 hours for the same commit or a parent with an identical file tree, while pull request, manual, and explicit retry runs always execute fresh validation. A failed validation can be retried explicitly. A merge commit reuses its parent validation when the complete file tree is identical. Changes introduced by a merge require fresh validation. Dependency review remains specific to each pull request because its dependency changes are compared against the target branch.
 
-| Workflow | File | What it checks |
-|----------|------|----------------|
-| **check** | `.github/workflows/check.yml` | `cargo fmt --check`, `cargo check --locked`, `clippy` |
-| **integration** | `.github/workflows/integration.yml` | Full Docker build, smoke test, pytest integration tests |
-
-Both must pass before a pull request can be merged.
+Require the `validation` result in branch protection. The separate dependency audit workflow runs weekly and on demand to detect newly disclosed vulnerabilities.
 
 #### Commit Message Convention
 

@@ -2,7 +2,7 @@
 # Baihua Server - Production Docker Image
 # =============================================================================
 # Build:   docker build -t baihua-server .
-# Run:     docker run -e JWT_SECRET=... -e POSTGRES_HOST=database ... baihua-server
+# Run:     docker run -e BAIHUA_SESSION_RETRY_ENCRYPTION_KEY=... -e POSTGRES_HOST=database ... baihua-server
 # Compose: docker compose --profile production up -d
 #
 # Multi-platform build (e.g. build AMD64 on ARM Mac):
@@ -10,22 +10,24 @@
 # =============================================================================
 
 # Stage 1: Build ---------------------------------------------------------------
-# Use BUILDPLATFORM so the builder runs on the host CPU architecture.
-FROM --platform=$BUILDPLATFORM rust:1.88-slim-bookworm AS builder
-ARG TARGETPLATFORM
+FROM rust:1.88.0-slim-bookworm AS builder
 WORKDIR /app
 
 # Install build-time system dependencies
-#   libssl-dev, pkg-config — required by sqlx (TLS) and jsonwebtoken
+#   CMake and a C++ compiler build the AWS-LC provider.
+#   OpenSSL development headers and pkg-config support the DB client.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libssl-dev pkg-config \
+    && apt-get install -y --no-install-recommends cmake g++ libssl-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy the entire project and build the release binary
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && cargo build --release --locked
+
 COPY src/ src/
 COPY migrations/ migrations/
-RUN cargo build --release --locked
+RUN touch src/main.rs && cargo build --release --locked
 
 # Stage 2: Runtime ------------------------------------------------------------
 FROM debian:bookworm-slim
@@ -59,20 +61,20 @@ EXPOSE 2424
 # ---------------------------------------------------------------------------
 # HEALTHCHECK
 # Verifies both the server process AND database connectivity.
-# /health (src/health.rs) executes "SELECT 1" against PostgreSQL.
+# /greet (src/greet.rs) executes "SELECT 1" against PostgreSQL.
 #
 # Note: startup order is gated by docker-compose (database → service_healthy → server).
 # For standalone runs, ensure the database is reachable before this container starts.
 # ---------------------------------------------------------------------------
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -f http://localhost:2424/health
+    CMD if [ -n "${BAIHUA_PROXY_SOCKET:-}" ]; then curl -f --unix-socket "$BAIHUA_PROXY_SOCKET" http://localhost/greet; elif [ -n "${BAIHUA_RELAY_PROXY_SOCKET:-}" ]; then curl -f --unix-socket "$BAIHUA_RELAY_PROXY_SOCKET" http://localhost/health; else curl -f http://localhost:2424/greet; fi
 
 # ---------------------------------------------------------------------------
 # REQUIRED RUNTIME ENVIRONMENT VARIABLES
 # None of these are set in the image — they MUST be provided at runtime:
 #
 #   BAIHUA_ENV        Set "production" for production mode (JSON logs, no console)
-#   JWT_SECRET        Long random string (≥256 bits). MANDATORY in production.
+#   BAIHUA_SESSION_RETRY_ENCRYPTION_KEY        64 random hexadecimal characters. MANDATORY in production.
 #   POSTGRES_USER     Database user
 #   POSTGRES_PASSWORD Database password
 #   POSTGRES_HOST     Database hostname (use "database" when running with docker-compose)
