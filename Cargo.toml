@@ -36,7 +36,7 @@ image = { version = "0.25.10", default-features = false, features = ["jpeg", "pn
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "rustls-tls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["aws-lc-rs"] }
-rand = "0.9"
+rand = "0.10"
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys"] }
 http-body-util = "0.1.3"
 hyper = { version = "1.10.1", features = ["client", "http1"] }
