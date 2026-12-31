@@ -23,7 +23,7 @@ serde_json = "1.0.157"
 thiserror = "2.0.18"
 sqlx = { version = "=0.8.6", default-features = false, features = ["postgres", "runtime-tokio-native-tls"]}
 sqlx-core = { version = "=0.8.6", default-features = false, features = ["migrate", "json"] }
-sqlx-postgres = { version = "=0.8.6", default-features = false, features = ["uuid", "chrono", "json", "migrate"] }
+sqlx-postgres = { version = "=0.9.1", default-features = false, features = ["uuid", "chrono", "json", "migrate"] }
 dotenvy = "0.15.7"
 uuid = { version = "1.21.0", features = [ "serde", "v7"] }
 bcrypt = "0.18.0"
