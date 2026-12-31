@@ -560,15 +560,21 @@ pub async fn initialize(
         ),
     }
 
-    let health = state.deployment_lock_health.clone();
-    tokio::select! {
-        result = crate::chat::file::cleanup_pending_files(&state) => {
-            result.context("Failed to verify or clean file storage.")?;
+    let cleanup_result = {
+        let health = state.deployment_lock_health.clone();
+        let cleanup = crate::chat::file::cleanup_pending_files(&state);
+        tokio::pin!(cleanup);
+        tokio::select! {
+            result = &mut cleanup => result,
+            // Cleanup holds the ownership row lock until its filesystem operations
+            // finish, so let it settle before releasing the lock after a lost probe.
+            _ = health.wait_lost() => cleanup.await,
         }
-        _ = health.wait_lost() => anyhow::bail!(
-            "The account database deployment lock was lost during file storage cleanup."
-        ),
+    };
+    if state.deployment_lock_health.is_lost() {
+        anyhow::bail!("The account database deployment lock was lost during file storage cleanup.");
     }
+    cleanup_result.context("Failed to verify or clean file storage.")?;
 
     // Account-linked encrypted rooms are retained as archives while new sessions use the independent relay.
     let health = state.deployment_lock_health.clone();

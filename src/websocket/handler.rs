@@ -106,7 +106,7 @@ pub async fn ws_handler(
 
 fn error_event(error: &ErrorResponse) -> String {
     if error.status_code().is_server_error() {
-        warn!(code = error.error_code(), %error, "WebSocket operation failed");
+        warn!(code = error.error_code(), "WebSocket operation failed");
     }
     json!({
         "type": WS_ERROR,

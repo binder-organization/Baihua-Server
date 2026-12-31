@@ -1021,16 +1021,18 @@ async fn serve_file_reader(
 
 pub(super) async fn save_sticker_image(
     state: &ServerState,
-    user_id: Uuid,
+    user: &AuthenticatedUser,
     image: Vec<u8>,
     width: u32,
     height: u32,
 ) -> Result<Uuid, ErrorResponse> {
+    let user_id = user.user_id;
     let content_hash = format!("{:x}", Sha256::digest(&image));
     let path = state.files_directory.join(&content_hash);
     let byte_size = image.len() as i64;
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     for key in [
         format!("file-user:{user_id}"),
         "stored-files-total".to_string(),
@@ -1118,49 +1120,62 @@ fn image_storage_error(error: std::io::Error) -> ErrorResponse {
     ErrorResponse::InternalError(format!("Failed to store sticker image: {error}."))
 }
 
+async fn delete_unreferenced_file(
+    state: &ServerState,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hash: &str,
+) -> Result<(), ErrorResponse> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("stored-file:{}", hash.trim()))
+        .execute(&mut **transaction)
+        .await?;
+    let reference_count = sqlx::query_scalar::<_, i64>(
+        "SELECT reference_count FROM stored_files WHERE content_hash = $1 FOR UPDATE",
+    )
+    .bind(hash)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if reference_count != Some(0) {
+        return Ok(());
+    }
+    match tokio::fs::remove_file(state.files_directory.join(hash.trim())).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!("Failed to remove unreferenced file {}: {}", hash, error);
+            return Ok(());
+        }
+    }
+    sqlx::query("DELETE FROM stored_files WHERE content_hash = $1 AND reference_count = 0")
+        .bind(hash)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn delete_unreferenced_files(
     state: &ServerState,
     hashes: Vec<String>,
 ) -> Result<(), ErrorResponse> {
     for hash in hashes {
         let mut transaction = state.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("stored-file:{}", hash.trim()))
-            .execute(&mut *transaction)
-            .await?;
-        let reference_count = sqlx::query_scalar::<_, i64>(
-            "SELECT reference_count FROM stored_files WHERE content_hash = $1 FOR UPDATE",
-        )
-        .bind(&hash)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if reference_count != Some(0) {
-            continue;
-        }
         crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction)
             .await?;
-        match tokio::fs::remove_file(state.files_directory.join(hash.trim())).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                warn!("Failed to remove unreferenced file {}: {}", hash, error);
-                continue;
-            }
-        }
-        sqlx::query("DELETE FROM stored_files WHERE content_hash = $1 AND reference_count = 0")
-            .bind(&hash)
-            .execute(&mut *transaction)
-            .await?;
+        delete_unreferenced_file(state, &mut transaction, &hash).await?;
         transaction.commit().await?;
     }
     Ok(())
 }
 
 pub(crate) async fn cleanup_pending_files(state: &ServerState) -> Result<(), ErrorResponse> {
+    // Hold the ownership row lock until every deletion has completed so a
+    // replacement owner cannot reference a file this cleanup is about to remove.
+    let mut transaction = state.pool.begin().await?;
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
     let records = sqlx::query_as::<_, (String, i64, i64)>(
         "SELECT content_hash, byte_size, reference_count FROM stored_files",
     )
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *transaction)
     .await?;
     let mut referenced = HashMap::new();
     let mut unreferenced = Vec::new();
@@ -1172,11 +1187,14 @@ pub(crate) async fn cleanup_pending_files(state: &ServerState) -> Result<(), Err
         }
     }
     let orphans = verify_completed_files(state, referenced, &unreferenced).await?;
-    delete_unreferenced_files(state, unreferenced).await?;
+    for hash in &unreferenced {
+        delete_unreferenced_file(state, &mut transaction, hash).await?;
+    }
     for path in orphans {
         remove_file_if_exists(&path).await;
     }
     cleanup_temporary_uploads(state).await;
+    transaction.commit().await?;
     Ok(())
 }
 

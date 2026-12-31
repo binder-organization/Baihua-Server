@@ -84,7 +84,7 @@ pub(super) async fn upload(
             }
             ErrorResponse::BadRequest("Unable to read sticker image.".to_string())
         })?;
-    save_image(&state, user.user_id, upload, bytes, false).await
+    save_image(&state, &user, upload, bytes, false).await
 }
 
 pub(super) async fn save_from_message(
@@ -182,7 +182,7 @@ pub(super) async fn save_from_message(
         )
         .await?;
         transaction.commit().await?;
-        return save_image(&state, user.user_id, upload, bytes, true).await;
+        return save_image(&state, &user, upload, bytes, true).await;
     }
     let file = tokio::fs::File::open(state.files_directory.join(hash.trim()))
         .await
@@ -202,36 +202,30 @@ pub(super) async fn save_from_message(
             "Sticker source exceeds two mebibytes.".to_string(),
         ));
     }
-    save_image(
-        &state,
-        user.user_id,
-        upload,
-        Bytes::from(bytes),
-        protected_room,
-    )
-    .await
+    save_image(&state, &user, upload, Bytes::from(bytes), protected_room).await
 }
 
 async fn save_image(
     state: &ServerState,
-    user_id: Uuid,
+    user: &AuthenticatedUser,
     upload: super::file::ActiveFileUpload,
     bytes: Bytes,
     protected: bool,
 ) -> Result<StandardResponse, ErrorResponse> {
-    let (image, width, height) = tokio::task::spawn_blocking(move || {
-        let _upload = upload;
-        normalize_image(&bytes)
-    })
-    .await
-    .map_err(|error| {
-        ErrorResponse::InternalError(format!("Sticker image worker failed: {error}."))
-    })??;
+    let (upload, normalized) =
+        tokio::task::spawn_blocking(move || (upload, normalize_image(&bytes)))
+            .await
+            .map_err(|error| {
+                ErrorResponse::InternalError(format!("Sticker image worker failed: {error}."))
+            })?;
+    let (image, width, height) = normalized?;
     let sticker_id = if protected {
-        save_managed_image(state, user_id, image, width, height).await?
+        save_managed_image(state, user, image, width, height).await?
     } else {
-        save_sticker_image(state, user_id, image, width, height).await?
+        save_sticker_image(state, user, image, width, height).await?
     };
+    // Keep the upload slot reserved until storage and its commit have finished.
+    drop(upload);
     Ok(StandardResponse::success(
         StatusCode::OK,
         "Sticker saved.".to_string(),
@@ -793,13 +787,15 @@ async fn save_managed_emoji(
 
 async fn save_managed_image(
     state: &ServerState,
-    user_id: Uuid,
+    user: &AuthenticatedUser,
     image: Vec<u8>,
     width: u32,
     height: u32,
 ) -> Result<Uuid, ErrorResponse> {
+    let user_id = user.user_id;
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("file-user:{user_id}"))
         .execute(&mut *transaction)
