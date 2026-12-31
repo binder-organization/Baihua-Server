@@ -1,7 +1,7 @@
 name: ${BAIHUA_POST_QUANTUM_PROJECT:-baihua-post-quantum}
 services:
   database:
-    image: postgres:18
+    image: postgres:19
     network_mode: none
     environment:
       POSTGRES_USER: postgres

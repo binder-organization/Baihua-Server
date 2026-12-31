@@ -1,7 +1,7 @@
 name: baihua-anonymous-relay
 services:
   database:
-    image: postgres:18
+    image: postgres:19
     network_mode: none
     environment:
       POSTGRES_USER: postgres
