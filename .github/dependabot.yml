@@ -10,6 +10,15 @@ updates:
       time: "00:00"
       timezone: Etc/UTC
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "sqlx*"
+        versions: [">=0.9.0"]
+      - dependency-name: rand
+        versions: [">=0.10.0"]
+      - dependency-name: uuid
+        versions: [">=1.30.0"]
     commit-message:
       prefix: build
     groups:
@@ -29,6 +38,9 @@ updates:
       time: "00:00"
       timezone: Etc/UTC
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: build
     groups:
@@ -50,6 +62,11 @@ updates:
       time: "00:00"
       timezone: Etc/UTC
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: rust
+        update-types: ["version-update:semver-minor"]
     commit-message:
       prefix: build
     groups:
@@ -69,6 +86,9 @@ updates:
       time: "00:00"
       timezone: Etc/UTC
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: build
     groups:
@@ -88,6 +108,9 @@ updates:
       time: "00:00"
       timezone: Etc/UTC
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     commit-message:
       prefix: build
     groups:
