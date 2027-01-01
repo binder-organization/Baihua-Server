@@ -109,9 +109,11 @@ existing application database automatically. Local server tests also start a Tra
 
 ### CI Pipeline
 
-The commit validation workflow runs for pushes to `develop` and `main`, pull requests targeting those branches, and manual runs on any branch. Every eligible run uses the same full validation policy: Rust checks and unit tests, container and local integration tests, deployment probes, and dependency auditing. Concurrent events for the same commit are queued. Push events can reuse a successful validation from the last 24 hours for the same commit or a parent with an identical file tree, while pull request, manual, and explicit retry runs always execute fresh validation. A failed validation can be retried explicitly. A merge commit reuses its parent validation when the complete file tree is identical. Changes introduced by a merge require fresh validation. Dependency review remains specific to each pull request because its dependency changes are compared against the target branch.
+The commit validation workflow runs for pushes to `develop` and `main`, pull requests targeting those branches, and manual runs on any branch. Concurrent events for the same commit are queued. Push events may reuse successful checks, integration tests and deployment probes from the preceding 24 hours for the same commit or a parent with an identical file tree; dependency audits still run on every push. Pull request, manual, and explicit retry runs always execute fresh validation. A failed validation can be retried explicitly. A merge commit reuses its parent validation when the complete file tree is identical. Changes introduced by a merge require fresh validation. Dependency review remains specific to each pull request because its dependency changes are compared against the target branch.
 
-Require the `validation` result in branch protection. The separate dependency audit workflow runs weekly and on demand to detect newly disclosed vulnerabilities.
+Every run audits Rust dependencies, pinned Python test dependencies and GitHub Actions workflows. Pull requests also compare dependency changes against the target branch and fail on newly introduced high or critical vulnerabilities. Require the `validation` result in branch protection for pull requests to `main`. Direct pushes to `develop` trigger validation after the push.
+
+The dependency audit workflow checks `main` and `develop` independently every Friday at 00:00 UTC. Scheduled audits, manual dependency audits and every push to `main` also scan deployment and test images. Dependabot proposes routine updates on `develop` and targets the default branch for security updates.
 
 #### Commit Message Convention
 

@@ -250,7 +250,7 @@ docker compose --env-file .env.production --profile production up -d reverse-pro
 
 严格后量子部署默认使用项目名 `baihua-post-quantum`。全新安装时通过 `BAIHUA_POST_QUANTUM_PROJECT` 选择尚未使用的项目名，确保使用独立的数据卷。
 
-拉取请求会验证合并候选提交。`commit validation` 工作流也可以通过 Actions 页面或 `gh workflow run check.yml --ref <branch>` 在任意分支上手动启动；手动运行始终执行完整验证策略。推送可以复用过去 24 小时内对同一提交或文件树相同的父提交的成功的完整推送验证结果。显式重试会要求重新验证。该工作流运行 Python 测试运行器检查、Rust 单元测试，并使用与生产构建器一致的 Rust 1.88.0 检查所有目标。集成测试包括容器测试套件和本地模拟测试套件，覆盖 Vault、匿名中继和离线密钥重新包装。`python3 tests/check_deployments.py` 还会使用临时项目和可丢弃的数据卷检查全部三个部署文件；它要求预先构建 `baihua-server-integration:latest`、`baihua-entry-integration:latest`（`strict` 目标）和 `baihua-standard-entry-integration:latest`（`standard` 目标）镜像，并需要具备所需算法的 OpenSSL。可通过 `BAIHUA_TEST_SERVER_IMAGE`、`BAIHUA_TEST_ENTRY_IMAGE`、`BAIHUA_TEST_STANDARD_ENTRY_IMAGE` 或 `BAIHUA_TEST_OPENSSL_BINARY` 指定其他测试镜像或可执行文件。在 Linux 上，`tests/openssl_container.sh` 使用入口镜像中的 OpenSSL，仅共享临时目录和主机网络以执行部署探针。
+拉取请求会验证合并候选提交。`commit validation` 工作流也可以通过 Actions 页面或 `gh workflow run check.yml --ref <branch>` 在任意分支上手动启动；手动运行始终执行完整验证策略。推送可以复用过去 24 小时内同一提交或文件树相同的父提交的检查和集成测试结果。每次推送都会重新审计依赖。显式重试会要求重新验证。该工作流运行 Python 测试运行器检查、Rust 单元测试，并使用与生产构建器一致的 Rust 1.88.0 检查所有目标。集成测试包括容器测试套件和本地模拟测试套件，覆盖 Vault、匿名中继和离线密钥重新包装。`python3 tests/check_deployments.py` 还会使用临时项目和可丢弃的数据卷检查全部三个部署文件；它要求预先构建 `baihua-server-integration:latest`、`baihua-entry-integration:latest`（`strict` 目标）和 `baihua-standard-entry-integration:latest`（`standard` 目标）镜像，并需要具备所需算法的 OpenSSL。可通过 `BAIHUA_TEST_SERVER_IMAGE`、`BAIHUA_TEST_ENTRY_IMAGE`、`BAIHUA_TEST_STANDARD_ENTRY_IMAGE` 或 `BAIHUA_TEST_OPENSSL_BINARY` 指定其他测试镜像或可执行文件。在 Linux 上，`tests/openssl_container.sh` 使用入口镜像中的 OpenSSL，仅共享临时目录和主机网络以执行部署探针。
 
 ---
 
