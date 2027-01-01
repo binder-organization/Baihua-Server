@@ -9,24 +9,18 @@ permissions:
   contents: read
 
 jobs:
-  audit:
-    runs-on: ubuntu-latest
-    steps:
-      - name: check out dependency branch for scheduled audit
-        if: github.event_name == 'schedule'
-        uses: actions/checkout@v4
-        with:
-          ref: develop
+  scheduled:
+    if: github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: [main, develop]
+    uses: ./.github/workflows/audit-dependencies.yml
+    with:
+      revision: ${{ matrix.branch }}
 
-      - name: check out selected branch
-        if: github.event_name != 'schedule'
-        uses: actions/checkout@v4
-
-      - name: install prebuilt cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit@0.23.0
-          fallback: none
-
-      - name: audit Rust dependencies
-        run: cargo audit --file Cargo.lock
+  manual:
+    if: github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/audit-dependencies.yml
+    with:
+      revision: ${{ github.sha }}

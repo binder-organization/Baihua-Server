@@ -62,9 +62,9 @@ jobs:
               completed_validation=$(gh api \
                 "repos/$REPOSITORY/actions/runs/$previous_run/jobs?per_page=100" \
                 --jq '[.jobs[] | select(.conclusion == "success") | .name] as $passed |
-                  (["check", "integration", "local-integration", "dependency-audit", "record completed validation", "validation"] - $passed | length) == 0')
+                  (["check", "integration", "local-integration", "record completed validation", "validation"] - $passed | length) == 0')
               if [ "$completed_validation" = true ]; then
-                echo "Reusing full validation from run $previous_run for tree $current_tree." >> "$GITHUB_STEP_SUMMARY"
+                echo "Reusing checks and integration tests from run $previous_run for tree $current_tree." >> "$GITHUB_STEP_SUMMARY"
                 echo "run_validation=false" >> "$GITHUB_OUTPUT"
                 exit 0
               fi
@@ -235,21 +235,12 @@ jobs:
           retention-days: 14
 
   dependency-audit:
-    needs: prepare
-    if: needs.prepare.outputs.run_validation == 'true'
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: install prebuilt cargo-audit
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit@0.23.0
-          fallback: none
-      - name: audit Rust dependencies
-        run: cargo audit --file Cargo.lock
+    permissions:
+      contents: read
+    uses: ./.github/workflows/audit-dependencies.yml
+    with:
+      revision: ${{ github.sha }}
+      scan-images: ${{ github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/main' }}
 
   dependency-review:
     if: github.event_name == 'pull_request'
@@ -258,6 +249,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: review dependencies
         uses: actions/dependency-review-action@v4
@@ -278,6 +271,7 @@ jobs:
           LOCAL_RESULT: ${{ needs.local-integration.result }}
           AUDIT_RESULT: ${{ needs.dependency-audit.result }}
         run: |
+          test "$AUDIT_RESULT" = success
           if [ "$RUN_VALIDATION" = false ]; then
             exit 0
           fi
@@ -285,7 +279,6 @@ jobs:
           test "$CHECK_RESULT" = success
           test "$CONTAINER_RESULT" = success
           test "$LOCAL_RESULT" = success
-          test "$AUDIT_RESULT" = success
 
   validation:
     name: validation

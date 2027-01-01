@@ -1,0 +1,99 @@
+name: audit dependencies
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      scan-images:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit ${{ inputs.revision }}
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.checkout.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        id: checkout
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+
+      - name: Record audited revision
+        env:
+          REVISION: ${{ steps.checkout.outputs.commit }}
+        run: |
+          test "$REVISION" = "$(git rev-parse HEAD)"
+          echo "Audited commit: $REVISION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install prebuilt cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
+
+      - name: Audit Rust dependencies
+        run: cargo audit --file Cargo.lock
+
+      - name: Audit Python test dependencies
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/python-audit"
+          "$RUNNER_TEMP/python-audit/bin/pip" install pip-audit==2.10.1
+          "$RUNNER_TEMP/python-audit/bin/pip-audit" --strict --no-deps --disable-pip \
+            --requirement tests/constraints-python312.txt
+
+      - name: Audit GitHub Actions dependencies
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        uses: zizmorcore/zizmor-action@1e39f8d373aa54ec2f761ee0c382a90848d21b38
+        with:
+          advanced-security: false
+          collect: workflows
+          strict-collection: true
+          min-severity: high
+
+  images:
+    name: Audit container images for ${{ inputs.revision }}
+    needs: audit
+    if: ${{ !cancelled() && inputs.scan-images && needs.audit.outputs.revision != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.audit.outputs.revision }}
+          persist-credentials: false
+
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567
+        with:
+          version: v0.77.0
+
+      - name: Build deployment images
+        run: |
+          docker build --pull --tag baihua-server:audit .
+          docker build --pull --target strict --tag baihua-strict:audit deploy/nginx
+          docker build --target standard --tag baihua-standard:audit deploy/nginx
+
+      - name: Scan deployment and test images
+        shell: bash
+        run: |
+          ruby -ryaml -e '
+            ARGV.each do |file|
+              YAML.safe_load(File.read(file)).fetch("services").each_value do |service|
+                puts service["image"] if service["image"] && !service["build"]
+              end
+            end
+          ' docker-compose.yml compose.*.yml tests/compose.test.yml | sort -u > "$RUNNER_TEMP/images"
+          printf '%s\n' baihua-server:audit baihua-strict:audit baihua-standard:audit >> "$RUNNER_TEMP/images"
+          result=0
+          while IFS= read -r image; do
+            trivy image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 "$image" || result=1
+          done < "$RUNNER_TEMP/images"
+          exit "$result"

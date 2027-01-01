@@ -102,14 +102,11 @@ python3 tests/run_tests.py --keep
 
 ### CI 流水线
 
-每次推送或 Pull Request 会触发两个 GitHub Actions 工作流：
+提交验证工作流在推送到 `develop` 和 `main`、向这两个分支提交拉取请求，以及推送到发布分支时触发。同一提交的并发事件会排队。推送可以复用过去 24 小时内同一提交或文件树相同的父提交的检查、集成测试和部署探针结果。拉取请求和重试会重新执行这些检查。
 
-| 工作流 | 文件 | 检查内容 |
-|--------|------|----------|
-| **check** | `.github/workflows/check.yml` | `cargo fmt --check`、`cargo check --locked`、`clippy` |
-| **integration** | `.github/workflows/integration.yml` | 完整的 Docker 构建、冒烟测试、pytest 集成测试 |
+每次运行都会审计 Rust 依赖、固定版本的 Python 测试依赖和 GitHub Actions 工作流。拉取请求还会与目标分支比较依赖变更，引入高危或严重漏洞时验证失败。合入 `main` 的拉取请求必须通过 `validation`。直接推送到 `develop` 后会触发验证。
 
-两者都通过后，Pull Request 才能被合并。
+依赖审计工作流每周五协调世界时 00:00 分别审计 `main` 和 `develop`。定时审计、手动审计和每次推送到 `main` 时还会扫描部署和测试镜像。Dependabot 的常规更新以 `develop` 为目标，安全更新以默认分支为目标。
 
 #### 提交信息规范
 
