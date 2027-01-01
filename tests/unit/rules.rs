@@ -6,9 +6,10 @@ use serde_json::json;
 fn message_limit_counts_encoded_bytes_after_sanitizing() {
     let content = "界🙂";
     assert_eq!(
-        validate_message_content(format!(" \0{content}\t "), 7).unwrap(),
-        content
+        validate_message_content(format!(" \0{content}\t "), 10).unwrap(),
+        format!(" {content}\t ")
     );
+    assert!(validate_message_content(format!(" \0{content}\t "), 9).is_err());
     assert!(validate_message_content(content.into(), 6).is_err());
 }
 
@@ -16,8 +17,8 @@ fn message_limit_counts_encoded_bytes_after_sanitizing() {
 fn sanitized_messages_require_visible_content_and_preserve_line_breaks() {
     assert!(validate_message_content("\0\n\t ".into(), 20).is_err());
     assert_eq!(
-        validate_message_content(" a\r\nb ".into(), 3).unwrap(),
-        "a\nb"
+        validate_message_content(" a\r\nb ".into(), 5).unwrap(),
+        " a\nb "
     );
 }
 

@@ -202,8 +202,8 @@ CREATE INDEX password_change_requests_expiration ON password_change_requests (ex
 
 CREATE FUNCTION revoke_session_credentials() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE session_access_tokens SET revoked_at = NEW.revoked_at WHERE session_id = NEW.id AND revoked_at IS NULL;
-    UPDATE session_refresh_tokens SET revoked_at = NEW.revoked_at WHERE session_id = NEW.id AND revoked_at IS NULL;
+    UPDATE session_access_tokens SET revoked_at = GREATEST(NEW.revoked_at, created_at) WHERE session_id = NEW.id AND revoked_at IS NULL;
+    UPDATE session_refresh_tokens SET revoked_at = GREATEST(NEW.revoked_at, created_at) WHERE session_id = NEW.id AND revoked_at IS NULL;
     DELETE FROM session_refresh_retries WHERE session_id = NEW.id;
     DELETE FROM password_change_requests WHERE session_id = NEW.id;
     RETURN NEW;
@@ -216,7 +216,7 @@ CREATE TRIGGER revoke_session_credentials AFTER UPDATE OF revoked_at ON user_ses
 
 CREATE FUNCTION invalidate_account_sessions() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE user_sessions SET revoked_at = clock_timestamp(), revocation_reason = 'account_revoked' WHERE user_id = NEW.id AND revoked_at IS NULL;
+    UPDATE user_sessions SET revoked_at = GREATEST(clock_timestamp(), created_at, last_used_at), revocation_reason = 'account_revoked' WHERE user_id = NEW.id AND revoked_at IS NULL;
     DELETE FROM password_change_requests WHERE user_id = NEW.id;
     RETURN NEW;
 END;

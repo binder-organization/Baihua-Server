@@ -104,7 +104,7 @@ pub async fn revoke_session(
     let mut transaction = state.pool.begin().await?;
     lock_account_session(&mut transaction, &authenticated_user).await?;
     let deleted = sqlx::query(
-        "UPDATE user_sessions SET revoked_at = clock_timestamp(), revocation_reason = 'session_revoked' WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > clock_timestamp() AND idle_expires_at > clock_timestamp()",
+        "UPDATE user_sessions SET revoked_at = GREATEST(clock_timestamp(), created_at, last_used_at), revocation_reason = 'session_revoked' WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND expires_at > clock_timestamp() AND idle_expires_at > clock_timestamp()",
     )
     .bind(session_identifier)
     .bind(authenticated_user.user_id)
@@ -367,7 +367,7 @@ pub async fn refresh(
         .await?
         .ok_or(ErrorResponse::Credential("REFRESH_TOKEN_INVALID"))?;
     let query = format!(
-        "SELECT tokens.*, sessions.device_id, sessions.credential_transport, sessions.created_at AS session_created_at, sessions.last_used_at, sessions.expires_at AS session_expires_at, sessions.idle_expires_at, {SESSION_STATUS} AS session_status, clock_timestamp() AS current_time FROM session_refresh_tokens tokens JOIN user_sessions sessions ON sessions.id = tokens.session_id JOIN users ON users.id = sessions.user_id JOIN login_devices devices ON devices.id = sessions.device_id WHERE tokens.token_digest = $1 FOR UPDATE OF tokens, sessions"
+        "SELECT tokens.*, sessions.device_id, sessions.credential_transport, sessions.created_at AS session_created_at, sessions.last_used_at, sessions.expires_at AS session_expires_at, sessions.idle_expires_at, {SESSION_STATUS} AS session_status, GREATEST(clock_timestamp(), tokens.created_at, sessions.created_at, sessions.last_used_at) AS current_time FROM session_refresh_tokens tokens JOIN user_sessions sessions ON sessions.id = tokens.session_id JOIN users ON users.id = sessions.user_id JOIN login_devices devices ON devices.id = sessions.device_id WHERE tokens.token_digest = $1 FOR UPDATE OF tokens, sessions"
     );
     let row = sqlx::query(&query)
         .bind(&digest)
@@ -506,7 +506,7 @@ pub async fn refresh(
         .bind(session.idle_expires_at)
         .execute(&mut *transaction)
         .await?;
-    sqlx::query("UPDATE login_devices SET last_seen_at = $2 WHERE id = $1")
+    sqlx::query("UPDATE login_devices SET last_seen_at = GREATEST($2, created_at, last_seen_at) WHERE id = $1")
         .bind(session.device_id)
         .bind(now)
         .execute(&mut *transaction)
@@ -551,7 +551,7 @@ pub async fn logout_current(
 ) -> Result<Response, ErrorResponse> {
     let mut transaction = state.pool.begin().await?;
     lock_account_session(&mut transaction, &user).await?;
-    sqlx::query("UPDATE user_sessions SET revoked_at = clock_timestamp(), revocation_reason = 'logout_current' WHERE id = $1").bind(user.session_id).execute(&mut *transaction).await?;
+    sqlx::query("UPDATE user_sessions SET revoked_at = GREATEST(clock_timestamp(), created_at, last_used_at), revocation_reason = 'logout_current' WHERE id = $1").bind(user.session_id).execute(&mut *transaction).await?;
     transaction.commit().await?;
     state
         .connection_manager
@@ -619,11 +619,11 @@ pub async fn revoke_device(
     if !unchanged {
         return Err(ErrorResponse::Credential("SESSION_REVOKED"));
     }
-    let result = sqlx::query("UPDATE login_devices SET revoked_at = clock_timestamp() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL").bind(device).bind(user.user_id).execute(&mut *transaction).await?;
+    let result = sqlx::query("UPDATE login_devices SET revoked_at = GREATEST(clock_timestamp(), created_at, last_seen_at) WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL").bind(device).bind(user.user_id).execute(&mut *transaction).await?;
     if result.rows_affected() != 1 {
         return Err(ErrorResponse::NotFound("Device not found.".to_string()));
     }
-    let sessions: Vec<Uuid> = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = clock_timestamp(), revocation_reason = 'device_revoked' WHERE device_id = $1 AND revoked_at IS NULL RETURNING id").bind(device).fetch_all(&mut *transaction).await?;
+    let sessions: Vec<Uuid> = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = GREATEST(clock_timestamp(), created_at, last_used_at), revocation_reason = 'device_revoked' WHERE device_id = $1 AND revoked_at IS NULL RETURNING id").bind(device).fetch_all(&mut *transaction).await?;
     transaction.commit().await?;
     for identifier in sessions {
         state
@@ -659,7 +659,7 @@ pub(crate) async fn cleanup(state: &ServerState) -> Result<(), ErrorResponse> {
         {
             continue;
         }
-        let expired: Vec<Uuid> = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = clock_timestamp(), revocation_reason = 'expired' WHERE user_id = $1 AND revoked_at IS NULL AND (expires_at <= clock_timestamp() OR idle_expires_at <= clock_timestamp()) RETURNING id")
+        let expired: Vec<Uuid> = sqlx::query_scalar("UPDATE user_sessions SET revoked_at = GREATEST(clock_timestamp(), created_at, last_used_at), revocation_reason = 'expired' WHERE user_id = $1 AND revoked_at IS NULL AND (expires_at <= clock_timestamp() OR idle_expires_at <= clock_timestamp()) RETURNING id")
             .bind(account).fetch_all(&mut *transaction).await?;
         sqlx::query("DELETE FROM session_access_tokens tokens USING user_sessions sessions WHERE tokens.session_id = sessions.id AND sessions.user_id = $1 AND tokens.expires_at <= now() - make_interval(secs => $2)")
             .bind(account).bind(f64::from(configuration.access_token_retention_seconds)).execute(&mut *transaction).await?;

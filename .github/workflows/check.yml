@@ -3,9 +3,10 @@ run-name: Validate commit ${{ github.sha }}
 
 on:
   push:
-    branches: [develop, main, release/**]
+    branches: [develop, main]
   pull_request:
     branches: [develop, main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -39,7 +40,7 @@ jobs:
           CURRENT_RUN: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$RUN_ATTEMPT" != 1 ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] || [ "$RUN_ATTEMPT" != 1 ]; then
             echo "run_validation=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -303,6 +304,6 @@ jobs:
           test "$PREPARATION_RESULT" = success
           test "$VALIDATION_RESULT" = success
           case "$EVENT_NAME/$DEPENDENCY_REVIEW_RESULT" in
-            pull_request/success|push/skipped) ;;
+            pull_request/success|push/skipped|workflow_dispatch/skipped) ;;
             *) exit 1 ;;
           esac

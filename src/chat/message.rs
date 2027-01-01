@@ -165,7 +165,7 @@ impl NewMessage {
         &self,
         state: &ServerState,
         transaction: &mut Transaction<'_, Postgres>,
-    ) -> Result<i64, ErrorResponse> {
+    ) -> Result<(i64, DateTime<Utc>), ErrorResponse> {
         let vault = managed::room_vault(state, transaction, self.room_id).await?;
         let (envelope, content, system_event, quote, position, emoji) = if let Some(vault) = vault {
             let envelope = vault
@@ -189,14 +189,13 @@ impl NewMessage {
                 self.payload.sticker_emoji.as_deref(),
             )
         };
-        let sequence = sqlx::query_scalar(
+        sqlx::query_as(
             "INSERT INTO messages (id, room_id, sender_id, created_at, content, system_event, quote,
                                    sticker_kind, sticker_target_id, sticker_position, sticker_emoji, managed_payload)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING room_sequence",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING room_sequence, created_at",
         ).bind(self.id).bind(self.room_id).bind(self.author_id).bind(self.created_at)
             .bind(content).bind(system_event).bind(quote).bind(self.sticker_kind).bind(self.sticker_target_id)
-            .bind(position).bind(emoji).bind(envelope).fetch_one(&mut **transaction).await?;
-        Ok(sequence)
+            .bind(position).bind(emoji).bind(envelope).fetch_one(&mut **transaction).await.map_err(ErrorResponse::from)
     }
 }
 
@@ -277,11 +276,16 @@ fn quote_range_is_valid(range: &Value, maximum: u64) -> bool {
     start < end && end <= maximum
 }
 
+// Request-local lengths reuse only envelopes selected by the visibility query.
+// The exact envelope binds the cached value to its version and encrypted context.
+type QuotedMessageLengths = std::collections::HashMap<(Uuid, Uuid, Vec<u8>), u64>;
+
 async fn build_message_view(
     state: &ServerState,
     room_id: Uuid,
     row: &sqlx::postgres::PgRow,
     reaction_summary: Option<&std::collections::HashMap<String, (i64, bool)>>,
+    quoted_lengths: &mut QuotedMessageLengths,
 ) -> Result<Value, ErrorResponse> {
     let message_id = row.get::<Uuid, _>("id");
     let managed_payload = managed::reveal::<ProtectedMessage>(
@@ -324,17 +328,24 @@ async fn build_message_view(
             let quoted_message_id = row
                 .get::<Option<Uuid>, _>("quoted_message_id")
                 .ok_or_else(managed::integrity_failure)?;
-            let quoted_message: ProtectedMessage = managed::reveal(
-                state,
-                message_context(room_id, quoted_message_id),
-                Some(quoted_payload),
-                None,
-            )
-            .await?
-            .ok_or_else(managed::integrity_failure)?;
-            quoted_message
-                .content
-                .map_or(0, |content| content.chars().count() as u64)
+            let cache_key = (room_id, quoted_message_id, quoted_payload);
+            if let Some(length) = quoted_lengths.get(&cache_key) {
+                *length
+            } else {
+                let quoted_message: ProtectedMessage = managed::reveal(
+                    state,
+                    message_context(room_id, quoted_message_id),
+                    Some(cache_key.2.clone()),
+                    None,
+                )
+                .await?
+                .ok_or_else(managed::integrity_failure)?;
+                let length = quoted_message
+                    .content
+                    .map_or(0, |content| content.chars().count() as u64);
+                quoted_lengths.insert(cache_key, length);
+                length
+            }
         } else if let Some(byte_count) = row.get::<Option<i32>, _>("quoted_ciphertext_byte_count") {
             byte_count.max(0) as u64
         } else {
@@ -402,15 +413,8 @@ async fn build_message_view(
     }))
 }
 
-async fn load_message_view(
-    state: &ServerState,
-    room_id: Uuid,
-    message_id: Uuid,
-    viewer_id: Uuid,
-) -> Result<Option<Value>, ErrorResponse> {
-    let row = sqlx::query(&format!(
-        "SELECT {MESSAGE_VIEW_COLUMNS}
-         FROM messages
+// Keep history, mutation responses and live delivery on the same recipient visibility rules.
+const VISIBLE_MESSAGES: &str = "FROM messages
          LEFT JOIN file_attachments ON file_attachments.message_id = messages.id
          LEFT JOIN users ON users.id = messages.sender_id
          JOIN rooms ON rooms.id = messages.room_id
@@ -425,24 +429,79 @@ async fn load_message_view(
           AND (rooms.history_visibility = 'all' OR
                (quoted_message.created_at >= room_members.joined_at AND
                 (quoted_sticker_target.id IS NULL OR quoted_sticker_target.created_at >= room_members.joined_at)))
-         WHERE messages.id = $1
-           AND messages.room_id = $3
+         WHERE messages.room_id = $1
            AND (rooms.encryption_mode <> 'end_to_end' OR (rooms.archived AND rooms.fixed_first_account IS NULL))
            AND (rooms.history_visibility = 'all' OR
                (messages.created_at >= room_members.joined_at AND
-                (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at)))
+                (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at)))";
+
+pub(crate) async fn visible_event(
+    pool: &sqlx::PgPool,
+    room_id: Uuid,
+    viewer_id: Uuid,
+    mut event: Value,
+) -> Result<Option<String>, ErrorResponse> {
+    let reaction_notification = event["type"] == "message_reactions_changed";
+    let data = &mut event["data"];
+    let message_id = data["id"]
+        .as_str()
+        .and_then(|value| Uuid::parse_str(value).ok())
+        .ok_or_else(|| ErrorResponse::InternalError("Missing message identifier.".to_string()))?;
+    let visibility = sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT quoted_message.id IS NOT NULL
+         {VISIBLE_MESSAGES}
+           AND messages.id = $3
+           AND (messages.deleted_at IS NOT NULL) = $4"
+    ))
+    .bind(room_id)
+    .bind(viewer_id)
+    .bind(message_id)
+    .bind(!data["deleted_at"].is_null())
+    .fetch_optional(pool)
+    .await?;
+    let Some(quote_visible) = visibility else {
+        return Ok(None);
+    };
+    if reaction_notification {
+        // The message identifier is needed for authorization only. Keep the room-level wire format.
+        *data = json!({"room_id": room_id});
+    }
+    if !quote_visible && let Some(quote) = data.get_mut("quote").and_then(Value::as_object_mut) {
+        quote.remove("range");
+        quote.insert("available".to_string(), Value::Bool(false));
+    }
+    Ok(Some(event.to_string()))
+}
+
+async fn load_message_view(
+    state: &ServerState,
+    room_id: Uuid,
+    message_id: Uuid,
+    viewer_id: Uuid,
+) -> Result<Option<Value>, ErrorResponse> {
+    let row = sqlx::query(&format!(
+        "SELECT {MESSAGE_VIEW_COLUMNS}
+         {VISIBLE_MESSAGES}
+           AND messages.id = $3
          LIMIT 1",
     ))
-    .bind(message_id)
-    .bind(viewer_id)
     .bind(room_id)
+    .bind(viewer_id)
+    .bind(message_id)
     .fetch_optional(&state.pool)
     .await?;
     let Some(row) = row else {
         return Ok(None);
     };
     let reactions = load_reaction_summaries(state, room_id, &[message_id], viewer_id).await?;
-    let message = build_message_view(state, room_id, &row, reactions.get(&message_id)).await?;
+    let message = build_message_view(
+        state,
+        room_id,
+        &row,
+        reactions.get(&message_id),
+        &mut QuotedMessageLengths::new(),
+    )
+    .await?;
     Ok(Some(message))
 }
 
@@ -521,26 +580,7 @@ pub async fn get_messages(
     };
     let rows = sqlx::query(&format!(
         "SELECT {MESSAGE_VIEW_COLUMNS}
-         FROM messages
-         LEFT JOIN file_attachments ON file_attachments.message_id = messages.id
-         LEFT JOIN users ON users.id = messages.sender_id
-         JOIN rooms ON rooms.id = messages.room_id
-         JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $2
-         LEFT JOIN messages AS sticker_target ON sticker_target.id = messages.sticker_target_id
-         LEFT JOIN messages AS quoted_target ON quoted_target.id = (messages.quote->>'message_id')::UUID
-         LEFT JOIN messages AS quoted_sticker_target ON quoted_sticker_target.id = quoted_target.sticker_target_id
-         LEFT JOIN messages AS quoted_message
-           ON quoted_message.id = quoted_target.id
-          AND quoted_message.room_id = messages.room_id
-          AND quoted_message.deleted_at IS NULL
-          AND (rooms.history_visibility = 'all' OR
-               (quoted_message.created_at >= room_members.joined_at AND
-                (quoted_sticker_target.id IS NULL OR quoted_sticker_target.created_at >= room_members.joined_at)))
-         WHERE messages.room_id = $1
-           AND (rooms.encryption_mode <> 'end_to_end' OR (rooms.archived AND rooms.fixed_first_account IS NULL))
-           AND (rooms.history_visibility = 'all' OR
-               (messages.created_at >= room_members.joined_at AND
-                (sticker_target.id IS NULL OR sticker_target.created_at >= room_members.joined_at)))
+         {VISIBLE_MESSAGES}
            AND ($3::UUID IS NULL OR (messages.created_at, messages.id) {comparison}
                (SELECT created_at, id FROM messages WHERE id = $3 AND room_id = $1))
            AND ($5::UUID IS NULL OR messages.id = $5)
@@ -548,8 +588,16 @@ pub async fn get_messages(
               (COALESCE(messages.last_change_sequence, messages.room_sequence) > $6
                AND COALESCE(messages.last_change_sequence, messages.room_sequence) <= $7))
          ORDER BY {ordering} LIMIT $4",
-    )).bind(room_id).bind(auth_user.user_id).bind(params.before.or(params.after))
-        .bind(limit + 1).bind(params.message_id).bind(params.after_sequence).bind(through_sequence).fetch_all(&state.pool).await?;
+    ))
+    .bind(room_id)
+    .bind(auth_user.user_id)
+    .bind(params.before.or(params.after))
+    .bind(limit + 1)
+    .bind(params.message_id)
+    .bind(params.after_sequence)
+    .bind(through_sequence)
+    .fetch_all(&state.pool)
+    .await?;
 
     let has_more = rows.len() > limit as usize;
     let visible = rows.iter().take(limit as usize);
@@ -558,9 +606,19 @@ pub async fn get_messages(
         load_reaction_summaries(&state, room_id, &message_ids, auth_user.user_id).await?;
 
     let mut messages = Vec::new();
+    let mut quoted_lengths = QuotedMessageLengths::new();
     for row in visible {
         let message_id = row.get::<Uuid, _>("id");
-        messages.push(build_message_view(&state, room_id, row, reactions.get(&message_id)).await?);
+        messages.push(
+            build_message_view(
+                &state,
+                room_id,
+                row,
+                reactions.get(&message_id),
+                &mut quoted_lengths,
+            )
+            .await?,
+        );
     }
 
     let next_cursor = if has_more {

@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -321,7 +321,7 @@ pub async fn upload_file(
             }
         };
     if let Err(error) = authenticated_user
-        .require_active_session(&mut *transaction)
+        .require_upload_session(&mut transaction)
         .await
     {
         remove_file_if_exists(&uploaded_file.path).await;
@@ -486,6 +486,7 @@ pub async fn upload_file(
         return Err(error.into());
     }
     let file_path = state.files_directory.join(&storage_hash);
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
     let target_exists = match tokio::fs::try_exists(&file_path).await {
         Ok(target_exists) => target_exists,
         Err(error) => {
@@ -525,7 +526,7 @@ pub async fn upload_file(
         sqlx::query("INSERT INTO stored_files (content_hash, byte_size) VALUES ($1, $2) ON CONFLICT (content_hash) DO NOTHING")
             .bind(&storage_hash).bind(stored_size as i64)
             .execute(&mut *transaction).await?;
-        let room_sequence = NewMessage {
+        let inserted = NewMessage {
             id: message_id, room_id, author_id: authenticated_user.user_id, created_at: now,
             sticker_kind: None, sticker_target_id: None,
             payload: ProtectedMessage { quote: quote.as_ref().map(|quote| json!(quote)), ..ProtectedMessage::default() },
@@ -535,9 +536,9 @@ pub async fn upload_file(
             byte_size: uploaded_file.byte_size as i64, managed_metadata: managed_metadata.as_deref(),
         }).await?;
         transaction.commit().await?;
-        Ok::<i64, ErrorResponse>(room_sequence)
+        Ok::<_, ErrorResponse>(inserted)
     }.await;
-    let room_sequence = match save_result {
+    let (room_sequence, created_at) = match save_result {
         Ok(sequence) => sequence,
         Err(error) => {
             if newly_saved
@@ -565,7 +566,7 @@ pub async fn upload_file(
             "encrypted_metadata": null,
             "download_url": format!("/api/v1/chat/rooms/{room_id}/files/{message_id}"),
         },
-        "created_at": now.to_rfc3339(),
+        "created_at": created_at.to_rfc3339(),
         "quote": quote,
         "edited_at": null,
         "deleted_at": null,
@@ -1020,16 +1021,18 @@ async fn serve_file_reader(
 
 pub(super) async fn save_sticker_image(
     state: &ServerState,
-    user_id: Uuid,
+    user: &AuthenticatedUser,
     image: Vec<u8>,
     width: u32,
     height: u32,
 ) -> Result<Uuid, ErrorResponse> {
+    let user_id = user.user_id;
     let content_hash = format!("{:x}", Sha256::digest(&image));
     let path = state.files_directory.join(&content_hash);
     let byte_size = image.len() as i64;
     let mut transaction = state.pool.begin().await?;
     super::lock_active_user(&mut transaction, user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     for key in [
         format!("file-user:{user_id}"),
         "stored-files-total".to_string(),
@@ -1117,51 +1120,81 @@ fn image_storage_error(error: std::io::Error) -> ErrorResponse {
     ErrorResponse::InternalError(format!("Failed to store sticker image: {error}."))
 }
 
+async fn delete_unreferenced_file(
+    state: &ServerState,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    hash: &str,
+) -> Result<(), ErrorResponse> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("stored-file:{}", hash.trim()))
+        .execute(&mut **transaction)
+        .await?;
+    let reference_count = sqlx::query_scalar::<_, i64>(
+        "SELECT reference_count FROM stored_files WHERE content_hash = $1 FOR UPDATE",
+    )
+    .bind(hash)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    if reference_count != Some(0) {
+        return Ok(());
+    }
+    match tokio::fs::remove_file(state.files_directory.join(hash.trim())).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!("Failed to remove unreferenced file {}: {}", hash, error);
+            return Ok(());
+        }
+    }
+    sqlx::query("DELETE FROM stored_files WHERE content_hash = $1 AND reference_count = 0")
+        .bind(hash)
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn delete_unreferenced_files(
     state: &ServerState,
     hashes: Vec<String>,
 ) -> Result<(), ErrorResponse> {
     for hash in hashes {
         let mut transaction = state.pool.begin().await?;
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("stored-file:{}", hash.trim()))
-            .execute(&mut *transaction)
+        crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction)
             .await?;
-        let reference_count = sqlx::query_scalar::<_, i64>(
-            "SELECT reference_count FROM stored_files WHERE content_hash = $1 FOR UPDATE",
-        )
-        .bind(&hash)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        if reference_count != Some(0) {
-            continue;
-        }
-        match tokio::fs::remove_file(state.files_directory.join(hash.trim())).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                warn!("Failed to remove unreferenced file {}: {}", hash, error);
-                continue;
-            }
-        }
-        sqlx::query("DELETE FROM stored_files WHERE content_hash = $1 AND reference_count = 0")
-            .bind(&hash)
-            .execute(&mut *transaction)
-            .await?;
+        delete_unreferenced_file(state, &mut transaction, &hash).await?;
         transaction.commit().await?;
     }
     Ok(())
 }
 
 pub(crate) async fn cleanup_pending_files(state: &ServerState) -> Result<(), ErrorResponse> {
-    let hashes = sqlx::query_scalar::<_, String>(
-        "SELECT content_hash FROM stored_files WHERE reference_count = 0",
+    // Hold the ownership row lock until every deletion has completed so a
+    // replacement owner cannot reference a file this cleanup is about to remove.
+    let mut transaction = state.pool.begin().await?;
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
+    let records = sqlx::query_as::<_, (String, i64, i64)>(
+        "SELECT content_hash, byte_size, reference_count FROM stored_files",
     )
-    .fetch_all(&state.pool)
+    .fetch_all(&mut *transaction)
     .await?;
-    delete_unreferenced_files(state, hashes).await?;
-    cleanup_orphaned_completed_files(state).await?;
+    let mut referenced = HashMap::new();
+    let mut unreferenced = Vec::new();
+    for (hash, byte_size, reference_count) in records {
+        if reference_count == 0 {
+            unreferenced.push(hash);
+        } else {
+            referenced.insert(hash.trim().to_string(), byte_size as u64);
+        }
+    }
+    let orphans = verify_completed_files(state, referenced, &unreferenced).await?;
+    for hash in &unreferenced {
+        delete_unreferenced_file(state, &mut transaction, hash).await?;
+    }
+    for path in orphans {
+        remove_file_if_exists(&path).await;
+    }
     cleanup_temporary_uploads(state).await;
+    transaction.commit().await?;
     Ok(())
 }
 
@@ -1384,14 +1417,15 @@ fn upload_deadline_error(maximum_duration_seconds: u64) -> ErrorResponse {
     ))
 }
 
-async fn cleanup_orphaned_completed_files(state: &ServerState) -> Result<(), ErrorResponse> {
-    let stored_hashes: HashSet<String> =
-        sqlx::query_scalar::<_, String>("SELECT content_hash FROM stored_files")
-            .fetch_all(&state.pool)
-            .await?
-            .into_iter()
-            .map(|hash| hash.trim().to_string())
-            .collect();
+// Check the entire snapshot before deleting anything from a partially restored volume.
+async fn verify_completed_files(
+    state: &ServerState,
+    mut referenced: HashMap<String, u64>,
+    unreferenced: &[String],
+) -> Result<Vec<PathBuf>, ErrorResponse> {
+    let pending: std::collections::HashSet<_> =
+        unreferenced.iter().map(|hash| hash.trim()).collect();
+    let mut orphans = Vec::new();
     let mut entries = tokio::fs::read_dir(&state.files_directory)
         .await
         .map_err(|error| ErrorResponse::InternalError(format!("Failed to read files: {error}.")))?;
@@ -1409,11 +1443,29 @@ async fn cleanup_orphaned_completed_files(state: &ServerState) -> Result<(), Err
             && filename
                 .bytes()
                 .all(|character| character.is_ascii_hexdigit());
-        if is_hash && !stored_hashes.contains(&filename) {
-            remove_file_if_exists(&entry.path()).await;
+        if !is_hash {
+            continue;
+        }
+        if let Some(expected_size) = referenced.remove(&filename) {
+            let metadata = entry
+                .metadata()
+                .await
+                .map_err(file_encryption::storage_error)?;
+            if metadata.len() != expected_size {
+                return Err(ErrorResponse::InternalError(
+                    "Referenced file size differs from the DB.".to_string(),
+                ));
+            }
+        } else if !pending.contains(filename.as_str()) {
+            orphans.push(entry.path());
         }
     }
-    Ok(())
+    if !referenced.is_empty() {
+        return Err(ErrorResponse::InternalError(
+            "File storage is missing referenced files.".to_string(),
+        ));
+    }
+    Ok(orphans)
 }
 
 async fn cleanup_temporary_uploads(state: &ServerState) {
@@ -1544,6 +1596,7 @@ async fn remove_newly_saved_file_if_unreferenced(
             .bind(content_hash)
             .fetch_one(&mut *transaction)
             .await?;
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
     if !stored_file_exists {
         remove_file_if_exists(file_path).await;
     }

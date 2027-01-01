@@ -104,7 +104,7 @@ impl ErrorResponse {
     // Message shown to the client.
     // In production, internal and database errors return a generic message
     // to avoid leaking implementation details.
-    fn client_message(&self) -> String {
+    pub(crate) fn client_message(&self) -> String {
         match self {
             ErrorResponse::InternalError(_) | ErrorResponse::Database(_) => {
                 if Environment::from_environment().is_production() {
@@ -166,7 +166,17 @@ impl IntoResponse for ErrorResponse {
 // Every variant, including RowNotFound, surfaces as a Database error.
 impl From<sqlx::Error> for ErrorResponse {
     fn from(error: sqlx::Error) -> Self {
-        error!("Database error: {}", error);
+        if let Some(database_error) = error.as_database_error() {
+            // Database messages can contain row values; retain only diagnostic categories.
+            error!(
+                database_error_code = ?database_error.code(),
+                database_constraint = database_error.constraint(),
+                database_table = database_error.table(),
+                "DB operation failed."
+            );
+        } else {
+            error!(database_error_kind = ?std::mem::discriminant(&error), "DB operation failed.");
+        }
         ErrorResponse::Database(error.to_string())
     }
 }

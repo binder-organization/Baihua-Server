@@ -122,6 +122,32 @@ pub(crate) async fn authenticate_token(
 }
 
 impl AuthenticatedUser {
+    // Only an upload admitted with a valid token may outlive that token's ordinary expiry.
+    pub(crate) async fn require_upload_session(
+        &self,
+        connection: &mut sqlx::PgConnection,
+    ) -> Result<(), ErrorResponse> {
+        let status = sqlx::query_scalar::<_, Option<String>>(&format!(
+            "SELECT {SESSION_STATUS}
+             FROM user_sessions sessions
+             JOIN users ON users.id = sessions.user_id
+             JOIN login_devices devices ON devices.id = sessions.device_id
+             WHERE sessions.id = $1 AND sessions.user_id = $2 AND sessions.device_id = $3
+               AND sessions.token_version = $4
+               AND NOT EXISTS (SELECT 1 FROM session_access_tokens
+                               WHERE id = $5 AND revoked_at IS NOT NULL)"
+        ))
+        .bind(self.session_id)
+        .bind(self.user_id)
+        .bind(self.device_id)
+        .bind(self.token_version)
+        .bind(self.access_token_id)
+        .fetch_optional(connection)
+        .await?
+        .ok_or(ErrorResponse::Credential("SESSION_REVOKED"))?;
+        check_session_status(status.as_deref())
+    }
+
     pub(crate) async fn require_active_session<'executor>(
         &self,
         executor: impl Executor<'executor, Database = Postgres>,

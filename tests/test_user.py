@@ -1243,7 +1243,7 @@ class TestAvatarUpload:
         assert resp.content.startswith(b"\x89PNG\r\n\x1a\n")
         assert resp.headers["Cache-Control"] == "no-store"
 
-    def test_replacement_preserves_media_filename(
+    def test_replacement_uses_independent_media_filename(
         self, session: requests.Session, base_url: str
     ) -> None:
         token, user = self._register_and_login(session, base_url, prefix="avtreplace")
@@ -1261,8 +1261,9 @@ class TestAvatarUpload:
         )
         assert first.status_code == second.status_code == 200
         assert first.json()["data"]["user"]["avatar"] == expected_path
-        assert second.json()["data"]["user"]["avatar"] == expected_path
-        assert session.get(f"{base_url}{expected_path}").content != first_bytes
+        assert second.json()["data"]["user"]["avatar"] != expected_path
+        assert session.get(f"{base_url}{expected_path}").status_code == 404
+        assert session.get(f"{base_url}{second.json()['data']['user']['avatar']}").content != first_bytes
 
     def test_rejects_spoofed_image_content(
         self, session: requests.Session, base_url: str

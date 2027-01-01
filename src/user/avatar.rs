@@ -167,10 +167,10 @@ async fn process_avatar_field(
     let temporary_path = state
         .avatars_directory
         .join(format!("{}.part", Uuid::now_v7()));
-    let backup_path = state
-        .avatars_directory
-        .join(format!("{}.backup", Uuid::now_v7()));
     let mut transaction = state.pool.begin().await.map_err(upload_retry_error)?;
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction)
+        .await
+        .map_err(upload_retry_error)?;
     // Serialize replacements so concurrent uploads cannot delete each other's new avatar.
     let previous_avatar = sqlx::query("SELECT avatar FROM users WHERE id = $1 FOR UPDATE")
         .bind(auth_user.user_id)
@@ -185,31 +185,15 @@ async fn process_avatar_field(
         .and_then(|avatar| avatar.strip_prefix(AVATAR_URL_PREFIX))
         .map(str::to_string);
 
-    let filename = old_filename
-        .clone()
-        .unwrap_or_else(|| format!("{}.png", Uuid::now_v7()));
+    // Never replace a published path: a failed old owner must not restore over a successor.
+    let filename = format!("{}.png", Uuid::now_v7());
     let target_path = state.avatars_directory.join(&filename);
-
     if let Err(error) = tokio::fs::write(&temporary_path, processed_bytes).await {
-        let _ = tokio::fs::remove_file(&temporary_path).await;
-        return Err(upload_retry_error(error));
-    }
-    let previous_file_exists = match tokio::fs::try_exists(&target_path).await {
-        Ok(exists) => exists,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&temporary_path).await;
-            return Err(upload_retry_error(error));
-        }
-    };
-    if previous_file_exists
-        && let Err(error) = tokio::fs::hard_link(&target_path, &backup_path).await
-    {
         let _ = tokio::fs::remove_file(&temporary_path).await;
         return Err(upload_retry_error(error));
     }
     if let Err(error) = tokio::fs::rename(&temporary_path, &target_path).await {
         let _ = tokio::fs::remove_file(&temporary_path).await;
-        let _ = tokio::fs::remove_file(&backup_path).await;
         return Err(upload_retry_error(error));
     }
 
@@ -225,17 +209,13 @@ async fn process_avatar_field(
         Err(error) => Err(error),
     };
     if let Err(error) = save_result {
-        if previous_file_exists {
-            if let Err(restore_error) = tokio::fs::rename(&backup_path, &target_path).await {
-                warn!("Failed to restore previous avatar: {restore_error}");
-            }
-        } else {
-            let _ = tokio::fs::remove_file(&target_path).await;
+        // A failed commit response does not prove rollback. Keep the file unless a
+        // fenced transaction confirms that no committed account references it.
+        if let Err(cleanup_error) = reconcile_failed_upload(state, &avatar_url, &target_path).await
+        {
+            warn!("Could not reconcile avatar upload: {cleanup_error}");
         }
         return Err(error);
-    }
-    if previous_file_exists {
-        let _ = tokio::fs::remove_file(&backup_path).await;
     }
 
     if let Some(old_filename) = old_filename.filter(|old_filename| old_filename != &filename)
@@ -258,6 +238,27 @@ async fn process_avatar_field(
 
 // Serve an uploaded avatar file by its unguessable UUID filename. Public
 // because <img> tags cannot attach Authorization headers.
+async fn reconcile_failed_upload(
+    state: &ServerState,
+    avatar_url: &str,
+    path: &std::path::Path,
+) -> Result<(), ErrorResponse> {
+    let mut transaction = state.pool.begin().await?;
+    crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
+    let referenced: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE avatar = $1)")
+            .bind(avatar_url)
+            .fetch_one(&mut *transaction)
+            .await?;
+    if !referenced {
+        tokio::fs::remove_file(path)
+            .await
+            .map_err(upload_retry_error)?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
 pub async fn serve_avatar_file(
     State(state): State<Arc<ServerState>>,
     Path(filename): Path<String>,

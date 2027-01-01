@@ -761,11 +761,12 @@ token_revalidate_interval_secs = 60
 # Time allowed for an encrypted chat partner to reconnect after disconnecting.
 # When omitted, defaults to 30 seconds. Must be greater than 0.
 
-# List of browser origins allowed to open a WebSocket connection. When a
-# browser sends an Origin header that is not in this list, the upgrade is
-# rejected with a 403. Non-browser clients (which send no Origin header)
-# can authenticate using an authorization header. An empty list disallows
-# browser origins. Configure exact origins to enable browser authentication.
+# List of browser origins allowed to use cookie-based login, refresh, cookie
+# clearing and browser WebSocket connections. Origins need an exact scheme,
+# host and optional port; production accepts only https origins. An empty
+# list rejects every browser-origin request. Non-browser clients without an
+# Origin header can authenticate with an authorization header. The
+# BAIHUA_ALLOWED_ORIGINS environment variable replaces this list.
 allowed_origins = []
 
 # ---- Room Requests ----
@@ -833,7 +834,6 @@ maximum_temporary_upload_bytes = 10737418240
 maximum_stored_file_bytes = 107374182400
 
 # The maximum time to wait for the next multipart upload chunk in seconds.
-# Each received chunk starts a new wait; total upload duration is unrestricted.
 # When omitted, defaults to 30.
 upload_idle_timeout_secs = 30
 

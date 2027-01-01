@@ -255,3 +255,16 @@ class EncryptedChatTest:
         assert restored["reactions"] == stored["reactions"]
         assert session.post(f"{endpoint}/encryption/upgrade",headers=second_headers).status_code == 202
         wait_mode("server_managed")
+
+        left = session.delete(f"{endpoint}/members/{third_user['username']}", headers=third_headers)
+        assert left.status_code == 200, left.text
+        proposal = session.post(f"{endpoint}/encryption/downgrade", headers=first_headers)
+        assert proposal.status_code == 202, proposal.text
+        assert proposal.json()["data"]["remaining_confirmations"] == 1
+        transition = proposal.json()["data"]["transition_id"]
+        confirmed = session.post(
+            f"{endpoint}/encryption/downgrade/{transition}/confirm", headers=first_headers
+        )
+        assert confirmed.status_code == 202, confirmed.text
+        assert confirmed.json()["data"]["remaining_confirmations"] == 0
+        wait_mode("ordinary")

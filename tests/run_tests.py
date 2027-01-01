@@ -104,10 +104,13 @@ class TestRun:
             "no_proxy": "127.0.0.1,localhost,::1",
             "POSTGRES_USER": f"baihua_test_{self.identifier}",
             "POSTGRES_PASSWORD": uuid.uuid4().hex + uuid.uuid4().hex,
+            "POSTGRES_BOOTSTRAP_PASSWORD": uuid.uuid4().hex + uuid.uuid4().hex,
             "POSTGRES_DB": f"baihua_test_{self.identifier}",
             "BAIHUA_SESSION_RETRY_ENCRYPTION_KEY": uuid.uuid4().hex + uuid.uuid4().hex,
             "BAIHUA_ENCRYPTED_GRACE_PERIOD_SECS": "5",
             "BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT": "false",
+            "BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION": "true",
+            "BAIHUA_ALLOWED_ORIGINS": "https://browser.example.test",
             "BAIHUA_GREET_MESSAGE": "Welcome to the test server.",
             "BAIHUA_TEST_FILES_DIRECTORY": str(self.test_files_directory),
             "BAIHUA_TEST_CONFIGURATION_PATH": str(self.temporary_directory / "app" / "config.toml"),
@@ -238,6 +241,10 @@ class TestRun:
         if not 1 <= int(os.environ["POSTGRES_PORT"]) <= 65535:
             raise RuntimeError("Local mode requires a valid PostgreSQL port.")
         self.environment.update({name: os.environ[name] for name in required})
+        # The explicit local database uses one operator-provided role. Role
+        # separation is verified only by deployments that configure it.
+        self.environment.pop("POSTGRES_BOOTSTRAP_PASSWORD", None)
+        self.environment.pop("BAIHUA_REQUIRE_DATABASE_ROLE_SEPARATION", None)
         log(f"Using explicitly selected test database: {self.environment['POSTGRES_DB']}")
 
     def write_server_configuration(self, port, host="127.0.0.1"):
@@ -297,21 +304,27 @@ class TestRun:
 
         database = self.environment["POSTGRES_DB"]
         relay_database = f"baihua_test_relay_{self.identifier}"
+        admin = self.database_admin_parameters()
         connection = psycopg2.connect(
             host=self.environment["POSTGRES_HOST"], port=self.environment["POSTGRES_PORT"],
-            dbname=database, user=self.environment["POSTGRES_USER"], password=self.environment["POSTGRES_PASSWORD"],
-            connect_timeout=5,
+            dbname=database, user=admin["user"], password=admin["password"], connect_timeout=5,
         )
         connection.autocommit = True
         try:
             with connection.cursor() as cursor:
-                cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(relay_database)))
+                cursor.execute(
+                    sql.SQL("CREATE DATABASE {} OWNER {}").format(
+                        sql.Identifier(relay_database),
+                        sql.Identifier(self.environment["POSTGRES_USER"]),
+                    )
+                )
                 self.relay_database = relay_database
         finally:
             connection.close()
         policy, public_key_encoded = self.prepare_relay_policy()
         endpoint = f"127.0.0.1:{choose_port()}"
         relay_environment = self.environment.copy()
+        relay_environment.pop("POSTGRES_BOOTSTRAP_PASSWORD", None)
         database_host = self.environment["POSTGRES_HOST"]
         if database_host == "::1":
             database_host = "[::1]"
@@ -377,10 +390,14 @@ class TestRun:
         self.launch_server()
 
     def launch_server(self):
+        # The bootstrap password initializes the database container only; the
+        # server process receives the application credentials.
+        server_environment = self.environment.copy()
+        server_environment.pop("POSTGRES_BOOTSTRAP_PASSWORD", None)
         self.server_process = subprocess.Popen(
             [str(self.temporary_directory / "baihua-server")],
             cwd=PROJECT_ROOT,
-            env=self.environment,
+            env=server_environment,
             stdin=subprocess.DEVNULL,
             stdout=self.server_log_file,
             stderr=subprocess.STDOUT,
@@ -478,7 +495,9 @@ class TestRun:
             command = [str(self.temporary_directory / "baihua-server"), "--rewrap-managed-keys", "2"]
 
             def rotate():
-                return subprocess.run(command, env=self.environment, cwd=PROJECT_ROOT,
+                server_environment = self.environment.copy()
+                server_environment.pop("POSTGRES_BOOTSTRAP_PASSWORD", None)
+                return subprocess.run(command, env=server_environment, cwd=PROJECT_ROOT,
                                       capture_output=True, timeout=60).returncode
 
             self.vault_fixture.rejected_request.clear()
@@ -517,10 +536,11 @@ class TestRun:
         import psycopg2
         from psycopg2 import sql
 
+        admin = self.database_admin_parameters()
         connection = psycopg2.connect(
             host=self.environment["POSTGRES_HOST"], port=self.environment["POSTGRES_PORT"],
-            dbname=self.environment["POSTGRES_DB"], user=self.environment["POSTGRES_USER"],
-            password=self.environment["POSTGRES_PASSWORD"], connect_timeout=5,
+            dbname=self.environment["POSTGRES_DB"], user=admin["user"],
+            password=admin["password"], connect_timeout=5,
         )
         connection.autocommit = True
         try:
@@ -528,6 +548,15 @@ class TestRun:
                 cursor.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(self.relay_database)))
         finally:
             connection.close()
+
+    def database_admin_parameters(self):
+        bootstrap_password = self.environment.get("POSTGRES_BOOTSTRAP_PASSWORD")
+        if bootstrap_password:
+            return {"user": "postgres", "password": bootstrap_password}
+        return {
+            "user": self.environment["POSTGRES_USER"],
+            "password": self.environment["POSTGRES_PASSWORD"],
+        }
 
     def reject_unknown_project(self):
         raise RuntimeError("Refusing cleanup of an unrelated Compose project.")

@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import ThreadingUnixStreamServer
@@ -15,6 +16,8 @@ class TransitFixture:
         self.failure = Path(directory) / "transit-unavailable"
         self.rejected_request = Event()
         self.keys = {}
+        self.calls = 0
+        self.delay_seconds = 0
         self.version = 1
         self.lock = Lock()
         fixture = self
@@ -24,6 +27,9 @@ class TransitFixture:
                 pass
 
             def do_POST(self):
+                with fixture.lock:
+                    fixture.calls += 1
+                time.sleep(fixture.delay_seconds)
                 if fixture.failure.exists():
                     fixture.rejected_request.set()
                     self.send_error(503)

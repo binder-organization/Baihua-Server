@@ -88,9 +88,11 @@ def prepare_samples(base_url, directory):
                              files={"file": ("sample.txt", content, "text/plain")},
                              data={"sha256": hashlib.sha256(content).hexdigest()})
         assert upload.status_code == 201
-        download = base_url + upload.json()["data"]["file"]["download_url"]
 
-    def verify_after_restart():
+    def verify_after_restart(server_url=base_url):
+        rooms = f"{server_url}/api/v1/chat/rooms"
+        endpoint = f"{rooms}/{identifier}"
+        download = server_url + upload.json()["data"]["file"]["download_url"]
         with BoundedSession() as reader:
             stored, = get_messages(reader, endpoint, token, message_id=message["id"])
             assert stored["content"] == "Before maintenance edited"
@@ -115,7 +117,7 @@ def prepare_samples(base_url, directory):
             received_request, = pending.json()["data"]["requests"]
             assert received_request["message"] == "Request"
             assert received_request["encryption_mode"] == "server_managed"
-            library = reader.get(f"{base_url}/api/v1/chat/stickers", headers=headers).json()["data"]
+            library = reader.get(f"{server_url}/api/v1/chat/stickers", headers=headers).json()["data"]
             assert any(item["id"] == saved.json()["data"]["id"] and item["emoji"] == "❤️"
                        for item in library["stickers"])
 
