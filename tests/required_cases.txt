@@ -182,6 +182,8 @@ test_user.py::TestUpdateProfile::test_null_clears_nickname
 test_user.py::TestUpdateProfile::test_empty_body_rejected
 test_user.py::TestUpdateProfile::test_nickname_too_long_rejected
 test_user.py::TestUpdateProfile::test_phone_not_e164_rejected
+test_user.py::TestUpdateProfile::test_profile_visibility_and_expiration
+test_user.py::TestUpdateProfile::test_profile_entries_are_independent
 test_user.py::TestChangePassword::test_change_without_auth
 test_user.py::TestChangePassword::test_wrong_old_password_rejected
 test_user.py::TestChangePassword::test_empty_passwords_rejected

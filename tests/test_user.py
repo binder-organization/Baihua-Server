@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import re
@@ -11,6 +12,8 @@ import requests
 import websocket
 
 from conftest import confirm_password_change
+from chat_client import _register_and_login
+from database_support import database_connection
 
 
 def _unique(name: str) -> str:
@@ -76,6 +79,7 @@ class TestRegister:
         assert body["code"] == "SUCCESS"
         assert body["data"]["user"]["username"] == uname
         assert body["data"]["user"]["email"] == f"{uname}@example.com"
+        assert set(body["data"]["user"]) == {"username", "email", "email_verified_at"}
 
     def test_duplicate_username(self, session: requests.Session, base_url: str):
         """Should reject registration with an existing username."""
@@ -379,6 +383,7 @@ class TestLoginFullFlow:
         assert body["code"] == "SUCCESS"
         assert "token" in body["data"]
         assert body["data"]["user"]["username"] == uname
+        assert set(body["data"]["user"]) == {"username", "email", "email_verified_at"}
 
 
 def _auth(token: str) -> dict:
@@ -505,7 +510,7 @@ class TestPublicProfile:
 
 
 class TestUpdateProfile:
-    """PATCH /api/v1/user/me updates the caller's nickname and phone."""
+    """Profile and contact updates preserve unrelated fields."""
 
     @staticmethod
     def _register_and_login(
@@ -552,7 +557,7 @@ class TestUpdateProfile:
         assert resp.status_code == 200, resp.text
         data = resp.json()["data"]["user"]
         assert data["nickname"] == "Gavin"
-        assert data["phone_number"] is None
+        assert data["contact_methods"] == []
 
     def test_update_phone_e164(
         self, session: requests.Session, base_url: str
@@ -560,15 +565,15 @@ class TestUpdateProfile:
         token, _ = self._register_and_login(
             session, base_url, prefix="updprof"
         )
-        resp = session.patch(
-            f"{base_url}/api/v1/user/me",
-            json={"phone_number": "+8613800000000"},
+        resp = session.post(
+            f"{base_url}/api/v1/user/me/contact-methods",
+            json={"type": "phone", "label": "Mobile", "value": "+8613800000000"},
             headers=_auth(token),
         )
-        assert resp.status_code == 200, resp.text
-        data = resp.json()["data"]["user"]
-        assert data["phone_number"] == "+8613800000000"
-        assert data["nickname"] is None
+        assert resp.status_code == 201, resp.text
+        entry = resp.json()["data"]["entry"]
+        assert entry["value"] == "+8613800000000"
+        assert entry["visibility"] == "private"
 
     def test_partial_update_keeps_other_field(
         self, session: requests.Session, base_url: str
@@ -583,15 +588,15 @@ class TestUpdateProfile:
         )
         assert first.status_code == 200, first.text
 
-        second = session.patch(
-            f"{base_url}/api/v1/user/me",
-            json={"phone_number": "+8613800000000"},
+        second = session.post(
+            f"{base_url}/api/v1/user/me/contact-methods",
+            json={"type": "phone", "label": "Mobile", "value": "+8613800000000"},
             headers=_auth(token),
         )
-        assert second.status_code == 200, second.text
-        data = second.json()["data"]["user"]
+        assert second.status_code == 201, second.text
+        data = session.get(f"{base_url}/api/v1/user/me", headers=_auth(token)).json()["data"]["user"]
         assert data["nickname"] == "Gavin"
-        assert data["phone_number"] == "+8613800000000"
+        assert data["contact_methods"] == [second.json()["data"]["entry"]]
 
     def test_null_clears_nickname(
         self, session: requests.Session, base_url: str
@@ -647,13 +652,94 @@ class TestUpdateProfile:
             session, base_url, prefix="updprof"
         )
         for bad in ("13800000000", "+08613800000000", "+1234abc", "++8613800000000"):
-            resp = session.patch(
-                f"{base_url}/api/v1/user/me",
-                json={"phone_number": bad},
+            resp = session.post(
+                f"{base_url}/api/v1/user/me/contact-methods",
+                json={"type": "phone", "label": "Mobile", "value": bad},
                 headers=_auth(token),
             )
             assert resp.status_code == 400, f"{bad}: {resp.text}"
             assert resp.json()["code"] == "VALIDATION_ERROR"
+
+
+    def test_profile_visibility_and_expiration(self, session, base_url):
+        token, account = _register_and_login(session, base_url, prefix="profile")
+        viewer, _ = _register_and_login(session, base_url, prefix="viewer")
+        endpoint = f"{base_url}/api/v1/user"
+        owner_headers = _auth(token)
+        initial = session.get(f"{endpoint}/me", headers=owner_headers).json()["data"]["user"]
+        assert initial["visibility"]["birthday"] == "private"
+        assert initial["visibility"]["nickname"] == "authenticated"
+        assert initial["social_links"] == []
+        fields = {
+            "nickname": "林" * 40, "bio": "👨‍👩‍👧‍👦" * 200, "about": "First line\nSecond line",
+            "birthday_month": 2, "birthday_day": 29, "time_zone": "Asia/Shanghai",
+            "status_message": "Away", "status_expires_at": "2020-01-01T00:00:00Z",
+            "visibility": {"nickname": "private", "time_zone": "authenticated"},
+        }
+        response = session.patch(f"{endpoint}/me", headers=owner_headers, json=fields)
+        assert response.status_code == 200, response.text
+        owner = response.json()["data"]["user"]
+        assert owner["nickname"] == fields["nickname"]
+        assert owner["status_message"] == "Away"
+        assert owner["created_at"] == initial["created_at"]
+        assert owner["updated_at"] != initial["updated_at"]
+        for invalid in [
+            {"birthday_month": 2}, {"birthday_month": 2, "birthday_day": 30},
+            {"time_zone": "invalid/zone"}, {"visibility": {"birthday_day": "authenticated"}},
+            {"user_id": None}, {"nickname": "林" * 41},
+        ]:
+            assert session.patch(f"{endpoint}/me", headers=owner_headers, json=invalid).status_code == 400
+        public = session.get(f"{endpoint}/{account['username']}", headers=_auth(viewer)).json()["data"]["user"]
+        assert public["time_zone"] == "Asia/Shanghai"
+        assert public["about"] == fields["about"]
+        assert not public.keys() & {"nickname", "birthday_month", "birthday_day", "status_message",
+                                    "status_expires_at", "email", "visibility", "created_at", "updated_at"}
+        search = session.get(f"{endpoint}/search", headers=_auth(viewer), params={"username": account["username"]})
+        assert set(search.json()["data"]["users"][0]) == {"username", "avatar", "bio"}
+        cleared = session.patch(f"{endpoint}/me", headers=owner_headers, json={
+            "birthday_month": None, "birthday_day": None, "status_message": None,
+        }).json()["data"]["user"]
+        assert cleared["birthday_day"] is None and cleared["status_expires_at"] is None
+
+    def test_profile_entries_are_independent(self, session, base_url):
+        token, account = _register_and_login(session, base_url, prefix="entries")
+        viewer, _ = _register_and_login(session, base_url, prefix="viewer")
+        endpoint = f"{base_url}/api/v1/user"
+        headers = _auth(token)
+        collections = {
+            "social-links": {"platform": "Portfolio", "url": "https://example.org"},
+            "contact-methods": {"type": "email", "label": "Work", "value": "hello@example.org"},
+            "languages": {"language": "English"},
+            "interests": {"interest": "Chess"},
+        }
+        for collection, fields in collections.items():
+            address = f"{endpoint}/me/{collection}"
+            created = session.post(address, headers=headers, json=fields)
+            assert created.status_code == 201, created.text
+            entry = created.json()["data"]["entry"]
+            assert entry["visibility"] == "private"
+            item = f"{address}/{entry['id']}"
+            assert session.patch(item, headers=_auth(viewer), json={"visibility": "authenticated"}).status_code == 404
+            assert session.delete(item, headers=_auth(viewer)).status_code == 404
+            public = session.get(f"{endpoint}/{account['username']}", headers=_auth(viewer)).json()["data"]["user"]
+            assert public[collection.replace("-", "_")] == []
+            session.patch(item, headers=headers, json={"visibility": "authenticated"}).raise_for_status()
+            public = session.get(f"{endpoint}/{account['username']}", headers=_auth(viewer)).json()["data"]["user"]
+            assert public[collection.replace("-", "_")] == [{"id": entry["id"], "position": 0, **fields}]
+            session.delete(item, headers=headers).raise_for_status()
+        address = f"{endpoint}/me/languages"
+        entries = [session.post(address, headers=headers, json={"language": language}).json()["data"]["entry"]
+                   for language in ("English", "中文")]
+
+        def reorder(position):
+            return requests.patch(f"{address}/{entries[position]['id']}", headers=headers,
+                                  json={"position": 2 - position}, timeout=10)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            for response in executor.map(reorder, range(2)):
+                assert response.status_code == 200, response.text
+        languages = session.get(f"{endpoint}/me", headers=headers).json()["data"]["user"]["languages"]
+        assert [entry["language"] for entry in languages] == ["中文", "English"]
 
 
 class TestChangePassword:
@@ -1017,6 +1103,10 @@ class TestDeleteAccount:
         token, user = self._register_and_login(
             session, base_url, prefix="delacct"
         )
+        with database_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM users WHERE username = %s", (user["username"],))
+            identifier = cursor.fetchone()[0]
+        session.post(f"{base_url}/api/v1/user/me/interests", headers=_auth(token), json={"interest": "Chess"}).raise_for_status()
         resp = session.delete(
             f"{base_url}/api/v1/user/me",
             json={"password": "Baihua-test-password!"},
@@ -1026,6 +1116,11 @@ class TestDeleteAccount:
         body = resp.json()
         assert body["code"] == "SUCCESS"
         assert body["data"] is None
+
+        with database_connection() as connection, connection.cursor() as cursor:
+            for table in ("user_profiles", "user_profile_visibility", "user_profile_interests"):
+                cursor.execute(f"SELECT count(*) FROM {table} WHERE user_id = %s", (identifier,))
+                assert cursor.fetchone()[0] == 0
 
         # The deleted account no longer exists: the old token is rejected...
         protected = session.get(
@@ -1237,7 +1332,12 @@ class TestAvatarUpload:
         assert upload.status_code == 200, upload.text
         avatar_path = upload.json()["data"]["user"]["avatar"]
 
-        resp = session.get(f"{base_url}{avatar_path}")
+        assert session.get(f"{base_url}{avatar_path}").status_code == 401
+        viewer, _ = _register_and_login(session, base_url, prefix="avtviewer")
+        assert session.get(f"{base_url}{avatar_path}", headers=_auth(viewer)).status_code == 200
+        session.patch(f"{base_url}/api/v1/user/me", headers=_auth(token), json={"visibility": {"avatar": "private"}}).raise_for_status()
+        assert session.get(f"{base_url}{avatar_path}", headers=_auth(viewer)).status_code == 404
+        resp = session.get(f"{base_url}{avatar_path}", headers=_auth(token))
         assert resp.status_code == 200, resp.text
         assert resp.headers["Content-Type"] == "image/png"
         assert resp.content.startswith(b"\x89PNG\r\n\x1a\n")
@@ -1253,7 +1353,7 @@ class TestAvatarUpload:
             headers=_auth(token),
         )
         expected_path = first.json()["data"]["user"]["avatar"]
-        first_bytes = session.get(f"{base_url}{expected_path}").content
+        first_bytes = session.get(f"{base_url}{expected_path}", headers=_auth(token)).content
         second = session.post(
             f"{base_url}/api/v1/user/me/avatar",
             files={"file": ("second.png", self.image_payload(b"\x00\xff\x00"), "image/png")},
@@ -1262,8 +1362,11 @@ class TestAvatarUpload:
         assert first.status_code == second.status_code == 200
         assert first.json()["data"]["user"]["avatar"] == expected_path
         assert second.json()["data"]["user"]["avatar"] != expected_path
-        assert session.get(f"{base_url}{expected_path}").status_code == 404
-        assert session.get(f"{base_url}{second.json()['data']['user']['avatar']}").content != first_bytes
+        assert session.get(f"{base_url}{expected_path}", headers=_auth(token)).status_code == 404
+        assert session.get(f"{base_url}{second.json()['data']['user']['avatar']}", headers=_auth(token)).content != first_bytes
+
+        session.patch(f"{base_url}/api/v1/user/me", headers=_auth(token), json={"avatar": None}).raise_for_status()
+        assert session.get(f"{base_url}{second.json()['data']['user']['avatar']}", headers=_auth(token)).status_code == 404
 
     def test_rejects_spoofed_image_content(
         self, session: requests.Session, base_url: str

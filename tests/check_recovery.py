@@ -68,7 +68,7 @@ def prepare_ordinary_samples(service):
                              files={"file": ("avatar.png", IMAGE, "image/png")})
         assert avatar.status_code == 200
         avatar_path = avatar.json()["data"]["user"]["avatar"]
-        avatar_bytes = client.get(base + avatar_path).content
+        avatar_bytes = client.get(base + avatar_path, headers=headers).content
         assert avatar_bytes
         room = client.post(f"{base}/api/v1/chat/rooms", headers=headers, json={"name": "Recovery"})
         assert room.status_code == 201
@@ -89,7 +89,7 @@ def prepare_ordinary_samples(service):
             })
             assert login.status_code == 200
             headers = authorization(login.json()["data"]["token"])
-            assert client.get(server_url + avatar_path).content == avatar_bytes
+            assert client.get(server_url + avatar_path, headers=headers).content == avatar_bytes
             assert client.get(server_url + download, headers=headers).content == content
             return headers
 

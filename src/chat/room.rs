@@ -366,30 +366,7 @@ pub async fn get_room_detail(
     .await?
     .ok_or(ErrorResponse::NotFound("Room not found.".to_string()))?;
 
-    // Get members with user info.
-    let member_rows = sqlx::query(
-        "SELECT rm.user_id, rm.role, rm.joined_at, u.username, u.nickname \
-         FROM room_members rm \
-         INNER JOIN users u ON rm.user_id = u.id \
-         WHERE rm.room_id = $1 \
-         ORDER BY rm.joined_at ASC",
-    )
-    .bind(room_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let members: Vec<serde_json::Value> = member_rows
-        .iter()
-        .map(|row| {
-            json!({
-                "username": row.get::<String, _>("username"),
-                "nickname": row.get::<Option<String>, _>("nickname"),
-                "role": row.get::<String, _>("role"),
-                "joined_at": row.get::<DateTime<Utc>, _>("joined_at").to_rfc3339(),
-            })
-        })
-        .collect();
-
+    let members = super::member::room_members(&state.pool, room_id, auth_user.user_id).await?;
     let member_count = members.len() as i64;
 
     Ok(StandardResponse::success(

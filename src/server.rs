@@ -39,7 +39,12 @@ pub async fn server(
         .route("/websocket", get(websocket::handler::ws_handler))
         .route(
             "/static/avatars/{filename}",
-            axum::routing::get(crate::user::avatar::serve_avatar_file),
+            axum::routing::get(crate::user::avatar::serve_avatar_file).route_layer(
+                axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    middleware::authenticate::authenticate,
+                ),
+            ),
         )
         .nest("/api/v1", api_v1(state.clone()))
         .layer(axum::middleware::from_fn(middleware::tracing::tracing))

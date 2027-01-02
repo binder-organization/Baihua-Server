@@ -18,6 +18,31 @@ use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
 
+pub(crate) async fn room_members(
+    pool: &sqlx::PgPool,
+    room_id: Uuid,
+    viewer: Uuid,
+) -> Result<Vec<serde_json::Value>, ErrorResponse> {
+    let rows = sqlx::query(
+        "SELECT members.role, members.joined_at, users.username, profile.nickname,
+                (users.id = $2 OR setting.visibility = 'authenticated') AS show_nickname
+         FROM room_members AS members
+         JOIN users ON users.id = members.user_id
+         JOIN user_profiles AS profile ON profile.user_id = users.id
+         JOIN user_profile_visibility AS setting ON setting.user_id = users.id AND setting.field = 'nickname'
+         WHERE members.room_id = $1 ORDER BY members.joined_at ASC"
+    ).bind(room_id).bind(viewer).fetch_all(pool).await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let mut member = crate::user::chat_identity(row);
+            member["role"] = json!(row.get::<String, _>("role"));
+            member["joined_at"] = json!(row.get::<DateTime<Utc>, _>("joined_at").to_rfc3339());
+            member
+        })
+        .collect())
+}
+
 pub async fn list_members(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
@@ -30,28 +55,7 @@ pub async fn list_members(
         ));
     }
 
-    let member_rows = sqlx::query(
-        "SELECT rm.user_id, rm.role, rm.joined_at, u.username, u.nickname \
-         FROM room_members rm \
-         INNER JOIN users u ON rm.user_id = u.id \
-         WHERE rm.room_id = $1 \
-         ORDER BY rm.joined_at ASC",
-    )
-    .bind(room_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let members: Vec<serde_json::Value> = member_rows
-        .iter()
-        .map(|row| {
-            json!({
-                "username": row.get::<String, _>("username"),
-                "nickname": row.get::<Option<String>, _>("nickname"),
-                "role": row.get::<String, _>("role"),
-                "joined_at": row.get::<DateTime<Utc>, _>("joined_at").to_rfc3339(),
-            })
-        })
-        .collect();
+    let members = room_members(&state.pool, room_id, auth_user.user_id).await?;
 
     Ok(StandardResponse::success(
         StatusCode::OK,

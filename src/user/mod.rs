@@ -7,6 +7,7 @@ mod password;
 mod password_attempts;
 pub(crate) use password_attempts::PasswordAttempts;
 mod profile;
+mod profile_entry;
 mod register;
 mod search;
 pub(crate) mod session;
@@ -234,6 +235,14 @@ pub(crate) fn username_write_error(error: sqlx::Error) -> ErrorResponse {
     error.into()
 }
 
+pub(crate) fn chat_identity(row: &sqlx::postgres::PgRow) -> serde_json::Value {
+    let mut identity = serde_json::json!({"username": row.get::<String, _>("username")});
+    if row.get::<bool, _>("show_nickname") {
+        identity["nickname"] = serde_json::json!(row.get::<Option<String>, _>("nickname"));
+    }
+    identity
+}
+
 pub(crate) async fn username_for_identifier(
     pool: &sqlx::PgPool,
     user_identifier: Uuid,
@@ -261,18 +270,11 @@ pub(crate) async fn optional_username_for_identifier(
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct User {
-    // Primary key.
     #[serde(skip_serializing)]
     pub id: Uuid,
     pub username: String,
     pub email: String,
-    // Optional and repeatable user nickname.
-    pub nickname: Option<String>,
-    pub phone_number: Option<String>,
-    pub bio: Option<String>,
-    pub avatar: Option<String>,
-    // UTC datetime (serialized as RFC 3339).
-    pub created_at: DateTime<Utc>,
+    #[serde(skip_serializing)]
     pub is_enabled: bool,
     pub email_verified_at: Option<DateTime<Utc>>,
     // Account-wide authentication generation; changes revoke every login session.
@@ -404,15 +406,40 @@ pub(crate) enum LoginIdentifier<'a> {
     Email(&'a str),
 }
 
-impl UserRegister {
-    pub async fn validate(&self) -> Result<(), ErrorResponse> {
-        // Validate the regular expression of the mailbox.
-        lazy_static! {
+fn validate_email(email: &str) -> Result<(), ErrorResponse> {
+    lazy_static! {
             static ref EMAIL_REGEX: Result<Regex, String> = Regex::new(
                 r"^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])*(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])*)*$"
             ).map_err(|error| error.to_string());
         }
 
+    match EMAIL_REGEX.as_ref() {
+        Ok(regex) => {
+            if !regex.is_match(email) {
+                return Err(ErrorResponse::Validation(
+                    "Invalid email format. Please provide a valid email address.".to_string(),
+                ));
+            }
+        }
+        Err(error_msg) => {
+            error!("Regex compilation failed: {}", error_msg);
+            return Err(ErrorResponse::InternalError(
+                "Failed to compile email regex.".to_string(),
+            ));
+        }
+    }
+
+    if email.len() > 254 {
+        return Err(ErrorResponse::Validation(
+            "Email address is too long (maximum 254 characters).".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+impl UserRegister {
+    pub async fn validate(&self) -> Result<(), ErrorResponse> {
         for (field, value) in [
             ("username", self.username.as_str()),
             ("email", self.email.as_str()),
@@ -424,30 +451,7 @@ impl UserRegister {
         }
         validate_new_password(&self.password)?;
 
-        // Email regex.
-        match EMAIL_REGEX.as_ref() {
-            Ok(regex) => {
-                if !regex.is_match(&self.email) {
-                    return Err(ErrorResponse::Validation(
-                        "Invalid email format. Please provide a valid email address.".to_string(),
-                    ));
-                }
-            }
-            Err(error_msg) => {
-                error!("Regex compilation failed: {}", error_msg);
-                return Err(ErrorResponse::InternalError(
-                    "Failed to compile email regex.".to_string(),
-                ));
-            }
-        }
-
-        // Check the mailbox length.
-        if self.email.len() > 254 {
-            return Err(ErrorResponse::Validation(
-                "Email address is too long (maximum 254 characters).".to_string(),
-            ));
-        }
-
+        validate_email(&self.email)?;
         normalize_username(&self.username)?;
 
         Ok(())
@@ -507,11 +511,6 @@ pub async fn new_user(
         id: uuid,
         username: new_user.username,
         email: new_user.email,
-        nickname: None,
-        phone_number: None,
-        bio: None,
-        avatar: None,
-        created_at,
         is_enabled: true,
         email_verified_at: None,
         token_version: 0,
@@ -524,7 +523,7 @@ pub async fn find_user_by_id(
     pool: &sqlx::Pool<sqlx::Postgres>,
 ) -> Result<Option<User>, ErrorResponse> {
     let row = sqlx::query(
-        r#"SELECT id, username, email, nickname, phone_number, bio, avatar, created_at, is_enabled, email_verified_at, token_version
+        r#"SELECT id, username, email, is_enabled, email_verified_at, token_version
            FROM users WHERE id = $1"#,
     )
     .bind(id)
@@ -536,11 +535,6 @@ pub async fn find_user_by_id(
             id: row.get("id"),
             username: row.get("username"),
             email: row.get("email"),
-            nickname: row.get("nickname"),
-            phone_number: row.get("phone_number"),
-            bio: row.get("bio"),
-            avatar: row.get("avatar"),
-            created_at: row.get("created_at"),
             is_enabled: row.get("is_enabled"),
             email_verified_at: row.get("email_verified_at"),
             token_version: row.get("token_version"),
@@ -555,7 +549,7 @@ pub async fn find_user_by_username(
     pool: &sqlx::Pool<sqlx::Postgres>,
 ) -> Result<Option<User>, ErrorResponse> {
     let row = sqlx::query(
-        r#"SELECT id, username, email, nickname, phone_number, bio, avatar, created_at, is_enabled, email_verified_at, token_version
+        r#"SELECT id, username, email, is_enabled, email_verified_at, token_version
            FROM users WHERE username = $1"#,
     )
     .bind(username.to_ascii_lowercase())
@@ -567,11 +561,6 @@ pub async fn find_user_by_username(
             id: row.get("id"),
             username: row.get("username"),
             email: row.get("email"),
-            nickname: row.get("nickname"),
-            phone_number: row.get("phone_number"),
-            bio: row.get("bio"),
-            avatar: row.get("avatar"),
-            created_at: row.get("created_at"),
             is_enabled: row.get("is_enabled"),
             email_verified_at: row.get("email_verified_at"),
             token_version: row.get("token_version"),
@@ -589,7 +578,7 @@ pub async fn find_user_with_password(
         LoginIdentifier::Email(email) => (None, Some(email)),
     };
     let row = sqlx::query(
-        r#"SELECT id, username, email, password, nickname, phone_number, bio, avatar, created_at, is_enabled, email_verified_at, token_version
+        r#"SELECT id, username, email, password, is_enabled, email_verified_at, token_version
            FROM users WHERE ($1::text IS NOT NULL AND username = $1)
               OR ($2::text IS NOT NULL AND lower(email) = lower($2) AND email_verified_at IS NOT NULL
                   AND (
@@ -611,11 +600,6 @@ pub async fn find_user_with_password(
                 id: row.get("id"),
                 username: row.get("username"),
                 email: row.get("email"),
-                nickname: row.get("nickname"),
-                phone_number: row.get("phone_number"),
-                bio: row.get("bio"),
-                avatar: row.get("avatar"),
-                created_at: row.get("created_at"),
                 is_enabled: row.get("is_enabled"),
                 email_verified_at: row.get("email_verified_at"),
                 token_version: row.get("token_version"),
@@ -686,8 +670,11 @@ pub fn router(state: Arc<ServerState>) -> axum::Router<Arc<ServerState>> {
         .route("/{user}", axum::routing::get(profile::get_public_profile))
         .route(
             "/me",
-            axum::routing::patch(profile::update_profile).delete(delete::delete_account),
+            axum::routing::get(profile::get_own_profile)
+                .patch(profile::update_profile)
+                .delete(delete::delete_account),
         )
+        .merge(profile_entry::router())
         .route("/me/logout", axum::routing::post(logout::logout))
         .route(
             "/me/logout-current",

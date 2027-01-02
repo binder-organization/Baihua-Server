@@ -22,7 +22,7 @@ pub struct SearchUsersQuery {
 // Keep contact details private in directory search results.
 pub async fn search_users(
     State(state): State<Arc<ServerState>>,
-    Extension(_auth_user): Extension<AuthenticatedUser>,
+    Extension(auth_user): Extension<AuthenticatedUser>,
     Query(params): Query<SearchUsersQuery>,
 ) -> Result<StandardResponse, ErrorResponse> {
     let username = params
@@ -43,11 +43,16 @@ pub async fn search_users(
     let offset = params.offset.unwrap_or(0);
 
     let rows = sqlx::query(
-        "SELECT username, nickname, bio, avatar FROM users \
-         WHERE is_enabled = true AND email_verified_at IS NOT NULL AND username ILIKE '%' || $1 || '%' \
-         ORDER BY created_at DESC, id DESC LIMIT $2 OFFSET $3",
+        "SELECT users.username, users.id = $4 AS owner, settings.visibility,
+                jsonb_build_object('nickname', profile.nickname, 'avatar', profile.avatar, 'bio', profile.bio) AS fields
+         FROM users
+         JOIN user_profiles AS profile ON profile.user_id = users.id
+         JOIN user_profile_settings AS settings ON settings.user_id = users.id
+         WHERE users.is_enabled AND users.email_verified_at IS NOT NULL AND users.username ILIKE '%' || $1 || '%'
+         ORDER BY users.created_at DESC, users.id DESC LIMIT $2 OFFSET $3",
     )
-    .bind(username).bind(i64::from(limit)).bind(i64::from(offset)).fetch_all(&state.pool).await?;
+    .bind(username).bind(i64::from(limit)).bind(i64::from(offset)).bind(auth_user.user_id)
+    .fetch_all(&state.pool).await?;
     let count: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM users \
          WHERE is_enabled = true AND email_verified_at IS NOT NULL AND username ILIKE '%' || $1 || '%'",
@@ -57,12 +62,13 @@ pub async fn search_users(
     let users: Vec<serde_json::Value> = rows
         .iter()
         .map(|row| {
-            json!({
-                "username": row.get::<String, _>("username"),
-                "nickname": row.get::<Option<String>, _>("nickname"),
-                "bio": row.get::<Option<String>, _>("bio"),
-                "avatar": row.get::<Option<String>, _>("avatar"),
-            })
+            let mut user = super::profile::visible_fields(
+                row.get("fields"),
+                &row.get("visibility"),
+                row.get("owner"),
+            );
+            user["username"] = json!(row.get::<String, _>("username"));
+            user
         })
         .collect();
 

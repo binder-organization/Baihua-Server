@@ -229,9 +229,11 @@ pub async fn list_pending_requests(
 
     let rows = sqlx::query(
         "SELECT r.id, r.message, r.managed_message, r.is_encrypted, COALESCE(r.requested_mode, CASE WHEN r.is_encrypted THEN 'end_to_end' ELSE 'ordinary' END) AS requested_mode, r.created_at, \
-                u.id AS sender_user_id, u.username, u.nickname \
+                u.id AS sender_user_id, u.username, profile.nickname, setting.visibility = 'authenticated' AS show_nickname \
          FROM room_requests r \
          INNER JOIN users u ON u.id = r.sender_id \
+         JOIN user_profiles AS profile ON profile.user_id = u.id \
+         JOIN user_profile_visibility AS setting ON setting.user_id = u.id AND setting.field = 'nickname' \
          WHERE r.receiver_id = $1 AND r.status = 'pending' \
          ORDER BY r.created_at DESC \
          LIMIT $2 OFFSET $3",
@@ -258,10 +260,7 @@ pub async fn list_pending_requests(
                 "is_encrypted": row.get::<bool, _>("is_encrypted"),
                 "encryption_mode": row.get::<&str, _>("requested_mode"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-                "sender": {
-                    "username": row.get::<String, _>("username"),
-                    "nickname": row.get::<Option<String>, _>("nickname"),
-                },
+                "sender": crate::user::chat_identity(row),
         }));
     }
 
@@ -294,9 +293,11 @@ pub async fn list_sent_requests(
 
     let rows = sqlx::query(
         "SELECT r.id, r.message, r.managed_message, r.is_encrypted, COALESCE(r.requested_mode, CASE WHEN r.is_encrypted THEN 'end_to_end' ELSE 'ordinary' END) AS requested_mode, r.created_at, r.status, \
-                u.id AS receiver_user_id, u.username, u.nickname \
+                u.id AS receiver_user_id, u.username, profile.nickname, setting.visibility = 'authenticated' AS show_nickname \
          FROM room_requests r \
          INNER JOIN users u ON u.id = r.receiver_id \
+         JOIN user_profiles AS profile ON profile.user_id = u.id \
+         JOIN user_profile_visibility AS setting ON setting.user_id = u.id AND setting.field = 'nickname' \
          WHERE r.sender_id = $1 \
          ORDER BY r.created_at DESC \
          LIMIT $2 OFFSET $3",
@@ -324,10 +325,7 @@ pub async fn list_sent_requests(
                 "encryption_mode": row.get::<&str, _>("requested_mode"),
                 "status": row.get::<String, _>("status"),
                 "created_at": row.get::<DateTime<Utc>, _>("created_at").to_rfc3339(),
-                "receiver": {
-                    "username": row.get::<String, _>("username"),
-                    "nickname": row.get::<Option<String>, _>("nickname"),
-                },
+                "receiver": crate::user::chat_identity(row),
         }));
     }
 

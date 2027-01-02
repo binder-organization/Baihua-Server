@@ -11,11 +11,17 @@ use axum::response::{IntoResponse, Response};
 use image::{ImageFormat, ImageReader};
 use lazy_static::lazy_static;
 use regex::Regex;
-use sqlx::Row;
 use std::io::Cursor;
 use std::sync::Arc;
 use tracing::warn;
 use uuid::Uuid;
+
+lazy_static! {
+    static ref AVATAR_FILENAME_PATTERN: Regex = Regex::new(
+        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|gif|webp)$"
+    )
+    .expect("Avatar filename regex is a compile-time constant");
+}
 
 const AVATAR_URL_PREFIX: &str = "/static/avatars/";
 
@@ -79,8 +85,6 @@ fn upload_retry_error(error: impl std::fmt::Display) -> ErrorResponse {
     ErrorResponse::ServiceUnavailable("Avatar upload failed. Please try again.".to_string())
 }
 
-// Upload an avatar image file, store it on the local filesystem and point
-// the user's avatar column at the public static URL serving that file.
 pub async fn upload_avatar(
     State(state): State<Arc<ServerState>>,
     Extension(auth_user): Extension<AuthenticatedUser>,
@@ -171,19 +175,13 @@ async fn process_avatar_field(
     crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction)
         .await
         .map_err(upload_retry_error)?;
-    // Serialize replacements so concurrent uploads cannot delete each other's new avatar.
-    let previous_avatar = sqlx::query("SELECT avatar FROM users WHERE id = $1 FOR UPDATE")
-        .bind(auth_user.user_id)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(upload_retry_error)?
-        .get::<Option<String>, _>("avatar");
-
-    auth_user.require_active_session(&mut *transaction).await?;
-    let old_filename = previous_avatar
-        .as_deref()
-        .and_then(|avatar| avatar.strip_prefix(AVATAR_URL_PREFIX))
-        .map(str::to_string);
+    super::session::lock_account_session(&mut transaction, auth_user).await?;
+    let previous_avatar: Option<String> =
+        sqlx::query_scalar("SELECT avatar FROM user_profiles WHERE user_id = $1")
+            .bind(auth_user.user_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(upload_retry_error)?;
 
     // Never replace a published path: a failed old owner must not restore over a successor.
     let filename = format!("{}.png", Uuid::now_v7());
@@ -198,46 +196,57 @@ async fn process_avatar_field(
     }
 
     let avatar_url = format!("{AVATAR_URL_PREFIX}{filename}");
-    let save_result = sqlx::query("UPDATE users SET avatar = $1 WHERE id = $2")
-        .bind(&avatar_url)
-        .bind(auth_user.user_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(upload_retry_error);
+    let save_result = sqlx::query(
+        "UPDATE user_profiles SET avatar = $1, updated_at = clock_timestamp() WHERE user_id = $2",
+    )
+    .bind(&avatar_url)
+    .bind(auth_user.user_id)
+    .execute(&mut *transaction)
+    .await
+    .map_err(upload_retry_error);
     let save_result = match save_result {
-        Ok(_) => transaction.commit().await.map_err(upload_retry_error),
+        Ok(_) => async {
+            let response = profile::own_profile(
+                &mut transaction,
+                auth_user.user_id,
+                "Avatar uploaded successfully.",
+            )
+            .await?;
+            transaction.commit().await?;
+            Ok::<_, ErrorResponse>(response)
+        }
+        .await
+        .map_err(upload_retry_error),
         Err(error) => Err(error),
     };
-    if let Err(error) = save_result {
-        // A failed commit response does not prove rollback. Keep the file unless a
-        // fenced transaction confirms that no committed account references it.
-        if let Err(cleanup_error) = reconcile_failed_upload(state, &avatar_url, &target_path).await
-        {
-            warn!("Could not reconcile avatar upload: {cleanup_error}");
+    match save_result {
+        Ok(response) => {
+            remove_previous_avatar(state, previous_avatar.as_deref()).await;
+            Ok(response)
         }
-        return Err(error);
+        Err(error) => {
+            // A lost commit response can still leave a live reference to the new file.
+            if let Err(cleanup_error) =
+                reconcile_failed_upload(state, &avatar_url, &target_path).await
+            {
+                warn!("Could not reconcile avatar upload: {cleanup_error}");
+            }
+            Err(error)
+        }
     }
-
-    if let Some(old_filename) = old_filename.filter(|old_filename| old_filename != &filename)
-        && let Err(err) = tokio::fs::remove_file(state.avatars_directory.join(&old_filename)).await
-    {
-        warn!(
-            "Failed to delete the previous avatar file '{}': {}.",
-            old_filename, err
-        );
-    }
-
-    profile::respond_with_full_user(
-        state,
-        auth_user,
-        "Avatar uploaded successfully.".to_string(),
-    )
-    .await
-    .map_err(upload_retry_error)
 }
 
-// Serve an uploaded avatar file by its unguessable UUID filename. Public
-// because <img> tags cannot attach Authorization headers.
+pub(super) async fn remove_previous_avatar(state: &ServerState, previous_avatar: Option<&str>) {
+    if let Some(filename) =
+        previous_avatar.and_then(|address| address.strip_prefix(AVATAR_URL_PREFIX))
+        && AVATAR_FILENAME_PATTERN.is_match(filename)
+        && let Err(error) = tokio::fs::remove_file(state.avatars_directory.join(filename)).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("Failed to remove the previous avatar: {error}");
+    }
+}
+
 async fn reconcile_failed_upload(
     state: &ServerState,
     avatar_url: &str,
@@ -246,7 +255,7 @@ async fn reconcile_failed_upload(
     let mut transaction = state.pool.begin().await?;
     crate::infrastructure::deployment_lock::require_deployment_ownership(&mut transaction).await?;
     let referenced: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE avatar = $1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM user_profiles WHERE avatar = $1)")
             .bind(avatar_url)
             .fetch_one(&mut *transaction)
             .await?;
@@ -261,17 +270,11 @@ async fn reconcile_failed_upload(
 
 pub async fn serve_avatar_file(
     State(state): State<Arc<ServerState>>,
+    Extension(user): Extension<AuthenticatedUser>,
     Path(filename): Path<String>,
 ) -> Result<Response, ErrorResponse> {
-    lazy_static! {
-        static ref AVATAR_FILENAME_REGEX: Regex = Regex::new(
-            r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|gif|webp)$"
-        )
-        .expect("Avatar filename regex is a compile-time constant");
-    }
-
     // The strict pattern also rules out ".." path traversal segments.
-    let Some(captures) = AVATAR_FILENAME_REGEX.captures(&filename) else {
+    let Some(captures) = AVATAR_FILENAME_PATTERN.captures(&filename) else {
         return Err(ErrorResponse::NotFound(
             "Avatar file not found.".to_string(),
         ));
@@ -288,6 +291,19 @@ pub async fn serve_avatar_file(
             ));
         }
     };
+
+    let allowed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_profiles AS profile
+         JOIN users ON users.id = profile.user_id
+         JOIN user_profile_visibility AS setting ON setting.user_id = profile.user_id AND setting.field = 'avatar'
+         WHERE profile.avatar = $1 AND users.is_enabled AND users.email_verified_at IS NOT NULL
+           AND (profile.user_id = $2 OR setting.visibility = 'authenticated'))"
+    ).bind(format!("{AVATAR_URL_PREFIX}{filename}")).bind(user.user_id).fetch_one(&state.pool).await?;
+    if !allowed {
+        return Err(ErrorResponse::NotFound(
+            "Avatar file not found.".to_string(),
+        ));
+    }
 
     let bytes = match tokio::fs::read(state.avatars_directory.join(&filename)).await {
         Ok(bytes) => bytes,

@@ -315,6 +315,8 @@ class RoomRequestChatTest:
         token_a, user_a = _register_and_login(session, base_url, prefix="rqpena")
         token_b, _user_b = _register_and_login(session, base_url, prefix="rqpenb")
 
+        session.patch(f"{base_url}/api/v1/user/me", headers=_auth(token_a),
+                      json={"nickname": "Hidden", "visibility": {"nickname": "private"}}).raise_for_status()
         sent = _send_request(session, base_url, token_a, _user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
@@ -332,6 +334,7 @@ class RoomRequestChatTest:
             (item for item in pending if item["id"] == request_id), None
         )
         assert match is not None
+        assert "nickname" not in match["sender"]
         assert match["sender"]["username"] == user_a["username"]
 
     # ── R11 ───────────────────────────────────────────────────────────
@@ -342,8 +345,10 @@ class RoomRequestChatTest:
         """The sender's sent list contains the request, with the
         receiver's username attached."""
         token_a, _user_a = _register_and_login(session, base_url, prefix="rqsenta")
-        _token_b, user_b = _register_and_login(session, base_url, prefix="rqsentb")
+        token_b, user_b = _register_and_login(session, base_url, prefix="rqsentb")
 
+        session.patch(f"{base_url}/api/v1/user/me", headers=_auth(token_b),
+                      json={"nickname": "Hidden", "visibility": {"nickname": "private"}}).raise_for_status()
         sent = _send_request(session, base_url, token_a, user_b["username"])
         assert sent.status_code == 201, sent.text
         request_id = sent.json()["data"]["request_id"]
@@ -361,6 +366,7 @@ class RoomRequestChatTest:
             (item for item in sent_list if item["id"] == request_id), None
         )
         assert match is not None
+        assert "nickname" not in match["receiver"]
         assert match["receiver"]["username"] == user_b["username"]
 
     # ── R12 ───────────────────────────────────────────────────────────

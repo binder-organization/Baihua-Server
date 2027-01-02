@@ -53,7 +53,7 @@ pub async fn delete_account(
 
     let mut transaction = state.pool.begin().await?;
     let account = sqlx::query(
-        "SELECT avatar, password, token_version, is_enabled FROM users WHERE id = $1 FOR UPDATE",
+        "SELECT password, token_version, is_enabled FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(auth_user.user_id)
     .fetch_optional(&mut *transaction)
@@ -68,11 +68,11 @@ pub async fn delete_account(
         ));
     }
     auth_user.require_active_session(&mut *transaction).await?;
-    let previous_avatar: Option<String> = account.get("avatar");
-    let old_filename = previous_avatar
-        .as_deref()
-        .and_then(|avatar| avatar.strip_prefix("/static/avatars/"))
-        .map(str::to_string);
+    let previous_avatar: Option<String> =
+        sqlx::query_scalar("SELECT avatar FROM user_profiles WHERE user_id = $1")
+            .bind(auth_user.user_id)
+            .fetch_one(&mut *transaction)
+            .await?;
 
     // Lock rooms in a consistent order before changing any memberships.
     let room_ids = sqlx::query_scalar::<_, Uuid>(
@@ -115,14 +115,7 @@ pub async fn delete_account(
     if let Err(error) = crate::chat::file::delete_unreferenced_files(&state, sticker_hashes).await {
         warn!("Failed to clean up stickers for deleted account: {error}");
     }
-    if let Some(old_filename) = old_filename
-        && let Err(err) = tokio::fs::remove_file(state.avatars_directory.join(&old_filename)).await
-    {
-        warn!(
-            "Failed to delete the avatar file '{}' of the deleted user: {}.",
-            old_filename, err
-        );
-    }
+    super::avatar::remove_previous_avatar(&state, previous_avatar.as_deref()).await;
 
     info!("User {} deleted its account.", auth_user.user_id);
 

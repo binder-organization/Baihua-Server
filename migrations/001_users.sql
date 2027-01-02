@@ -5,10 +5,6 @@ CREATE TABLE users (
     username TEXT NOT NULL UNIQUE,
     email TEXT NOT NULL,
     password TEXT NOT NULL,
-    nickname TEXT,
-    phone_number TEXT,
-    bio TEXT,
-    avatar TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     is_enabled BOOLEAN NOT NULL DEFAULT true,
     email_verified_at TIMESTAMPTZ,
@@ -20,6 +16,135 @@ CREATE TABLE users (
         AND username NOT IN ('admin', 'administrator', 'system', 'support', 'root', 'baihua', 'me', 'search', 'register', 'login', 'logout', 'verify-email', 'resend-verification', 'confirm-password-change')
     )
 );
+
+CREATE TABLE user_profiles (
+    user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    nickname TEXT,
+    avatar TEXT,
+    cover_image TEXT,
+    bio TEXT,
+    about TEXT,
+    preferred_form_of_address TEXT,
+    pronouns TEXT,
+    gender TEXT,
+    birthday_month SMALLINT,
+    birthday_day SMALLINT,
+    location TEXT,
+    time_zone TEXT,
+    occupation TEXT,
+    organization TEXT,
+    status_message TEXT,
+    status_expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK ((birthday_month IS NULL) = (birthday_day IS NULL)),
+    CHECK (birthday_month BETWEEN 1 AND 12 AND birthday_day BETWEEN 1 AND
+        CASE birthday_month WHEN 2 THEN 29 WHEN 4 THEN 30 WHEN 6 THEN 30
+            WHEN 9 THEN 30 WHEN 11 THEN 30 ELSE 31 END),
+    CHECK (status_expires_at IS NULL OR status_message IS NOT NULL)
+);
+
+CREATE UNIQUE INDEX user_profiles_uploaded_avatar ON user_profiles (avatar)
+    WHERE avatar LIKE '/static/avatars/%';
+
+CREATE TYPE profile_visibility AS ENUM ('private', 'authenticated');
+
+CREATE TABLE user_profile_visibility (
+    user_id UUID NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    field TEXT NOT NULL CHECK (field IN (
+        'nickname', 'avatar', 'cover_image', 'bio', 'about', 'preferred_form_of_address',
+        'pronouns', 'gender', 'birthday', 'location', 'time_zone', 'occupation',
+        'organization', 'status_message'
+    )),
+    visibility profile_visibility NOT NULL,
+    PRIMARY KEY (user_id, field)
+);
+
+CREATE FUNCTION create_user_profile() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    INSERT INTO user_profiles (user_id, created_at, updated_at)
+        VALUES (NEW.id, NEW.created_at, NEW.created_at);
+    INSERT INTO user_profile_visibility (user_id, field, visibility) VALUES
+        (NEW.id, 'nickname', 'authenticated'),
+        (NEW.id, 'avatar', 'authenticated'),
+        (NEW.id, 'cover_image', 'authenticated'),
+        (NEW.id, 'bio', 'authenticated'),
+        (NEW.id, 'about', 'authenticated'),
+        (NEW.id, 'preferred_form_of_address', 'private'),
+        (NEW.id, 'pronouns', 'private'),
+        (NEW.id, 'gender', 'private'),
+        (NEW.id, 'birthday', 'private'),
+        (NEW.id, 'location', 'private'),
+        (NEW.id, 'time_zone', 'private'),
+        (NEW.id, 'occupation', 'private'),
+        (NEW.id, 'organization', 'private'),
+        (NEW.id, 'status_message', 'authenticated');
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER create_user_profile AFTER INSERT ON users
+    FOR EACH ROW EXECUTE FUNCTION create_user_profile();
+
+CREATE VIEW user_profile_settings AS
+    SELECT user_id, jsonb_object_agg(field, visibility) AS visibility
+    FROM user_profile_visibility GROUP BY user_id;
+
+CREATE TABLE user_social_links (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    platform TEXT NOT NULL,
+    url TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    visibility profile_visibility NOT NULL DEFAULT 'private'
+);
+
+CREATE INDEX user_social_links_order ON user_social_links (user_id, position, id);
+
+CREATE TABLE user_contact_methods (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    type TEXT NOT NULL CHECK (type IN ('phone', 'email', 'instant_messaging')),
+    label TEXT NOT NULL,
+    value TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    visibility profile_visibility NOT NULL DEFAULT 'private'
+);
+
+CREATE INDEX user_contact_methods_order ON user_contact_methods (user_id, position, id);
+
+CREATE TABLE user_profile_languages (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    language TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    visibility profile_visibility NOT NULL DEFAULT 'private'
+);
+
+CREATE INDEX user_profile_languages_order ON user_profile_languages (user_id, position, id);
+
+CREATE TABLE user_profile_interests (
+    id UUID PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES user_profiles(user_id) ON DELETE CASCADE,
+    interest TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    visibility profile_visibility NOT NULL DEFAULT 'private'
+);
+
+CREATE INDEX user_profile_interests_order ON user_profile_interests (user_id, position, id);
+
+CREATE VIEW user_profile_entries AS
+    SELECT user_id, 'social_links' AS collection, position, id, visibility,
+        to_jsonb(entry) - 'user_id' AS details FROM user_social_links AS entry
+    UNION ALL
+    SELECT user_id, 'contact_methods' AS collection, position, id, visibility,
+        to_jsonb(entry) - 'user_id' AS details FROM user_contact_methods AS entry
+    UNION ALL
+    SELECT user_id, 'languages' AS collection, position, id, visibility,
+        to_jsonb(entry) - 'user_id' AS details FROM user_profile_languages AS entry
+    UNION ALL
+    SELECT user_id, 'interests' AS collection, position, id, visibility,
+        to_jsonb(entry) - 'user_id' AS details FROM user_profile_interests AS entry;
 
 -- User list queries filter on is_enabled = true and sort by created_at DESC
 -- (src/user/list.rs). A partial index matches that exact access pattern.

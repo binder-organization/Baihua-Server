@@ -57,6 +57,11 @@ class TestUsername:
     def test_rename_preserves_relationships_and_retires_old_name(self, session, base_url):
         token, user = _register_and_login(session, base_url, prefix="rename")
         other_token, other = _register_and_login(session, base_url, prefix="partner")
+        session.patch(f"{base_url}/api/v1/user/me", headers=authorization(token),
+                      json={"nickname": "Hidden", "visibility": {"nickname": "private"}}).raise_for_status()
+        entry = session.post(f"{base_url}/api/v1/user/me/languages", headers=authorization(token),
+                             json={"language": "中文"})
+        assert entry.status_code == 201, entry.text
         room = session.post(
             f"{base_url}/api/v1/chat/rooms",
             json={"name": "Rename continuity", "usernames": [other["username"].upper()]},
@@ -90,6 +95,9 @@ class TestUsername:
         login = session.post(f"{base_url}/api/v1/user/login", json={"username": username.upper(), "password": "Baihua-test-password!"})
         assert login.status_code == 200, login.text
         new_token = login.json()["data"]["token"]
+        profile = session.get(f"{base_url}/api/v1/user/me", headers=authorization(new_token)).json()["data"]["user"]
+        assert profile["nickname"] == "Hidden"
+        assert profile["languages"] == [entry.json()["data"]["entry"]]
         limited = session.patch(f"{base_url}/api/v1/user/me/username", headers=authorization(new_token), json={"username": f"third-{uuid.uuid4().hex[:12]}", "password": "Baihua-test-password!"})
         assert limited.status_code == 409
         old_profile = session.get(f"{base_url}/api/v1/user/{user['username']}", headers=authorization(other_token))
@@ -99,6 +107,9 @@ class TestUsername:
         assert detail.json()["data"]["created_by"] == username
         members = detail.json()["data"]["members"]
         assert username in [member["username"] for member in members]
+        assert "nickname" not in next(member for member in members if member["username"] == username)
+        listing = session.get(f"{base_url}/api/v1/chat/rooms/{room_identifier}/members", headers=authorization(other_token))
+        assert listing.json()["data"]["members"] == members
         history = session.get(f"{base_url}/api/v1/chat/rooms/{room_identifier}/messages", headers=authorization(other_token))
         assert history.status_code == 200, history.text
         assert history.json()["data"]["messages"][0]["sender_username"] == username
