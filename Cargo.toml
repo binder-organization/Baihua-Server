@@ -2,6 +2,7 @@
 name = "baihua-server"
 version = "0.1.7-develop"
 edition = "2024"
+rust-version = "1.100.1"
 authors = ["Gavin Zheng"]
 license = "Apache-2.0"
 repository = "https://github.com/Binder-organize/Baihua-Server"

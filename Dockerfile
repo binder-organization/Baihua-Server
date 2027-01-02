@@ -10,7 +10,7 @@
 # =============================================================================
 
 # Stage 1: Build ---------------------------------------------------------------
-FROM rust:1.88.0-slim-bookworm AS builder
+FROM rust:1.100.1-slim-bookworm AS builder
 WORKDIR /app
 
 # Install build-time system dependencies
