@@ -82,7 +82,6 @@ def verify_deployment(mode, fixture, browser):
         "BAIHUA_PUBLIC_BIND_ADDRESS": "127.0.0.1",
         "BAIHUA_PUBLIC_PORT": str(encrypted_port),
         "BAIHUA_GREETING_PORT": str(greeting_port),
-        "BAIHUA_DATABASE_PORT": "0",
         "POSTGRES_BOOTSTRAP_PASSWORD": os.urandom(32).hex(),
         "POSTGRES_TRANSPORT_SECURITY": "disable",
         "POSTGRES_TRUSTED_ROOT_CERTIFICATE_PATH": "",

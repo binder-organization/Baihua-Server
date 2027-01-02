@@ -56,7 +56,7 @@ cp .env.example .env
 
 ```bash
 # 2. 通过 Docker 启动 PostgreSQL
-docker compose up -d database
+docker compose -f docker-compose.yml -f compose.development.yml up -d database
 
 # 3. 启动服务端（首次启动自动执行数据库迁移）
 cargo run
@@ -110,11 +110,11 @@ docker compose --env-file .env.production --profile production up -d --build
 
 | 服务 | 容器 | 端口 |
 |------|------|------|
-| **database** | 由 Compose 管理 | 2423（仅本机） |
+| **database** | 由 Compose 管理 | 仅内部网络 |
 | **server** | 由 Compose 管理 | 仅使用受保护的 Unix 套接字 |
 | **reverse proxy** | 由 Compose 管理 | 80 用于明文问候、证书验证和其他路径的跳转；2424 用于加密连接 |
 
-数据库端口只绑定到部署主机的本地地址，不会暴露到互联网。服务端没有主机端口映射；Nginx 通过受保护的共享 Unix 套接字访问服务端。客户端使用 `https://BAIHUA_DOMAIN:2424` 连接，WebSocket 客户端使用 `wss://BAIHUA_DOMAIN:2424/websocket` 连接。80 端口直接提供明文 `/greet`，并用于证书验证及其他路径的跳转。上传的头像保存在 `baihua-account-avatar-data` 卷，文件消息字节保存在 `baihua-account-file-data` 卷，数据库记录保存在 `baihua-account-postgres-data` 卷。
+数据库仅在 Compose 内部网络监听 5432 端口。服务端没有主机端口映射；Nginx 通过受保护的共享 Unix 套接字访问服务端。客户端使用 `https://BAIHUA_DOMAIN:2424` 连接，WebSocket 客户端使用 `wss://BAIHUA_DOMAIN:2424/websocket` 连接。80 端口直接提供明文 `/greet`，并用于证书验证及其他路径的跳转。上传的头像保存在 `baihua-account-avatar-data` 卷，文件消息字节保存在 `baihua-account-file-data` 卷，数据库记录保存在 `baihua-account-postgres-data` 卷。
 
 生产环境要求加密传输时，服务端只接受经由已配置的受保护代理套接字并携带匹配代理共享秘密的加密请求。公开的 `/greet` 接口允许任意来源直接明文访问，无需代理身份验证。标准部署和严格后量子账户部署的入口在 80 端口提供该接口，可通过 `BAIHUA_GREETING_PORT` 修改问候端口；匿名中继只提供自己的中继入口，不提供 `/greet`。其他反向代理必须在终止加密连接后将 `X-Forwarded-Proto` 覆盖为 `https`，将 `X-Real-IP` 设置为客户端地址，并发送匹配的代理共享秘密。原有的 `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` 开关仍控制这项检查。
 
@@ -246,7 +246,7 @@ docker compose --env-file .env.production --profile production up -d reverse-pro
 
 ### 部署隔离与验证
 
-部署另一套独立实例时，选择不同的 Compose 项目名，并将 `BAIHUA_DATABASE_VOLUME`、`BAIHUA_AVATAR_VOLUME`、`BAIHUA_FILE_VOLUME`、`BAIHUA_CERTIFICATE_VOLUME` 设置为新名称。同时选择未占用的 `BAIHUA_DATABASE_PORT`、`BAIHUA_GREETING_PORT` 和 `BAIHUA_PUBLIC_PORT`，或独立的 `BAIHUA_PUBLIC_BIND_ADDRESS`。修改卷名不会迁移其中的数据。
+部署另一套独立实例时，选择不同的 Compose 项目名，并将 `BAIHUA_DATABASE_VOLUME`、`BAIHUA_AVATAR_VOLUME`、`BAIHUA_FILE_VOLUME`、`BAIHUA_CERTIFICATE_VOLUME` 设置为新名称。同时选择未占用的 `BAIHUA_GREETING_PORT` 和 `BAIHUA_PUBLIC_PORT`，或独立的 `BAIHUA_PUBLIC_BIND_ADDRESS`。修改卷名不会迁移其中的数据。
 
 严格后量子部署默认使用项目名 `baihua-post-quantum`。全新安装时通过 `BAIHUA_POST_QUANTUM_PROJECT` 选择尚未使用的项目名，确保使用独立的数据卷。
 

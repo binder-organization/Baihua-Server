@@ -718,15 +718,14 @@ pub async fn download_file(
         Ok(range) => range,
         Err(response) => return Ok(*response),
     };
-    let authorization = Some(DownloadAuthorization {
+    let authorization = DownloadAuthorization {
         pool: state.pool.clone(),
-        room_id,
-        user_id: authenticated_user.user_id,
-        token_version: authenticated_user.token_version,
-        session_identifier: authenticated_user.session_id,
-        access_token_identifier: authenticated_user.access_token_id,
-        message_id,
-    });
+        user: authenticated_user,
+        resource: DownloadResource::Attachment {
+            room_id,
+            message_id,
+        },
+    };
     if let Some(metadata) = attachment_metadata(&state, room_id, message_id, &row).await? {
         let vault = state
             .vault_transit
@@ -771,26 +770,6 @@ pub async fn download_file(
         byte_size,
         authorization,
         range,
-    )
-    .await
-}
-
-pub(super) async fn serve_stored_file(
-    state: &ServerState,
-    content_hash: &str,
-    original_name: &str,
-    content_type: &str,
-    byte_size: i64,
-) -> Result<Response, ErrorResponse> {
-    let file = open_storage_file(state, content_hash).await?;
-    serve_file_reader(
-        state,
-        DownloadReader::Ordinary(file),
-        original_name,
-        content_type,
-        byte_size,
-        None,
-        None,
     )
     .await
 }
@@ -909,46 +888,71 @@ impl DownloadReader {
     }
 }
 
+enum DownloadResource {
+    Attachment { room_id: Uuid, message_id: Uuid },
+    Sticker(Uuid),
+}
+
 struct DownloadAuthorization {
     pool: sqlx::PgPool,
-    room_id: Uuid,
-    user_id: Uuid,
-    token_version: i64,
-    session_identifier: Uuid,
-    access_token_identifier: Uuid,
-    message_id: Uuid,
+    user: AuthenticatedUser,
+    resource: DownloadResource,
 }
 
 impl DownloadAuthorization {
     async fn check(&self) -> std::io::Result<()> {
-        let allowed: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM messages
-             JOIN rooms ON rooms.id = messages.room_id
-             JOIN room_members ON room_members.room_id = rooms.id AND room_members.user_id = $3
-             JOIN users ON users.id = room_members.user_id AND users.is_enabled AND users.email_verified_at IS NOT NULL AND users.token_version = $4
-             JOIN user_sessions AS sessions ON sessions.user_id = users.id AND sessions.id = $5 AND sessions.expires_at > clock_timestamp() AND sessions.idle_expires_at > clock_timestamp() AND sessions.revoked_at IS NULL
-             JOIN login_devices devices ON devices.id = sessions.device_id AND devices.revoked_at IS NULL
-             JOIN session_access_tokens tokens ON tokens.session_id = sessions.id AND tokens.id = $6 AND tokens.revoked_at IS NULL AND tokens.expires_at > clock_timestamp()
-             LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
-             WHERE messages.id = $1 AND messages.room_id = $2
-             AND messages.deleted_at IS NULL
-             AND (rooms.history_visibility = 'all' OR
-                  (messages.created_at >= room_members.joined_at
-                   AND (target.id IS NULL OR target.created_at >= room_members.joined_at))))",
-        )
-        .bind(self.message_id)
-        .bind(self.room_id)
-        .bind(self.user_id)
-        .bind(self.token_version)
-        .bind(self.session_identifier)
-        .bind(self.access_token_identifier)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(std::io::Error::other)?;
-        if !allowed {
+        let (resource_filter, resource_id, room_id) = match self.resource {
+            DownloadResource::Attachment {
+                room_id,
+                message_id,
+            } => (
+                "JOIN room_members ON room_members.user_id = users.id
+                 JOIN rooms ON rooms.id = room_members.room_id
+                 JOIN messages ON messages.room_id = rooms.id
+                 LEFT JOIN messages AS target ON target.id = messages.sticker_target_id
+                 WHERE messages.id = $5 AND messages.room_id = $6
+                   AND messages.deleted_at IS NULL
+                   AND (rooms.history_visibility = 'all' OR
+                        (messages.created_at >= room_members.joined_at
+                         AND (target.id IS NULL OR target.created_at >= room_members.joined_at)))",
+                message_id,
+                Some(room_id),
+            ),
+            DownloadResource::Sticker(sticker_id) => (
+                "JOIN saved_stickers ON saved_stickers.user_id = users.id
+                 WHERE saved_stickers.id = $5",
+                sticker_id,
+                None,
+            ),
+        };
+        let statement = format!(
+            "SELECT EXISTS (SELECT 1 FROM users
+             JOIN user_sessions AS sessions ON sessions.user_id = users.id AND sessions.id = $3
+             JOIN login_devices devices ON devices.id = sessions.device_id
+             JOIN session_access_tokens tokens ON tokens.session_id = sessions.id AND tokens.id = $4
+             {resource_filter}
+             AND users.id = $1 AND users.token_version = $2
+             AND ({session_status}) IS NULL
+             AND tokens.revoked_at IS NULL AND tokens.expires_at > clock_timestamp())",
+            session_status = crate::authenticate::SESSION_STATUS,
+        );
+        let mut query = sqlx::query_scalar::<_, bool>(&statement)
+            .bind(self.user.user_id)
+            .bind(self.user.token_version)
+            .bind(self.user.session_id)
+            .bind(self.user.access_token_id)
+            .bind(resource_id);
+        if let Some(room_id) = room_id {
+            query = query.bind(room_id);
+        }
+        if !query
+            .fetch_one(&self.pool)
+            .await
+            .map_err(std::io::Error::other)?
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "Attachment access changed.",
+                "Download access changed.",
             ));
         }
         Ok(())
@@ -961,7 +965,7 @@ async fn serve_file_reader(
     original_name: &str,
     content_type: &str,
     byte_size: i64,
-    authorization: Option<DownloadAuthorization>,
+    authorization: DownloadAuthorization,
     range: Option<DownloadRange>,
 ) -> Result<Response, ErrorResponse> {
     let download_slot = state
@@ -991,7 +995,7 @@ async fn serve_file_reader(
         state.configuration.file.maximum_total_download_mibps,
         state.download_bandwidth_schedule.clone(),
         download_slot,
-        authorization.map(Arc::new),
+        Arc::new(authorization),
     );
     let body = Body::from_stream(stream);
     let builder = Response::builder()
@@ -1504,7 +1508,7 @@ fn stream_file(
     maximum_total_download_mibps: u32,
     download_bandwidth_schedule: Arc<tokio::sync::Mutex<tokio::time::Instant>>,
     download_slot: OwnedSemaphorePermit,
-    authorization: Option<Arc<DownloadAuthorization>>,
+    authorization: Arc<DownloadAuthorization>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> {
     stream::unfold(
         (Some(file), 0_u64, Instant::now(), download_slot),
@@ -1523,9 +1527,7 @@ fn stream_file(
                 sent_bytes = sent_bytes.saturating_add(chunk.len() as u64);
                 throttle_transfer(limit_enabled, mibps, sent_bytes, started_at).await;
                 throttle_total_download(&schedule, maximum_total_download_mibps, chunk.len()).await;
-                if let Some(authorization) = authorization
-                    && let Err(error) = authorization.check().await
-                {
+                if let Err(error) = authorization.check().await {
                     return Some((Err(error), (None, sent_bytes, started_at, download_slot)));
                 }
                 Some((
@@ -1849,26 +1851,41 @@ pub(super) async fn read_managed_attachment(
     Ok(Bytes::from(image))
 }
 
-pub(super) async fn serve_managed_sticker(
+pub(super) async fn serve_sticker(
     state: &ServerState,
-    source: EncryptedFileSource<'_>,
+    user: AuthenticatedUser,
+    sticker_id: Uuid,
+    storage_hash: &str,
+    byte_size: i64,
+    metadata: Option<ProtectedAttachment>,
 ) -> Result<Response, ErrorResponse> {
-    let file = open_storage_file(state, source.storage_hash).await?;
-    let opening = OpeningFile::start(
-        file,
-        managed::vault(state)?,
-        file_context(source.scope, source.object),
-        &source.metadata.wrapped_key,
-        source.byte_size as u64,
-    )
-    .await?;
+    let file = open_storage_file(state, storage_hash).await?;
+    let reader = if let Some(metadata) = metadata {
+        DownloadReader::Managed(
+            OpeningFile::start(
+                file,
+                managed::vault(state)?,
+                file_context(user.user_id, sticker_id),
+                &metadata.wrapped_key,
+                byte_size as u64,
+            )
+            .await?,
+        )
+    } else {
+        DownloadReader::Ordinary(file)
+    };
+    let authorization = DownloadAuthorization {
+        pool: state.pool.clone(),
+        user,
+        resource: DownloadResource::Sticker(sticker_id),
+    };
     serve_file_reader(
         state,
-        DownloadReader::Managed(opening),
+        reader,
         "sticker.webp",
         "image/webp",
-        source.byte_size,
-        None,
+        byte_size,
+        authorization,
         None,
     )
     .await

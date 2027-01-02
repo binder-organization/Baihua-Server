@@ -57,7 +57,7 @@ Before starting the server, edit `.env` to set `BAIHUA_MAIL_SENDER_ADDRESS`, `BA
 
 ```bash
 # 2. Start PostgreSQL via Docker
-docker compose up -d database
+docker compose -f docker-compose.yml -f compose.development.yml up -d database
 
 # 3. Start the server (auto-runs migrations on first start)
 cargo run
@@ -110,11 +110,11 @@ This starts the database, server, and encrypted public entry point:
 
 | Service | Container | Port |
 |---------|-----------|------|
-| **database** | Compose-managed | 2423 (localhost only) |
+| **database** | Compose-managed | Internal network only |
 | **server** | Compose-managed | Protected Unix socket only |
 | **reverse proxy** | Compose-managed | 80 for the plaintext greeting, certificate verification, and redirects; 2424 for encrypted connections |
 
-The database port is bound to the deployment host's local address and is not exposed to the internet. The server has no host port; Nginx reaches it through a protected shared Unix socket. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-account-avatar-data` volume; file message bytes are stored in `baihua-account-file-data`; database records are stored in `baihua-account-postgres-data`.
+The database listens on port 5432 inside the private Compose network. The server has no host port; Nginx reaches it through a protected shared Unix socket. Clients connect to `https://BAIHUA_DOMAIN:2424`. Port 80 serves the public plaintext `/greet` endpoint, certificate verification, and redirects for other paths. WebSocket clients connect to `wss://BAIHUA_DOMAIN:2424/websocket`. Uploaded avatars are stored in the `baihua-account-avatar-data` volume; file message bytes are stored in `baihua-account-file-data`; database records are stored in `baihua-account-postgres-data`.
 
 When encrypted transport is required in production, the server accepts encrypted requests only when they arrive through the configured protected proxy socket and carry the matching proxy secret. The public `/greet` endpoint accepts unencrypted requests from any source without proxy authentication. The standard and strict post-quantum account deployments serve it on port 80; the greeting port can be changed with `BAIHUA_GREETING_PORT`. The anonymous relay exposes its relay entry point without `/greet`. An alternative proxy must overwrite `X-Forwarded-Proto` with `https` after terminating an encrypted connection, set `X-Real-IP` to the client address, and send the matching proxy secret. The existing production setting `BAIHUA_REQUIRE_ENCRYPTED_TRANSPORT` controls this requirement.
 
@@ -244,7 +244,7 @@ Before switching traffic, check service health, login, avatars and message histo
 
 ### Deployment isolation and verification
 
-For an independent second installation, choose a distinct Compose project name and set `BAIHUA_DATABASE_VOLUME`, `BAIHUA_AVATAR_VOLUME`, `BAIHUA_FILE_VOLUME`, `BAIHUA_CERTIFICATE_VOLUME` to new names. Select unused `BAIHUA_DATABASE_PORT`, `BAIHUA_GREETING_PORT`, and `BAIHUA_PUBLIC_PORT`, or a separate `BAIHUA_PUBLIC_BIND_ADDRESS`. Changing a volume name does not migrate its contents.
+For an independent second installation, choose a distinct Compose project name and set `BAIHUA_DATABASE_VOLUME`, `BAIHUA_AVATAR_VOLUME`, `BAIHUA_FILE_VOLUME`, `BAIHUA_CERTIFICATE_VOLUME` to new names. Select unused `BAIHUA_GREETING_PORT`, and `BAIHUA_PUBLIC_PORT`, or a separate `BAIHUA_PUBLIC_BIND_ADDRESS`. Changing a volume name does not migrate its contents.
 
 The strict post-quantum deployment defaults to project `baihua-post-quantum`. For a fresh installation, select an unused `BAIHUA_POST_QUANTUM_PROJECT` to isolate its volumes.
 

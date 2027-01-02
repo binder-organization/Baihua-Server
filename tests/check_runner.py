@@ -61,11 +61,32 @@ class CollectionChecks(unittest.TestCase):
 class IsolationChecks(unittest.TestCase):
     def test_external_settings_are_not_inherited(self):
         with patch.dict(os.environ, {"BAIHUA_TEST_RELAY_URL": "external", "POSTGRES_HOST": "external",
+                                     "PGSSLMODE": "verify-full", "PGSSLROOTCERT": "external",
                                      "PYTEST_ADDOPTS": "--collect-only", "BAIHUA_VAULT_TRANSIT_SOCKET": "external"}):
             run = TestRun()
             self.addCleanup(run.cleanup)
-            for name in ("BAIHUA_TEST_RELAY_URL", "POSTGRES_HOST", "PYTEST_ADDOPTS", "BAIHUA_VAULT_TRANSIT_SOCKET"):
+            for name in ("BAIHUA_TEST_RELAY_URL", "POSTGRES_HOST", "PYTEST_ADDOPTS", "BAIHUA_VAULT_TRANSIT_SOCKET",
+                         "PGSSLMODE", "PGSSLROOTCERT"):
                 self.assertNotIn(name, run.environment)
+
+    def test_local_relay_database_is_distinct_and_operator_owned(self):
+        settings = {
+            "POSTGRES_HOST": "127.0.0.1", "POSTGRES_PORT": "5432",
+            "POSTGRES_USER": "test", "POSTGRES_PASSWORD": "test",
+            "POSTGRES_DB": "baihua_test_account", "BAIHUA_TEST_RELAY_DB": "baihua_test_relay",
+        }
+        with patch.dict(os.environ, settings):
+            run = TestRun()
+            run.drop_relay_database = Mock()
+            self.addCleanup(run.drop_relay_database.assert_not_called)
+            self.addCleanup(run.cleanup)
+            run.use_explicit_local_database()
+            run.create_relay_database()
+            self.assertEqual(run.relay_database, settings["BAIHUA_TEST_RELAY_DB"])
+            for invalid in ("production", settings["POSTGRES_DB"]):
+                os.environ["BAIHUA_TEST_RELAY_DB"] = invalid
+                with self.assertRaisesRegex(RuntimeError, "separate"):
+                    run.use_explicit_local_database()
 
     def test_unrelated_project_is_never_removed(self):
         run = TestRun()

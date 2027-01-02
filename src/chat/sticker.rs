@@ -1,6 +1,6 @@
 use super::file::{
     self, AttachmentContents, EncryptedFileSource, begin_file_upload, delete_unreferenced_files,
-    save_sticker_image, serve_stored_file,
+    save_sticker_image,
 };
 use super::managed::{self, ObjectContext, WrappedDataKey};
 use super::message::{self, MessageQuote, NewMessage, ProtectedMessage, validate_message_quote};
@@ -484,29 +484,13 @@ pub(super) async fn download(
          WHERE saved_stickers.id = $1 AND user_id = $2",
     ).bind(sticker_id).bind(user.user_id).fetch_optional(&state.pool).await?.ok_or_else(sticker_unavailable)?;
     let hash: String = row.get("content_hash");
-    if let Some(metadata) =
-        file::attachment_metadata(&state, user.user_id, sticker_id, &row).await?
-    {
-        return file::serve_managed_sticker(
-            &state,
-            EncryptedFileSource {
-                scope: user.user_id,
-                object: sticker_id,
-                metadata: &metadata,
-                storage_hash: &hash,
-                byte_size: row.get("plaintext_bytes"),
-            },
-        )
-        .await;
-    }
-    serve_stored_file(
-        &state,
-        &hash,
-        "sticker.webp",
-        "image/webp",
-        row.get("byte_size"),
-    )
-    .await
+    let metadata = file::attachment_metadata(&state, user.user_id, sticker_id, &row).await?;
+    let byte_size = if metadata.is_some() {
+        row.get("plaintext_bytes")
+    } else {
+        row.get("byte_size")
+    };
+    file::serve_sticker(&state, user, sticker_id, &hash, byte_size, metadata).await
 }
 
 pub(super) async fn remove(
@@ -514,13 +498,17 @@ pub(super) async fn remove(
     Extension(user): Extension<AuthenticatedUser>,
     Path(sticker_id): Path<Uuid>,
 ) -> Result<StandardResponse, ErrorResponse> {
+    let mut transaction = state.pool.begin().await?;
+    super::lock_active_user(&mut transaction, user.user_id).await?;
+    user.require_active_session(&mut *transaction).await?;
     let hash = sqlx::query_scalar::<_, Option<String>>(
         "DELETE FROM saved_stickers WHERE id = $1 AND user_id = $2 RETURNING content_hash",
     )
     .bind(sticker_id)
     .bind(user.user_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *transaction)
     .await?;
+    transaction.commit().await?;
     if let Some(hash) = hash.flatten() {
         delete_unreferenced_files(&state, vec![hash]).await?;
     }

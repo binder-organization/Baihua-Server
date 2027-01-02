@@ -256,7 +256,7 @@ async fn handle_socket(
                             break;
                         }
                     }
-                    OutgoingMessage::Room(room_id, event, mut membership) => {
+                    OutgoingMessage::Room(room_id, event, membership) => {
                         if *membership.borrow() {
                             continue;
                         }
@@ -270,14 +270,12 @@ async fn handle_socket(
                             }
                             _ => event.to_string(),
                         };
-                        tokio::select! {
-                            biased;
-                            _ = membership.changed() => break,
-                            result = timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(text.into()))) => {
-                                if !matches!(result, Ok(Ok(()))) {
-                                    break;
-                                }
-                            }
+                        // Once a frame starts writing, finish it before handling subscription changes.
+                        if *membership.borrow() {
+                            continue;
+                        }
+                        if !matches!(timeout(SOCKET_WRITE_TIMEOUT, ws_sender.send(Message::Text(text.into()))).await, Ok(Ok(()))) {
+                            break;
                         }
                     }
                 }

@@ -145,8 +145,10 @@ impl IntoResponse for ErrorResponse {
         // Log error.
         if response.status.is_server_error() {
             warn!(
-                "Server returned an error: HTTP status code: 'INTERNAL_SERVER_ERROR', code: '{}', message: '{}', ID: '{}'.",
-                response.body.code, response.body.message, response.body.response_id
+                status = %response.status,
+                code = response.body.code,
+                response_id = %response.body.response_id,
+                "Server returned an error."
             );
         } else {
             info!(
@@ -175,7 +177,29 @@ impl From<sqlx::Error> for ErrorResponse {
                 "DB operation failed."
             );
         } else {
-            error!(database_error_kind = ?std::mem::discriminant(&error), "DB operation failed.");
+            let category = match &error {
+                sqlx::Error::Configuration(_) => "configuration",
+                sqlx::Error::InvalidArgument(_) => "invalid_argument",
+                sqlx::Error::Io(_) => "connection_io",
+                sqlx::Error::Tls(_) => "transport_security",
+                sqlx::Error::Protocol(_) => "protocol",
+                sqlx::Error::RowNotFound => "row_not_found",
+                sqlx::Error::TypeNotFound { .. } => "type_not_found",
+                sqlx::Error::ColumnIndexOutOfBounds { .. } => "column_index_out_of_bounds",
+                sqlx::Error::ColumnNotFound(_) => "column_not_found",
+                sqlx::Error::ColumnDecode { .. } => "column_decode",
+                sqlx::Error::Encode(_) => "encode",
+                sqlx::Error::Decode(_) => "decode",
+                sqlx::Error::AnyDriverError(_) => "driver",
+                sqlx::Error::PoolTimedOut => "pool_timeout",
+                sqlx::Error::PoolClosed => "pool_closed",
+                sqlx::Error::WorkerCrashed => "worker_crashed",
+                sqlx::Error::Migrate(_) => "migration",
+                sqlx::Error::InvalidSavePointStatement => "invalid_savepoint",
+                sqlx::Error::BeginFailed => "transaction_begin_failed",
+                _ => "unknown",
+            };
+            error!(database_error_kind = category, "DB operation failed.");
         }
         ErrorResponse::Database(error.to_string())
     }

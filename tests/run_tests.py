@@ -80,6 +80,7 @@ class TestRun:
         self.mail_process = None
         self.relay_process = None
         self.relay_database = None
+        self.owns_relay_database = False
         self.vault_fixture = None
         self.compose_started = False
         self.server_url = None
@@ -96,7 +97,8 @@ class TestRun:
             if name.startswith(("POSTGRES_", "COMPOSE_", "BAIHUA_")) and name not in allowed_settings:
                 del self.environment[name]
         for name in ("BIND_HOST", "BIND_PORT", "DATABASE_URL", "PYTHONOPTIMIZE", "PYTEST_ADDOPTS",
-                     "PYTEST_PLUGINS", "PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS"):
+                     "PYTEST_PLUGINS", "PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS",
+                     "PGSSLMODE", "PGSSLROOTCERT"):
             self.environment.pop(name, None)
         self.environment.update({
             "PGCONNECT_TIMEOUT": "5",
@@ -241,6 +243,13 @@ class TestRun:
         if not 1 <= int(os.environ["POSTGRES_PORT"]) <= 65535:
             raise RuntimeError("Local mode requires a valid PostgreSQL port.")
         self.environment.update({name: os.environ[name] for name in required})
+        relay_database = os.environ.get("BAIHUA_TEST_RELAY_DB")
+        if relay_database:
+            if (not relay_database.startswith("baihua_test_")
+                    or len(relay_database.encode()) > 63
+                    or relay_database == self.environment["POSTGRES_DB"]):
+                raise RuntimeError("BAIHUA_TEST_RELAY_DB must name a separate baihua_test_ database.")
+            self.relay_database = relay_database
         # The explicit local database uses one operator-provided role. Role
         # separation is verified only by deployments that configure it.
         self.environment.pop("POSTGRES_BOOTSTRAP_PASSWORD", None)
@@ -298,7 +307,9 @@ class TestRun:
             "signature": base64.b64encode(signature.read_bytes()).decode()}))
         return policy, public_key_encoded
 
-    def start_local_relay(self):
+    def create_relay_database(self):
+        if self.relay_database is not None:
+            return
         import psycopg2
         from psycopg2 import sql
 
@@ -312,6 +323,12 @@ class TestRun:
         connection.autocommit = True
         try:
             with connection.cursor() as cursor:
+                cursor.execute("SELECT rolcreatedb OR rolsuper FROM pg_roles WHERE rolname = current_user")
+                if not cursor.fetchone()[0]:
+                    raise RuntimeError(
+                        "The role lacks CREATEDB. Set BAIHUA_TEST_RELAY_DB to a separate "
+                        "precreated baihua_test_ database owned by the application role."
+                    )
                 cursor.execute(
                     sql.SQL("CREATE DATABASE {} OWNER {}").format(
                         sql.Identifier(relay_database),
@@ -319,8 +336,11 @@ class TestRun:
                     )
                 )
                 self.relay_database = relay_database
+                self.owns_relay_database = True
         finally:
             connection.close()
+
+    def start_local_relay(self):
         policy, public_key_encoded = self.prepare_relay_policy()
         endpoint = f"127.0.0.1:{choose_port()}"
         relay_environment = self.environment.copy()
@@ -568,10 +588,11 @@ class TestRun:
                 cleanup.callback(self.compose, "--profile", "container", "down", "-v", "--remove-orphans")
             elif self.compose_started:
                 cleanup.callback(self.reject_unknown_project)
-            elif self.relay_database == f"baihua_test_relay_{self.identifier}":
-                cleanup.callback(self.drop_relay_database)
-            elif self.relay_database:
-                cleanup.callback(self.reject_unknown_project)
+            elif self.owns_relay_database:
+                if self.relay_database == f"baihua_test_relay_{self.identifier}":
+                    cleanup.callback(self.drop_relay_database)
+                else:
+                    cleanup.callback(self.reject_unknown_project)
             if self.server_log_file is not None:
                 cleanup.callback(self.server_log_file.close)
             if self.vault_fixture is not None:
@@ -585,16 +606,22 @@ class TestRun:
         log(f"Kept temporary directory: {self.temporary_directory}")
         if self.compose_started:
             log(f"Kept container project: {self.project_name}")
+        if self.vault_fixture is not None:
+            log("Transit stays available while this runner is active. Press Ctrl+C to clean up.")
+            try:
+                while self.vault_fixture.thread.is_alive():
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                log("Ending inspection.")
+        elif self.compose_started:
             log("Clean it with: " + " ".join(self.compose_command("down", "-v")))
-        if self.server_log_file is not None:
-            self.server_log_file.close()
 
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--docker", action="store_true", help="Run the server in a container")
     parser.add_argument("--local", action="store_true", help="Use an explicit local test database")
-    parser.add_argument("--keep", action="store_true", help="Keep resources for inspection")
+    parser.add_argument("--keep", action="store_true", help="Keep containers or hold local services until Ctrl+C")
     parser.add_argument("--skip-checks", action="store_true", help="Skip formatting and linting checks")
     parser.add_argument("--verify-rewrap", action="store_true", help="Verify offline key rewrap after local tests")
     parser.add_argument("--smoke", action="store_true", help="Run critical smoke scenarios")
@@ -625,6 +652,8 @@ def run():
             test_run.measure(test_run.start_container_server)
         else:
             test_run.measure(test_run.use_explicit_local_database if arguments.local else test_run.start_database)
+            if not arguments.smoke or arguments.keep:
+                test_run.measure(test_run.create_relay_database)
             test_run.measure(test_run.start_local_mail)
             test_run.measure(test_run.start_local_vault)
             test_run.start_local_server()
@@ -646,10 +675,11 @@ def run():
         return 1
     finally:
         cleanup_failed = True
+        keep_containers = arguments.keep and completed and arguments.docker
         try:
             if arguments.keep and completed:
                 test_run.describe_kept_resources()
-            else:
+            if not keep_containers:
                 test_run.measure(test_run.cleanup)
             cleanup_failed = False
         finally:
@@ -661,7 +691,7 @@ def run():
                 "architecture": os.environ.get("RUNNER_ARCH", "unknown"),
                 "run": os.environ.get("GITHUB_RUN_ID"), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
                 "maintenance_requested": arguments.verify_rewrap,
-                "cleanup_failed": cleanup_failed, "kept": arguments.keep and completed,
+                "cleanup_failed": cleanup_failed, "kept": keep_containers,
                 "successful": completed and result == 0 and not cleanup_failed,
                 "seconds": test_run.timings, "total_seconds": round(time.monotonic() - started, 3),
             }

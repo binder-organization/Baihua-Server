@@ -222,8 +222,9 @@ const MESSAGE_VIEW_COLUMNS: &str = "\
 type ReactionSummaries =
     std::collections::HashMap<Uuid, std::collections::HashMap<String, (i64, bool)>>;
 
-async fn load_reaction_summaries(
+async fn load_reaction_summaries<'executor>(
     state: &ServerState,
+    executor: impl sqlx::Executor<'executor, Database = Postgres>,
     room_id: Uuid,
     message_ids: &[Uuid],
     viewer_id: Uuid,
@@ -244,7 +245,7 @@ async fn load_reaction_summaries(
     )
     .bind(message_ids.to_vec())
     .bind(viewer_id)
-    .fetch_all(&state.pool)
+    .fetch_all(executor)
     .await?;
     let mut reactions = ReactionSummaries::new();
     for row in reaction_rows {
@@ -475,6 +476,7 @@ pub(crate) async fn visible_event(
 
 async fn load_message_view(
     state: &ServerState,
+    transaction: &mut Transaction<'_, Postgres>,
     room_id: Uuid,
     message_id: Uuid,
     viewer_id: Uuid,
@@ -488,12 +490,14 @@ async fn load_message_view(
     .bind(room_id)
     .bind(viewer_id)
     .bind(message_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut **transaction)
     .await?;
     let Some(row) = row else {
         return Ok(None);
     };
-    let reactions = load_reaction_summaries(state, room_id, &[message_id], viewer_id).await?;
+    let reactions =
+        load_reaction_summaries(state, &mut **transaction, room_id, &[message_id], viewer_id)
+            .await?;
     let message = build_message_view(
         state,
         room_id,
@@ -602,8 +606,14 @@ pub async fn get_messages(
     let has_more = rows.len() > limit as usize;
     let visible = rows.iter().take(limit as usize);
     let message_ids: Vec<Uuid> = visible.clone().map(|row| row.get("id")).collect();
-    let reactions =
-        load_reaction_summaries(&state, room_id, &message_ids, auth_user.user_id).await?;
+    let reactions = load_reaction_summaries(
+        &state,
+        &state.pool,
+        room_id,
+        &message_ids,
+        auth_user.user_id,
+    )
+    .await?;
 
     let mut messages = Vec::new();
     let mut quoted_lengths = QuotedMessageLengths::new();
@@ -807,10 +817,16 @@ pub async fn edit_message(
     }
     let previous_content = payload.content.clone().unwrap_or_default();
     if previous_content == new_content {
+        let view = load_message_view(
+            &state,
+            &mut transaction,
+            room_id,
+            message_id,
+            auth_user.user_id,
+        )
+        .await?
+        .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
         transaction.commit().await?;
-        let view = load_message_view(&state, room_id, message_id, auth_user.user_id)
-            .await?
-            .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
         return Ok(StandardResponse::success(
             StatusCode::OK,
             "Message unchanged.".to_string(),
@@ -877,11 +893,17 @@ pub async fn edit_message(
         .execute(&mut *transaction)
         .await?;
     }
+    let view = load_message_view(
+        &state,
+        &mut transaction,
+        room_id,
+        message_id,
+        auth_user.user_id,
+    )
+    .await?
+    .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
     transaction.commit().await?;
 
-    let view = load_message_view(&state, room_id, message_id, auth_user.user_id)
-        .await?
-        .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
     let mut broadcast_view = view.clone();
     if let Some(object) = broadcast_view.as_object_mut() {
         object.remove("reactions");
@@ -926,10 +948,16 @@ pub async fn delete_message(
         ));
     }
     if message.deleted_at.is_some() {
+        let view = load_message_view(
+            &state,
+            &mut transaction,
+            room_id,
+            message_id,
+            auth_user.user_id,
+        )
+        .await?
+        .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
         transaction.commit().await?;
-        let view = load_message_view(&state, room_id, message_id, auth_user.user_id)
-            .await?
-            .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
         return Ok(StandardResponse::success(
             StatusCode::OK,
             "Message already deleted.".to_string(),
@@ -974,14 +1002,20 @@ pub async fn delete_message(
     .bind(sequence)
     .execute(&mut *transaction)
     .await?;
+    let view = load_message_view(
+        &state,
+        &mut transaction,
+        room_id,
+        message_id,
+        auth_user.user_id,
+    )
+    .await?
+    .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
     transaction.commit().await?;
 
     if let Err(error) = super::file::delete_unreferenced_files(&state, removed_file_hashes).await {
         tracing::warn!("Failed to clean up files after message deletion: {error}");
     }
-    let view = load_message_view(&state, room_id, message_id, auth_user.user_id)
-        .await?
-        .ok_or_else(|| ErrorResponse::NotFound("Message is unavailable.".to_string()))?;
     let mut broadcast_view = view.clone();
     if let Some(object) = broadcast_view.as_object_mut() {
         object.remove("reactions");

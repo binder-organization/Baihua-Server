@@ -9,8 +9,6 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       BAIHUA_DB_ROLE: ${POSTGRES_USER:?Set the application database role}
       BAIHUA_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set the application database password}
-    ports:
-      - "127.0.0.1:${BAIHUA_DATABASE_PORT:-2423}:5432"
     volumes:
       - data:/var/lib/postgresql
       - ./deploy/post-quantum/database-role.sql:/docker-entrypoint-initdb.d/10-baihua-role.sql:ro

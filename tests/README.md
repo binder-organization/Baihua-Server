@@ -35,7 +35,11 @@ Use real protocol deadlines where timing is part of the contract. For event-driv
 
 ## Resources and maintenance
 
-Default mode starts a PostgreSQL container with an isolated volume. The `--local` option instead uses an existing loopback PostgreSQL instance and explicitly supplied credentials for a DB named with the `baihua_test_` prefix. This mode writes data. Only select a DB dedicated to testing. The runner does not drop that DB. Offline maintenance requires the disposable local service and cannot be combined with `--local`, `--docker` or `--keep`.
+Default mode starts a PostgreSQL container with an isolated volume. The `--local` option instead uses an existing loopback PostgreSQL instance and explicitly supplied credentials for a DB named with the `baihua_test_` prefix. This mode writes data. Only select a DB dedicated to testing. The runner does not drop that DB. For runs that start the anonymous relay, set `BAIHUA_TEST_RELAY_DB` to a separate, empty `baihua_test_` database owned by the same role. The runner leaves this database in place. Without that setting, the role needs `CREATEDB` to create the disposable relay database.
+
+With `--keep`, local runs stay active after the suite finishes to keep Transit keys in memory. Press Ctrl+C to stop the services and clean up disposable resources. Container runs leave the Compose project running and print the cleanup command.
+
+Offline maintenance requires the disposable local service and cannot be combined with `--local`, `--docker` or `--keep`.
 
 The maintenance check prepares records across ten managed fields. It stops the service, requires a failed attempt to reach the unavailable Transit fixture, restores Transit and checks the object set and versions. A second successful pass must leave the stored envelopes unchanged. The restarted service must return the expected data and enforce access limits.
 

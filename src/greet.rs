@@ -8,7 +8,12 @@ use std::sync::Arc;
 pub async fn greet(
     State(state): State<Arc<ServerState>>,
 ) -> Result<StandardResponse, ErrorResponse> {
-    sqlx::query("SELECT 1").execute(&state.pool).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query("SELECT 1").execute(&state.pool),
+    )
+    .await
+    .map_err(|_| ErrorResponse::ServiceUnavailable("Database probe timed out.".to_string()))??;
 
     Ok(StandardResponse::success(
         StatusCode::OK,
